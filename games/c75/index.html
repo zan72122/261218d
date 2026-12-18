@@ -1,0 +1,3348 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no, viewport-fit=cover">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<title>やさしいほうは長押し</title>
+<style>
+  * {
+    margin: 0;
+    padding: 0;
+    box-sizing: border-box;
+    -webkit-touch-callout: none;
+    -webkit-user-select: none;
+    user-select: none;
+    touch-action: none;
+  }
+  html, body {
+    width: 100%;
+    height: 100%;
+    overflow: hidden;
+    background: #dff2e3;
+    position: fixed;
+    inset: 0;
+  }
+  canvas {
+    display: block;
+    width: 100%;
+    height: 100%;
+    touch-action: none;
+  }
+</style>
+</head>
+<body>
+<canvas id="game"></canvas>
+<script>
+(() => {
+  'use strict';
+
+  const canvas = document.getElementById('game');
+  const ctx = canvas.getContext('2d');
+
+  // iPad Pro 2020 横画面基準
+  const VW = 1200;
+  const VH = 840;
+  let scale = 1;
+  let offsetX = 0;
+  let offsetY = 0;
+  let dpr = 1;
+
+  function resize() {
+    dpr = Math.min(window.devicePixelRatio || 1, 2);
+    const w = window.innerWidth;
+    const h = window.innerHeight;
+    canvas.width = Math.floor(w * dpr);
+    canvas.height = Math.floor(h * dpr);
+    scale = Math.min(w / VW, h / VH);
+    offsetX = (w - VW * scale) * 0.5;
+    offsetY = (h - VH * scale) * 0.5;
+  }
+  window.addEventListener('resize', resize);
+  resize();
+
+  // 決定論的乱数（装飾と演出の安定用）
+  function mulberry32(seed) {
+    let a = seed >>> 0;
+    return function() {
+      a |= 0;
+      a = (a + 0x6D2B79F5) | 0;
+      let t = Math.imul(a ^ (a >>> 15), 1 | a);
+      t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+      return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+    };
+  }
+  const rng = mulberry32(20261218);
+
+  // =========================================================
+  // Web Audio シンセサイザー（外部音源なし）
+  // =========================================================
+  let audioCtx = null;
+  let soundMuted = false;
+
+  function ensureAudio() {
+    if (!audioCtx) {
+      const AC = window.AudioContext || window.webkitAudioContext;
+      if (AC) audioCtx = new AC();
+    }
+    if (audioCtx && audioCtx.state === 'suspended') {
+      audioCtx.resume().catch(() => {});
+    }
+  }
+
+  function playTone(freq, dur, type = 'sine', vol = 0.12, slideTo = null, delay = 0) {
+    if (soundMuted || !audioCtx) return;
+    try {
+      const now = audioCtx.currentTime + delay;
+      const osc = audioCtx.createOscillator();
+      const gain = audioCtx.createGain();
+      osc.type = type;
+      osc.frequency.setValueAtTime(freq, now);
+      if (slideTo !== null) {
+        osc.frequency.exponentialRampToValueAtTime(Math.max(30, slideTo), now + dur);
+      }
+      gain.gain.setValueAtTime(0.0001, now);
+      gain.gain.linearRampToValueAtTime(vol, now + 0.014);
+      gain.gain.exponentialRampToValueAtTime(0.0001, now + dur);
+      osc.connect(gain);
+      gain.connect(audioCtx.destination);
+      osc.start(now);
+      osc.stop(now + dur + 0.02);
+    } catch (e) {}
+  }
+
+  const PENTA = [261.63, 293.66, 329.63, 392.00, 440.00, 523.25, 587.33, 659.25, 783.99, 880.00, 1046.50];
+
+  function sfxSupportStep(stepIndex, birdCount, speedRatio) {
+    const pitchBoost = 1 + speedRatio * 0.18;
+    const note = PENTA[stepIndex % PENTA.length] * pitchBoost;
+    playTone(note, 0.22, 'triangle', 0.11);
+    if (birdCount > 0) {
+      const birdNote = PENTA[(stepIndex + 4) % PENTA.length] * 1.5;
+      playTone(birdNote, 0.13, 'sine', Math.min(0.09, 0.03 + birdCount * 0.01), birdNote * 1.08, 0.05);
+    }
+  }
+
+  function sfxBirdJoin(count) {
+    const base = 680 + count * 70;
+    playTone(base, 0.09, 'sine', 0.10, base * 1.25, 0);
+    playTone(base * 1.25, 0.14, 'sine', 0.10, base * 1.5, 0.08);
+  }
+
+  function sfxMilestone(idx) {
+    const base = 523.25 + idx * 110;
+    playTone(base, 0.12, 'triangle', 0.11, base * 1.2, 0);
+    playTone(base * 1.25, 0.18, 'sine', 0.09, null, 0.08);
+  }
+
+  function sfxTapMischief() {
+    playTone(520, 0.09, 'triangle', 0.16, 210, 0);
+    playTone(300, 0.08, 'sine', 0.12, 155, 0.04);
+  }
+
+  function sfxClearPebble() {
+    playTone(430, 0.11, 'sine', 0.13, 780, 0);
+  }
+
+  function sfxCargoDrop() {
+    playTone(440, 0.35, 'triangle', 0.14, 150, 0);
+    playTone(310, 0.25, 'sine', 0.10, 120, 0.12);
+  }
+
+  function sfxBounce(intensity) {
+    const v = Math.min(0.14, Math.max(0.02, intensity * 0.12));
+    playTone(130 + intensity * 90, 0.1, 'triangle', v, 75, 0);
+  }
+
+  function sfxGoal() {
+    const chord = [523.25, 659.25, 783.99, 1046.50];
+    chord.forEach((f, i) => {
+      playTone(f, 0.45, 'triangle', 0.13, null, i * 0.08);
+      playTone(f * 1.5, 0.3, 'sine', 0.06, null, i * 0.08 + 0.04);
+    });
+  }
+
+  function sfxStamp() {
+    playTone(660, 0.08, 'sine', 0.12, 990, 0);
+    playTone(990, 0.18, 'triangle', 0.12, null, 0.07);
+  }
+
+  function sfxPhaseShift() {
+    playTone(392.00, 0.22, 'sine', 0.07, 523.25, 0);
+    playTone(587.33, 0.28, 'triangle', 0.06, null, 0.12);
+  }
+
+  // =========================================================
+  // 時間帯4段階：時間帯ごとに運ぶ動物と荷物が完全に入れ替わる設計
+  //   朝：うさぎ・ひよこ   × 赤りんご・お花の鉢植え・ベリー籠
+  //   昼：かめ・りす       × 大どんぐり・ハチミツ壺・穴あきチーズ
+  //   夕：はりねずみ・たぬき × かぼちゃ・きのこの束
+  //   夜：ねずみ・こぐま   × 光る星石・切り株ケーキ
+  //   （合計：動物8種・荷物10種すべて時間帯専用で登場）
+  // =========================================================
+  const PHASES = [
+    {
+      // 0: 朝の坂
+      skyTop: [142, 206, 250],
+      skyMid: [254, 220, 200],
+      skyBot: [255, 244, 214],
+      sunPos: { x: 235, y: 185 },
+      sunColor: [255, 234, 168],
+      isNight: false,
+      farHill: [154, 206, 158],
+      midHill: [122, 185, 124],
+      slopeTop: [236, 205, 152],
+      slopeSide: [144, 194, 100],
+      treeTint: [110, 182, 104],
+      roster: [
+        { animal: 'rabbit', cargos: ['apple', 'berry_basket'] },
+        { animal: 'chick', cargos: ['flower_pot', 'berry_basket'] }
+      ]
+    },
+    {
+      // 1: 昼の坂
+      skyTop: [78, 178, 252],
+      skyMid: [158, 220, 255],
+      skyBot: [228, 250, 255],
+      sunPos: { x: 585, y: 128 },
+      sunColor: [255, 246, 146],
+      isNight: false,
+      farHill: [122, 198, 130],
+      midHill: [92, 175, 98],
+      slopeTop: [238, 204, 142],
+      slopeSide: [124, 188, 80],
+      treeTint: [84, 170, 80],
+      roster: [
+        { animal: 'turtle', cargos: ['honey', 'cheese'] },
+        { animal: 'squirrel', cargos: ['acorn', 'cheese'] }
+      ]
+    },
+    {
+      // 2: 夕方の坂
+      skyTop: [104, 84, 156],
+      skyMid: [238, 128, 102],
+      skyBot: [255, 198, 122],
+      sunPos: { x: 895, y: 215 },
+      sunColor: [255, 142, 86],
+      isNight: false,
+      farHill: [144, 128, 112],
+      midHill: [128, 130, 86],
+      slopeTop: [222, 168, 112],
+      slopeSide: [142, 148, 72],
+      treeTint: [154, 130, 68],
+      roster: [
+        { animal: 'hedgehog', cargos: ['pumpkin', 'mushroom_bundle'] },
+        { animal: 'tanuki', cargos: ['mushroom_bundle', 'pumpkin'] }
+      ]
+    },
+    {
+      // 3: 夜の坂
+      skyTop: [26, 36, 78],
+      skyMid: [44, 62, 114],
+      skyBot: [72, 96, 146],
+      sunPos: { x: 825, y: 150 },
+      sunColor: [255, 246, 186],
+      isNight: true,
+      farHill: [52, 78, 86],
+      midHill: [42, 72, 70],
+      slopeTop: [146, 136, 118],
+      slopeSide: [64, 100, 78],
+      treeTint: [52, 92, 78],
+      roster: [
+        { animal: 'mouse', cargos: ['star_stone', 'stump_cake'] },
+        { animal: 'bear', cargos: ['stump_cake', 'star_stone'] }
+      ]
+    }
+  ];
+
+  function lerp(a, b, t) { return a + (b - a) * t; }
+  function lerpColor(c1, c2, t) {
+    return [
+      Math.round(lerp(c1[0], c2[0], t)),
+      Math.round(lerp(c1[1], c2[1], t)),
+      Math.round(lerp(c1[2], c2[2], t))
+    ];
+  }
+  function rgb(c, a = 1) {
+    return a === 1 ? `rgb(${c[0]},${c[1]},${c[2]})` : `rgba(${c[0]},${c[1]},${c[2]},${a})`;
+  }
+
+  // =========================================================
+  // 坂道の曲線定義 (ふもと左下 s=0 -> 頂上右上 s=1)
+  // =========================================================
+  function getHillPoint(s) {
+    const cs = Math.max(-0.18, Math.min(1.16, s));
+    const x = 215 + cs * 790;
+    let y;
+    if (cs < 0) {
+      y = 678 + Math.sin(cs * Math.PI * 2.5) * 14;
+    } else if (cs > 1) {
+      y = 304;
+    } else {
+      const ease = cs * 374 + Math.sin(cs * Math.PI) * 30;
+      y = 678 - ease;
+    }
+    return { x, y };
+  }
+
+  function getHillGroundY(x) {
+    if (x <= 85) return 674 + (85 - x) * 0.22;
+    if (x >= 1005) return 304;
+    const s = (x - 215) / 790;
+    return getHillPoint(s).y;
+  }
+
+  function getHillAngle(s) {
+    const p1 = getHillPoint(s - 0.01);
+    const p2 = getHillPoint(s + 0.01);
+    return Math.atan2(p2.y - p1.y, p2.x - p1.x);
+  }
+
+  // =========================================================
+  // 森のオブジェクト生成（木12本、花・草22個、岩・切り株8個＝計42個以上）
+  // =========================================================
+  const bgTrees = [
+    { x: 88, s: -0.14, size: 1.05, kind: 0 },
+    { x: 182, s: -0.04, size: 0.88, kind: 1 },
+    { x: 292, s: 0.10, size: 0.94, kind: 0 },
+    { x: 404, s: 0.24, size: 0.82, kind: 2 },
+    { x: 516, s: 0.38, size: 0.90, kind: 1 },
+    { x: 638, s: 0.53, size: 0.84, kind: 0 },
+    { x: 752, s: 0.68, size: 0.95, kind: 2 },
+    { x: 866, s: 0.82, size: 0.86, kind: 1 },
+    { x: 956, s: 0.93, size: 0.90, kind: 0 },
+    { x: 1142, s: 1.08, size: 1.08, kind: 1 }
+  ];
+
+  // 坂の上に枝を伸ばす大木2本（木の実がぶら下がる）
+  const branchTrees = [
+    { baseX: 345, baseY: 610, branchEndX: 462, branchEndY: 368, size: 1.2 },
+    { baseX: 655, baseY: 445, branchEndX: 766, branchEndY: 238, size: 1.15 }
+  ];
+
+  // 坂の進みがはっきり見える途中ランドマーク目印（旗・花のアーチ・小さな家・小旗）
+  const hillLandmarks = [
+    { id: 0, s: 0.26, kind: 'flag_garland', passed: false, bounce: 0 },
+    { id: 1, s: 0.51, kind: 'flower_arch', passed: false, bounce: 0 },
+    { id: 2, s: 0.76, kind: 'way_house', passed: false, bounce: 0 },
+    { id: 3, s: 0.91, kind: ' pennant', passed: false, bounce: 0 }
+  ];
+
+  // 森の花と草むら・飾りキノコ（22個）
+  const forestFlora = [];
+  for (let i = 0; i < 22; i++) {
+    const s = -0.10 + (i / 21) * 1.14;
+    const pt = getHillPoint(s);
+    const front = i % 3 === 0;
+    forestFlora.push({
+      s,
+      x: pt.x + (i % 2 === 0 ? -8 : 10),
+      y: pt.y + (front ? 20 : -6),
+      front,
+      type: i % 4,
+      swayOffset: i * 0.9,
+      bend: 0
+    });
+  }
+
+  // 森の岩・切り株（8個）
+  const forestRocks = [
+    { x: 52, y: 690, r: 26, kind: 'rock' },
+    { x: 258, y: 664, r: 18, kind: 'rock' },
+    { x: 446, y: 560, r: 16, kind: 'stump' },
+    { x: 586, y: 492, r: 20, kind: 'rock' },
+    { x: 718, y: 428, r: 15, kind: 'rock' },
+    { x: 852, y: 365, r: 19, kind: 'stump_trap' },
+    { x: 978, y: 310, r: 15, kind: 'rock' },
+    { x: 1152, y: 314, r: 22, kind: 'rock' }
+  ];
+
+  const stars = Array.from({ length: 28 }, (_, i) => ({
+    x: 45 + ((i * 137) % 1110),
+    y: 78 + ((i * 83) % 210),
+    r: 1.5 + (i % 3) * 1.1,
+    phase: i * 0.7
+  }));
+
+  const clouds = Array.from({ length: 5 }, (_, i) => ({
+    x: i * 255 + 75,
+    y: 98 + (i % 3) * 36,
+    w: 92 + (i % 2) * 34,
+    speed: 8 + (i % 3) * 4
+  }));
+
+  const ambientCritters = Array.from({ length: 10 }, (_, i) => ({
+    x: 120 + i * 105,
+    y: 210 + (i % 4) * 85,
+    seed: i * 1.7
+  }));
+
+  // =========================================================
+  // ゲーム状態管理
+  // =========================================================
+  const COLLECTION_SLOTS = 14; // 12枠以上を満たす14枠（スリムで明るい丸枠）
+  const savedCollection = [];
+  const droppedCollection = [];
+  const fallenPile = [];
+
+  let phaseIndex = 0;          // 現在描画ベースの時間帯 0..3
+  let targetPhaseIndex = 0;    // 遷移先の時間帯 0..3
+  let phaseBlend = 0;
+  let subTurnInPhase = 0;      // 各時間帯で 0匹目 -> 1匹目 と両方登場したら次の時間帯へ！
+  let phaseLapCount = 0;       // 朝昼夕夜の周回数（同じ動物でも2周目は別荷物を運ぶ）
+  let phaseBannerPulse = 1.0;  // 時間帯切り替わり時の待機ベンチ演出
+
+  // 意地悪タップ用ギミック（木の実4個 ＋ 切り株の上の丸石1個）
+  const hangingNuts = [
+    { id: 0, homeX: 402, homeY: 396, kind: 'nut', active: true, respawn: 0, wobble: 0 },
+    { id: 1, homeX: 460, homeY: 372, kind: 'pinecone', active: true, respawn: 0, wobble: 1.5 },
+    { id: 2, homeX: 708, homeY: 268, kind: 'nut', active: true, respawn: 0, wobble: 2.8 },
+    { id: 3, homeX: 764, homeY: 245, kind: 'apple_green', active: true, respawn: 0, wobble: 4.1 },
+    { id: 4, homeX: 852, homeY: 343, kind: 'boulder', active: true, respawn: 0, wobble: 0.6 }
+  ];
+
+  const rollingHazards = [];
+  let pathPebbles = [];
+
+  const flyingIcons = [];
+  const particles = [];
+  const chimneyHearts = [];
+  const speedWindLines = [];
+  const cheerBirds = [];
+
+  const ANIMAL_SCALE = 1.56; // 動物と荷物を大きく見やすく拡大
+
+  let climber = null;
+  let waitingBuddy = null; // ふもとの切り株ベンチで次に控えている同時間帯の仲間
+
+  const pointers = new Map();
+  let supportPointerId = null;
+  let supportDownTime = 0;
+  let supportGraceTimer = 0;
+
+  const BIRD_COLORS = [
+    { body: '#ff5c8a', belly: '#ffe3ec', wing: '#ff8fab' },
+    { body: '#2ec4b6', belly: '#e0fbfc', wing: '#72efdd' },
+    { body: '#ffb703', belly: '#fff3b0', wing: '#ffd166' },
+    { body: '#4ea8de', belly: '#e2eafc', wing: '#90e0ef' },
+    { body: '#fb8500', belly: '#ffedd8', wing: '#ffb703' },
+    { body: '#b565f7', belly: '#f3e8ff', wing: '#d8b4fe' },
+    { body: '#52b788', belly: '#d8f3dc', wing: '#95d5b2' },
+    { body: '#ff6b6b', belly: '#ffe5e5', wing: '#ffa8a8' }
+  ];
+
+  function spawnPathPebbles() {
+    pathPebbles = [
+      { s: 0.39 + rng() * 0.05, r: 17, cleared: false, vx: 0, vy: 0, x: 0, y: 0, rot: 0, shake: 0 },
+      { s: 0.66 + rng() * 0.05, r: 18, cleared: false, vx: 0, vy: 0, x: 0, y: 0, rot: 0, shake: 0 }
+    ];
+    pathPebbles.forEach(p => {
+      const pt = getHillPoint(p.s);
+      p.x = pt.x;
+      p.y = pt.y - p.r * 0.55;
+    });
+  }
+
+  function resetLandmarks() {
+    for (const lm of hillLandmarks) {
+      lm.passed = false;
+      lm.bounce = 0;
+    }
+  }
+
+  function getPairFor(pIdx, subIdx, lap) {
+    const entry = PHASES[pIdx].roster[subIdx % PHASES[pIdx].roster.length];
+    const cargo = entry.cargos[lap % entry.cargos.length];
+    return { animal: entry.animal, cargo };
+  }
+
+  function updateWaitingBuddy() {
+    // 現在の時間帯でもう1匹残っていればその仲間、次は次の時間帯の先頭仲間が切り株ベンチに座る
+    if (subTurnInPhase === 0) {
+      waitingBuddy = getPairFor(targetPhaseIndex, 1, phaseLapCount);
+    } else {
+      const nextP = (targetPhaseIndex + 1) % PHASES.length;
+      const nextLap = nextP === 0 ? phaseLapCount + 1 : phaseLapCount;
+      waitingBuddy = getPairFor(nextP, 0, nextLap);
+    }
+  }
+
+  function spawnClimber() {
+    const pair = getPairFor(targetPhaseIndex, subTurnInPhase, phaseLapCount);
+    updateWaitingBuddy();
+
+    climber = {
+      animal: pair.animal,
+      cargo: pair.cargo,
+      s: -0.02,
+      state: 'entering', // 'entering' | 'waiting' | 'supported' | 'celebrating' | 'dropped'
+      holdTime: 0,
+      speedRatio: 0,     // 0..1 支え続けるほど上がる加速段階
+      stepTimer: 0,
+      windTimer: 0,
+      stepCount: 0,
+      walkCycle: 0,
+      idleTime: 0,
+      blockedTime: 0,
+      celebrateTimer: 0,
+      sadTimer: 0,
+      jumpY: 0,
+      hasCargo: true,
+      nextBirdAt: 0.55
+    };
+    cheerBirds.length = 0;
+    speedWindLines.length = 0;
+    supportPointerId = null;
+    supportGraceTimer = 0;
+    spawnPathPebbles();
+    resetLandmarks();
+  }
+
+  function advanceTurnAndTime() {
+    subTurnInPhase++;
+    // 各時間帯の専用ペア2匹が登り終えたら次の時間帯（朝→昼→夕→夜）へ確実に進み、動物と荷物が一新される
+    if (subTurnInPhase >= 2) {
+      subTurnInPhase = 0;
+      targetPhaseIndex = (targetPhaseIndex + 1) % PHASES.length;
+      if (targetPhaseIndex === 0) phaseLapCount++;
+      phaseBannerPulse = 1.0;
+      sfxPhaseShift();
+    }
+  }
+
+  spawnClimber();
+
+  // =========================================================
+  // スリムで明るい上下コレクション帯の座標計算
+  // =========================================================
+  function getTopSlotPos(idx) {
+    const startX = 248;
+    const gap = 52;
+    return { x: startX + idx * gap, y: 27 };
+  }
+
+  function getBottomSlotPos(idx) {
+    const startX = 268;
+    const gap = 52;
+    return { x: startX + idx * gap, y: 813 };
+  }
+
+  function getClimberWorldPos() {
+    if (!climber) return { x: 215, y: 678, angle: 0 };
+    const pt = getHillPoint(climber.s);
+    const angle = climber.s > 0.99 ? 0 : getHillAngle(Math.max(0, climber.s));
+    return { x: pt.x, y: pt.y - climber.jumpY, angle };
+  }
+
+  // 動物拡大に合わせた荷物の背中位置と、支える光輪・手の印の位置
+  function getCargoAttachPos(x, y, angle) {
+    const localX = -24;
+    const localY = -54;
+    const cos = Math.cos(angle);
+    const sin = Math.sin(angle);
+    return {
+      x: x + localX * cos - localY * sin,
+      y: y + localX * sin + localY * cos
+    };
+  }
+
+  function getSupportTargetPos(x, y, angle) {
+    const localX = -46;
+    const localY = -48;
+    const cos = Math.cos(angle);
+    const sin = Math.sin(angle);
+    return {
+      x: x + localX * cos - localY * sin,
+      y: y + localX * sin + localY * cos
+    };
+  }
+
+  // =========================================================
+  // 荷物を落とす＆ふもとに物理蓄積させる処理
+  // =========================================================
+  function triggerDropCargo(impulseX = -100, impulseY = -175) {
+    if (!climber || !climber.hasCargo || climber.state === 'celebrating' || climber.state === 'dropped') return;
+
+    climber.hasCargo = false;
+    climber.state = 'dropped';
+    climber.sadTimer = 0;
+    climber.speedRatio = 0;
+    supportPointerId = null;
+
+    cheerBirds.forEach(b => {
+      b.leaving = true;
+      b.vx = (rng() - 0.5) * 200;
+      b.vy = -190 - rng() * 130;
+    });
+
+    const pos = getClimberWorldPos();
+    const cargoPos = getCargoAttachPos(pos.x, pos.y, pos.angle);
+
+    sfxCargoDrop();
+
+    fallenPile.push({
+      cargo: climber.cargo,
+      x: cargoPos.x,
+      y: cargoPos.y,
+      vx: impulseX - rng() * 60,
+      vy: impulseY,
+      r: 26,
+      angle: pos.angle,
+      va: -4 - rng() * 3,
+      settled: false,
+      settleTimer: 0,
+      recorded: false,
+      jolt: 0
+    });
+
+    for (let i = 0; i < 12; i++) {
+      const a = (Math.PI * 2 * i) / 12;
+      particles.push({
+        x: cargoPos.x,
+        y: cargoPos.y,
+        vx: Math.cos(a) * (80 + rng() * 70),
+        vy: Math.sin(a) * (80 + rng() * 70) - 40,
+        r: 4.5 + rng() * 4,
+        color: '#fff2a6',
+        life: 0.55,
+        maxLife: 0.55,
+        kind: 'spark'
+      });
+    }
+  }
+
+  function recordDroppedToBand(item) {
+    if (item.recorded) return;
+    item.recorded = true;
+    const slotIdx = droppedCollection.length % COLLECTION_SLOTS;
+    const target = getBottomSlotPos(slotIdx);
+    flyingIcons.push({
+      mode: 'drop',
+      cargo: item.cargo,
+      animal: null,
+      x: item.x,
+      y: item.y,
+      tx: target.x,
+      ty: target.y,
+      t: 0,
+      dur: 0.65,
+      onArrive: () => {
+        if (droppedCollection.length < COLLECTION_SLOTS) {
+          droppedCollection.push({ cargo: item.cargo, count: 1 });
+        } else {
+          droppedCollection[slotIdx] = {
+            cargo: item.cargo,
+            count: (droppedCollection[slotIdx].count || 1) + 1
+          };
+        }
+        playTone(210, 0.12, 'triangle', 0.09, 155, 0);
+      }
+    });
+  }
+
+  function triggerGoalSuccess() {
+    if (!climber || climber.state === 'celebrating') return;
+    climber.state = 'celebrating';
+    climber.celebrateTimer = 0;
+    climber.s = 1.0;
+    supportPointerId = null;
+
+    sfxGoal();
+
+    const pos = getClimberWorldPos();
+    const colors = ['#ff6b8b', '#ffe66d', '#6ef3d6', '#74b9ff', '#ffa502', '#ffffff'];
+    for (let i = 0; i < 34; i++) {
+      const a = -Math.PI + rng() * Math.PI;
+      const sp = 95 + rng() * 230;
+      particles.push({
+        x: pos.x + (rng() - 0.5) * 44,
+        y: pos.y - 36,
+        vx: Math.cos(a) * sp,
+        vy: Math.sin(a) * sp - 85,
+        r: 5 + rng() * 4,
+        color: colors[i % colors.length],
+        life: 1.3,
+        maxLife: 1.3,
+        kind: 'confetti',
+        rot: rng() * 6
+      });
+    }
+
+    for (let i = 0; i < 4; i++) {
+      chimneyHearts.push({
+        x: 1120,
+        y: 146 - i * 8,
+        vy: -28 - i * 5,
+        vx: 8 + rng() * 10,
+        scale: 0.45 + i * 0.12,
+        life: 2.2,
+        maxLife: 2.2
+      });
+    }
+
+    const totalSaved = savedCollection.length;
+    const slotIdx = totalSaved % COLLECTION_SLOTS;
+    const lap = Math.floor(totalSaved / COLLECTION_SLOTS);
+    const target = getTopSlotPos(slotIdx);
+    const savedAnimal = climber.animal;
+    const savedCargo = climber.cargo;
+
+    flyingIcons.push({
+      mode: 'save',
+      animal: savedAnimal,
+      cargo: savedCargo,
+      x: pos.x,
+      y: pos.y - 36,
+      tx: target.x,
+      ty: target.y,
+      t: -0.35,
+      dur: 0.78,
+      onArrive: () => {
+        if (savedCollection.length < COLLECTION_SLOTS) {
+          savedCollection.push({ animal: savedAnimal, cargo: savedCargo, lap: 0, pop: 1 });
+        } else {
+          savedCollection[slotIdx] = { animal: savedAnimal, cargo: savedCargo, lap, pop: 1 };
+        }
+        sfxStamp();
+      }
+    });
+  }
+
+  // =========================================================
+  // タッチ・ドラッグ・長押し操作判定
+  // =========================================================
+  function screenToVirtual(clientX, clientY) {
+    return {
+      x: (clientX - offsetX) / scale,
+      y: (clientY - offsetY) / scale
+    };
+  }
+
+  function onPointerDown(e) {
+    e.preventDefault();
+    ensureAudio();
+
+    const p = screenToVirtual(e.clientX, e.clientY);
+    pointers.set(e.pointerId, { x: p.x, y: p.y, startX: p.x, startY: p.y, time: performance.now() });
+
+    // 右上の音アイコンボタン判定
+    if (Math.hypot(p.x - 1156, p.y - 28) <= 26) {
+      soundMuted = !soundMuted;
+      if (!soundMuted) playTone(660, 0.12, 'triangle', 0.12);
+      return;
+    }
+
+    // 1. 木の実・切り株の上の丸石タップ判定（意地悪はタップ1回！）
+    for (const nut of hangingNuts) {
+      if (nut.active && Math.hypot(p.x - nut.homeX, p.y - nut.homeY) <= 46) {
+        nut.active = false;
+        nut.respawn = 5.5;
+        sfxTapMischief();
+        rollingHazards.push({
+          kind: nut.kind,
+          x: nut.homeX,
+          y: nut.homeY,
+          vx: nut.kind === 'boulder' ? -98 : -38,
+          vy: -32,
+          r: nut.kind === 'boulder' ? 22 : 18,
+          angle: 0,
+          life: 6.5
+        });
+        for (let i = 0; i < 6; i++) {
+          particles.push({
+            x: nut.homeX,
+            y: nut.homeY,
+            vx: (rng() - 0.5) * 90,
+            vy: -30 - rng() * 50,
+            r: 4,
+            color: '#9be564',
+            life: 0.45,
+            maxLife: 0.45,
+            kind: 'leaf'
+          });
+        }
+        return;
+      }
+    }
+
+    // 2. 坂道の途中の邪魔な小石タップ判定（タップ1回でどかせる）
+    for (const peb of pathPebbles) {
+      if (!peb.cleared && Math.hypot(p.x - peb.x, p.y - peb.y) <= 46) {
+        peb.cleared = true;
+        peb.vx = (rng() > 0.5 ? 1 : -1) * 115;
+        peb.vy = -270;
+        sfxClearPebble();
+        for (let i = 0; i < 7; i++) {
+          particles.push({
+            x: peb.x,
+            y: peb.y,
+            vx: (rng() - 0.5) * 120,
+            vy: -60 - rng() * 80,
+            r: 3.5,
+            color: '#e5dfd3',
+            life: 0.4,
+            maxLife: 0.4,
+            kind: 'spark'
+          });
+        }
+        return;
+      }
+    }
+
+    // 3. ふもとに溜まった荷物の山をタップするとぷるんと揺れる
+    for (const fp of fallenPile) {
+      if (fp.settled && Math.hypot(p.x - fp.x, p.y - fp.y) <= fp.r + 14) {
+        fp.jolt = 1;
+        sfxBounce(0.4);
+      }
+    }
+
+    // 4. 動物・荷物・光る輪をタッチ（長押しで親切に支える／短タップだと突っついて転がり落ちる）
+    if (climber && (climber.state === 'waiting' || climber.state === 'entering' || climber.state === 'supported')) {
+      const cPos = getClimberWorldPos();
+      const sPos = getSupportTargetPos(cPos.x, cPos.y, cPos.angle);
+      const hitAnimal = Math.hypot(p.x - (cPos.x - 12), p.y - (cPos.y - 38)) <= 118;
+      const hitRing = Math.hypot(p.x - sPos.x, p.y - sPos.y) <= 88;
+      if (hitAnimal || hitRing) {
+        supportPointerId = e.pointerId;
+        supportDownTime = performance.now();
+        supportGraceTimer = 0;
+        if (climber.state === 'entering' && climber.s < 0.08) {
+          climber.s = 0.08;
+        }
+        climber.state = 'supported';
+      }
+    }
+  }
+
+  function onPointerMove(e) {
+    e.preventDefault();
+    if (!pointers.has(e.pointerId)) return;
+    const p = screenToVirtual(e.clientX, e.clientY);
+    const rec = pointers.get(e.pointerId);
+    rec.x = p.x;
+    rec.y = p.y;
+  }
+
+  function onPointerUp(e) {
+    e.preventDefault();
+    pointers.delete(e.pointerId);
+
+    if (e.pointerId === supportPointerId) {
+      const heldMs = performance.now() - supportDownTime;
+      supportPointerId = null;
+
+      if (climber && climber.state === 'supported' && climber.s < 0.985) {
+        if (heldMs < 240) {
+          // タップ1回だけ＝意地悪で突っついて即落下
+          sfxTapMischief();
+          triggerDropCargo(-145, -215);
+        } else {
+          // 途中で指を離した＝荷物が転がり落ちる
+          triggerDropCargo(-95, -155);
+        }
+      }
+    }
+  }
+
+  canvas.addEventListener('pointerdown', onPointerDown, { passive: false });
+  canvas.addEventListener('pointermove', onPointerMove, { passive: false });
+  canvas.addEventListener('pointerup', onPointerUp, { passive: false });
+  canvas.addEventListener('pointercancel', onPointerUp, { passive: false });
+  window.addEventListener('contextmenu', e => e.preventDefault());
+
+  // =========================================================
+  // メイン更新ループ
+  // =========================================================
+  let lastTime = performance.now();
+  let worldTime = 0;
+
+  function update(dt) {
+    worldTime += dt;
+
+    if (phaseBannerPulse > 0) {
+      phaseBannerPulse = Math.max(0, phaseBannerPulse - dt * 0.9);
+    }
+
+    // 時間帯のなめらかな遷移
+    if (phaseIndex !== targetPhaseIndex) {
+      phaseBlend += dt * 0.55;
+      if (phaseBlend >= 1) {
+        phaseIndex = targetPhaseIndex;
+        phaseBlend = 0;
+      }
+    }
+
+    for (const c of clouds) {
+      c.x += c.speed * dt;
+      if (c.x > VW + 150) c.x = -150;
+    }
+
+    for (const nut of hangingNuts) {
+      if (!nut.active) {
+        nut.respawn -= dt;
+        if (nut.respawn <= 0) nut.active = true;
+      }
+    }
+
+    for (const peb of pathPebbles) {
+      if (peb.cleared && peb.y < VH + 60) {
+        peb.vy += 680 * dt;
+        peb.x += peb.vx * dt;
+        peb.y += peb.vy * dt;
+        peb.rot += 7 * dt;
+      }
+      if (peb.shake > 0) peb.shake = Math.max(0, peb.shake - dt * 3);
+    }
+
+    for (const lm of hillLandmarks) {
+      if (lm.bounce > 0) lm.bounce = Math.max(0, lm.bounce - dt * 2.2);
+    }
+
+    updateClimber(dt);
+    updateRollingHazards(dt);
+    updateFallenPile(dt);
+    updateCheerBirds(dt);
+    updateEffects(dt);
+
+    const cPos = getClimberWorldPos();
+    for (const fl of forestFlora) {
+      if (climber && Math.abs(fl.x - cPos.x) < 34) {
+        fl.bend = (fl.x < cPos.x ? -0.45 : 0.45);
+      } else {
+        fl.bend *= Math.pow(0.08, dt);
+      }
+    }
+  }
+
+  function updateClimber(dt) {
+    if (!climber) return;
+
+    if (climber.state === 'entering') {
+      climber.s += 0.11 * dt;
+      climber.walkCycle += dt * 7;
+      climber.speedRatio = 0;
+      if (climber.s >= 0.11) {
+        climber.s = 0.11;
+        climber.state = 'waiting';
+      }
+    } else if (climber.state === 'waiting') {
+      climber.idleTime += dt;
+      climber.walkCycle += dt * 2.6;
+      climber.speedRatio = 0;
+      climber.s = 0.11 + Math.sin(climber.idleTime * 3.5) * 0.006;
+    } else if (climber.state === 'supported') {
+      const ptr = pointers.get(supportPointerId);
+      if (!ptr) {
+        supportGraceTimer += dt;
+        if (supportGraceTimer > 0.08) {
+          triggerDropCargo(-95, -155);
+          return;
+        }
+      } else {
+        supportGraceTimer = 0;
+      }
+
+      climber.holdTime += dt;
+      // 支え続けるほど 0 -> 1 へぐんぐん加速段階が上がる！
+      climber.speedRatio = Math.min(1, climber.holdTime / 3.2);
+
+      // 邪魔な小石チェック
+      let blockedByPebble = null;
+      for (const peb of pathPebbles) {
+        if (!peb.cleared && climber.s >= peb.s - 0.036 && climber.s <= peb.s + 0.012) {
+          blockedByPebble = peb;
+          break;
+        }
+      }
+
+      // 支え続けるほど明確に速くなる登坂スピード
+      let climbSpeed = 0.095 + climber.speedRatio * 0.185;
+
+      if (ptr) {
+        const cPos = getClimberWorldPos();
+        const sPos = getSupportTargetPos(cPos.x, cPos.y, cPos.angle);
+        if (Math.hypot(ptr.x - sPos.x, ptr.y - sPos.y) < 105) {
+          climbSpeed += 0.025;
+        }
+      }
+
+      if (blockedByPebble) {
+        climber.blockedTime += dt;
+        blockedByPebble.shake = 1;
+        climbSpeed *= 0.16;
+        if (climber.blockedTime >= 0.95) {
+          blockedByPebble.cleared = true;
+          blockedByPebble.vx = 135;
+          blockedByPebble.vy = -240;
+          climber.blockedTime = 0;
+          sfxClearPebble();
+        }
+      } else {
+        climber.blockedTime = 0;
+      }
+
+      climber.s += climbSpeed * dt;
+
+      // 足取りのピッチも支え続けるほど目に見えて高速化！
+      const legRate = blockedByPebble ? 6 : (6.5 + climber.speedRatio * 14.5);
+      climber.walkCycle += dt * legRate;
+
+      // 坂の途中の目印（旗・花アーチ・小さな家）通過チェック！
+      for (const lm of hillLandmarks) {
+        if (!lm.passed && climber.s >= lm.s) {
+          lm.passed = true;
+          lm.bounce = 1.0;
+          sfxMilestone(lm.id);
+          const lpt = getHillPoint(lm.s);
+          for (let k = 0; k < 9; k++) {
+            particles.push({
+              x: lpt.x + (rng() - 0.5) * 36,
+              y: lpt.y - 68 - rng() * 30,
+              vx: (rng() - 0.5) * 110,
+              vy: -50 - rng() * 90,
+              r: 4.5 + rng() * 3,
+              color: ['#ff85a1', '#ffe66d', '#72efdd', '#ffbe0b'][k % 4],
+              life: 0.75,
+              maxLife: 0.75,
+              kind: 'petal'
+            });
+          }
+        }
+      }
+
+      // ステップ音＋足元の土煙パフ＆ハート粒（速くなるほど間隔が短く勢いよく出る）
+      const stepInterval = Math.max(0.13, 0.36 - climber.speedRatio * 0.21);
+      climber.stepTimer += dt;
+      if (climber.stepTimer >= stepInterval) {
+        climber.stepTimer = 0;
+        climber.stepCount++;
+        sfxSupportStep(climber.stepCount, cheerBirds.length, climber.speedRatio);
+
+        const cPos = getClimberWorldPos();
+        // 足元から後ろへ弾ける白い土煙パフ（足取り加速を視覚化）
+        const puffCount = 1 + Math.floor(climber.speedRatio * 2.5);
+        for (let k = 0; k < puffCount; k++) {
+          particles.push({
+            x: cPos.x - 14 + (rng() - 0.5) * 14,
+            y: cPos.y - 4 + (rng() - 0.5) * 6,
+            vx: (-45 - climber.speedRatio * 95) * (0.7 + rng() * 0.5),
+            vy: -18 - rng() * 28,
+            r: 7 + climber.speedRatio * 7 + rng() * 4,
+            color: 'rgba(255, 250, 236, 0.85)',
+            life: 0.42,
+            maxLife: 0.42,
+            kind: 'dust_puff'
+          });
+        }
+
+        particles.push({
+          x: cPos.x - 28 + (rng() - 0.5) * 14,
+          y: cPos.y - 14,
+          vx: -30 - rng() * 35,
+          vy: -28 - rng() * 35,
+          r: 4.5 + rng() * 3,
+          color: climber.stepCount % 2 === 0 ? '#ffe66d' : '#ff9ebb',
+          life: 0.52,
+          maxLife: 0.52,
+          kind: 'heart_dust'
+        });
+      }
+
+      // 加速するほど動物と荷物の周りに流れる「風の線（スピードライン）」を生成
+      if (climber.speedRatio > 0.18 && !blockedByPebble) {
+        climber.windTimer += dt * (3 + climber.speedRatio * 14);
+        while (climber.windTimer >= 1) {
+          climber.windTimer -= 1;
+          const cPos = getClimberWorldPos();
+          speedWindLines.push({
+            x: cPos.x + 28 + (rng() - 0.5) * 34,
+            y: cPos.y - 18 - rng() * 68,
+            angle: cPos.angle,
+            len: 28 + climber.speedRatio * 46 + rng() * 18,
+            speed: 190 + climber.speedRatio * 220,
+            curl: rng() > 0.55 ? (rng() > 0.5 ? 1 : -1) : 0,
+            life: 0.34,
+            maxLife: 0.34
+          });
+        }
+      }
+
+      // 支え続けるほど大きな応援の鳥が増えて編隊飛行する（最大8羽）
+      if (climber.holdTime >= climber.nextBirdAt && cheerBirds.length < 8) {
+        climber.nextBirdAt += 0.52;
+        const idx = cheerBirds.length;
+        cheerBirds.push({
+          x: -40 + rng() * 240,
+          y: 80 + rng() * 75,
+          orbitPhase: idx * 0.82,
+          wingPhase: rng() * 6,
+          palette: BIRD_COLORS[idx % BIRD_COLORS.length],
+          leaving: false,
+          vx: 0,
+          vy: 0
+        });
+        sfxBirdJoin(cheerBirds.length);
+      }
+
+      if (climber.s >= 1.0) {
+        triggerGoalSuccess();
+      }
+    } else if (climber.state === 'celebrating') {
+      climber.celebrateTimer += dt;
+      climber.speedRatio = 0;
+      const jt = climber.celebrateTimer;
+      if (jt < 1.5) {
+        climber.jumpY = Math.abs(Math.sin(jt * Math.PI * 3)) * 34;
+      } else {
+        climber.jumpY = 0;
+        climber.s += 0.14 * dt;
+      }
+      if (climber.celebrateTimer >= 2.15) {
+        advanceTurnAndTime();
+        spawnClimber();
+      }
+    } else if (climber.state === 'dropped') {
+      climber.sadTimer += dt;
+      climber.speedRatio = 0;
+      if (climber.sadTimer > 1.1) {
+        climber.s -= 0.18 * dt;
+        climber.walkCycle += dt * 5;
+      }
+      if (climber.sadTimer >= 2.2) {
+        advanceTurnAndTime();
+        spawnClimber();
+      }
+    }
+  }
+
+  function updateRollingHazards(dt) {
+    const cPos = climber ? getClimberWorldPos() : null;
+
+    for (let i = rollingHazards.length - 1; i >= 0; i--) {
+      const hz = rollingHazards[i];
+      hz.life -= dt;
+      hz.vy += 650 * dt;
+      hz.x += hz.vx * dt;
+      hz.y += hz.vy * dt;
+
+      const gy = getHillGroundY(hz.x);
+      if (hz.y + hz.r >= gy) {
+        hz.y = gy - hz.r;
+        if (hz.vy > 80) sfxBounce(Math.min(1, hz.vy / 400));
+        hz.vy = -Math.abs(hz.vy) * 0.36;
+        hz.vx = Math.max(-370, hz.vx - 260 * dt);
+      }
+      hz.angle += (hz.vx / hz.r) * dt;
+
+      if (climber && climber.hasCargo && climber.state !== 'celebrating' && cPos) {
+        if (Math.hypot(hz.x - cPos.x, hz.y - (cPos.y - 34)) <= hz.r + 44) {
+          sfxBounce(1.0);
+          triggerDropCargo(-165, -235);
+          hz.vy = -180;
+          hz.vx *= 0.6;
+        }
+      }
+
+      for (const fp of fallenPile) {
+        if (fp.settled && Math.hypot(hz.x - fp.x, hz.y - fp.y) < hz.r + fp.r) {
+          fp.jolt = 1;
+        }
+      }
+
+      if (hz.x < -50 || hz.life <= 0) {
+        rollingHazards.splice(i, 1);
+      }
+    }
+  }
+
+  function updateFallenPile(dt) {
+    for (let i = 0; i < fallenPile.length; i++) {
+      const item = fallenPile[i];
+      if (item.jolt > 0) item.jolt = Math.max(0, item.jolt - dt * 3.2);
+      if (item.settled) continue;
+
+      item.vy += 640 * dt;
+      item.x += item.vx * dt;
+      item.y += item.vy * dt;
+      item.angle += item.va * dt;
+
+      if (item.x < 58 + item.r) {
+        item.x = 58 + item.r;
+        item.vx = Math.abs(item.vx) * 0.35;
+      }
+
+      const gy = getHillGroundY(item.x);
+      if (item.y + item.r >= gy) {
+        item.y = gy - item.r;
+        if (Math.abs(item.vy) > 75) sfxBounce(Math.min(1, Math.abs(item.vy) / 380));
+        item.vy = -Math.abs(item.vy) * 0.38;
+
+        if (item.x > 205) {
+          item.vx -= 235 * dt;
+          item.va = item.vx / item.r;
+        } else {
+          item.vx *= Math.pow(0.15, dt);
+          item.va *= Math.pow(0.1, dt);
+        }
+      }
+
+      for (let j = 0; j < fallenPile.length; j++) {
+        if (i === j) continue;
+        const other = fallenPile[j];
+        const dx = item.x - other.x;
+        const dy = item.y - other.y;
+        const dist = Math.hypot(dx, dy);
+        const minDist = (item.r + other.r) * 0.84;
+        if (dist > 0.01 && dist < minDist) {
+          const nx = dx / dist;
+          const ny = dy / dist;
+          const overlap = minDist - dist;
+          item.x += nx * overlap * 0.85;
+          item.y += ny * overlap * 0.85;
+          const relV = item.vx * nx + item.vy * ny;
+          if (relV < 0) {
+            if (Math.abs(relV) > 65) {
+              other.jolt = Math.min(1, Math.abs(relV) / 180);
+              sfxBounce(Math.min(0.8, Math.abs(relV) / 340));
+            }
+            item.vx -= nx * relV * 1.15;
+            item.vy -= ny * relV * 1.15;
+            item.vx *= 0.65;
+            item.va = item.vx / item.r;
+          }
+        }
+      }
+
+      if (item.x < 238 && Math.hypot(item.vx, item.vy) < 22 && item.y + item.r >= getHillGroundY(item.x) - 65) {
+        item.settleTimer += dt;
+        if (!item.recorded && item.settleTimer > 0.12) {
+          recordDroppedToBand(item);
+        }
+        if (item.settleTimer > 0.45) {
+          item.settled = true;
+          item.vx = 0;
+          item.vy = 0;
+          item.va = 0;
+          recordDroppedToBand(item);
+        }
+      }
+    }
+
+    if (fallenPile.length > 44) {
+      fallenPile.shift();
+    }
+  }
+
+  function updateCheerBirds(dt) {
+    const cPos = getClimberWorldPos();
+    for (let i = cheerBirds.length - 1; i >= 0; i--) {
+      const b = cheerBirds[i];
+      b.wingPhase += dt * 17;
+      if (b.leaving) {
+        b.x += b.vx * dt;
+        b.y += b.vy * dt;
+        if (b.y < -80) cheerBirds.splice(i, 1);
+      } else {
+        b.orbitPhase += dt * 2.3;
+        // 大きくなった動物の上空を見やすいアーチ編隊で飛ぶ
+        const spreadX = (i - (cheerBirds.length - 1) * 0.5) * 44;
+        const tx = cPos.x - 10 + spreadX + Math.cos(b.orbitPhase) * 18;
+        const ty = cPos.y - 118 - (i % 2) * 26 + Math.sin(b.orbitPhase * 2) * 11;
+        b.x += (tx - b.x) * Math.min(1, dt * 5.2);
+        b.y += (ty - b.y) * Math.min(1, dt * 5.2);
+
+        if (rng() < dt * 2.0) {
+          particles.push({
+            x: b.x,
+            y: b.y + 10,
+            vx: (rng() - 0.5) * 24,
+            vy: 18 + rng() * 20,
+            r: 3.6,
+            color: b.palette.wing,
+            life: 0.7,
+            maxLife: 0.7,
+            kind: 'petal'
+          });
+        }
+      }
+    }
+  }
+
+  function updateEffects(dt) {
+    for (let i = flyingIcons.length - 1; i >= 0; i--) {
+      const f = flyingIcons[i];
+      f.t += dt;
+      if (f.t >= f.dur) {
+        if (f.onArrive) f.onArrive();
+        flyingIcons.splice(i, 1);
+      }
+    }
+
+    for (const item of savedCollection) {
+      if (item.pop > 0) item.pop = Math.max(0, item.pop - dt * 3);
+    }
+
+    for (let i = speedWindLines.length - 1; i >= 0; i--) {
+      const wl = speedWindLines[i];
+      wl.life -= dt;
+      wl.x -= Math.cos(wl.angle) * wl.speed * dt;
+      wl.y -= Math.sin(wl.angle) * wl.speed * dt;
+      if (wl.life <= 0) speedWindLines.splice(i, 1);
+    }
+
+    for (let i = particles.length - 1; i >= 0; i--) {
+      const p = particles[i];
+      p.life -= dt;
+      p.x += p.vx * dt;
+      p.y += p.vy * dt;
+      if (p.kind === 'confetti') {
+        p.vy += 210 * dt;
+        p.vx *= Math.pow(0.4, dt);
+        p.rot += 5 * dt;
+      } else if (p.kind === 'dust_puff') {
+        p.r += 16 * dt;
+        p.vx *= Math.pow(0.25, dt);
+      }
+      if (p.life <= 0) particles.splice(i, 1);
+    }
+
+    for (let i = chimneyHearts.length - 1; i >= 0; i--) {
+      const h = chimneyHearts[i];
+      h.life -= dt;
+      h.x += h.vx * dt + Math.sin(worldTime * 3 + i) * 8 * dt;
+      h.y += h.vy * dt;
+      h.scale += dt * 0.22;
+      if (h.life <= 0) chimneyHearts.splice(i, 1);
+    }
+  }
+
+  // =========================================================
+  // 描画処理（文字・数字ゼロ、すべて絵画表現）
+  // =========================================================
+  function getBlendedTheme() {
+    const p1 = PHASES[phaseIndex];
+    const p2 = PHASES[targetPhaseIndex];
+    const t = phaseIndex === targetPhaseIndex ? 0 : phaseBlend;
+    return {
+      skyTop: lerpColor(p1.skyTop, p2.skyTop, t),
+      skyMid: lerpColor(p1.skyMid, p2.skyMid, t),
+      skyBot: lerpColor(p1.skyBot, p2.skyBot, t),
+      sunX: lerp(p1.sunPos.x, p2.sunPos.x, t),
+      sunY: lerp(p1.sunPos.y, p2.sunPos.y, t),
+      sunColor: lerpColor(p1.sunColor, p2.sunColor, t),
+      nightRatio: lerp(p1.isNight ? 1 : 0, p2.isNight ? 1 : 0, t),
+      eveningRatio: lerp(phaseIndex === 2 ? 1 : 0, targetPhaseIndex === 2 ? 1 : 0, t),
+      morningRatio: lerp(phaseIndex === 0 ? 1 : 0, targetPhaseIndex === 0 ? 1 : 0, t),
+      farHill: lerpColor(p1.farHill, p2.farHill, t),
+      midHill: lerpColor(p1.midHill, p2.midHill, t),
+      slopeTop: lerpColor(p1.slopeTop, p2.slopeTop, t),
+      slopeSide: lerpColor(p1.slopeSide, p2.slopeSide, t),
+      treeTint: lerpColor(p1.treeTint, p2.treeTint, t)
+    };
+  }
+
+  function render() {
+    const w = canvas.width / dpr;
+    const h = canvas.height / dpr;
+    const theme = getBlendedTheme();
+
+    ctx.save();
+    ctx.scale(dpr, dpr);
+
+    const fullSky = ctx.createLinearGradient(0, 0, 0, h);
+    fullSky.addColorStop(0, rgb(theme.skyTop));
+    fullSky.addColorStop(0.55, rgb(theme.skyMid));
+    fullSky.addColorStop(1, rgb(theme.slopeSide));
+    ctx.fillStyle = fullSky;
+    ctx.fillRect(0, 0, w, h);
+
+    ctx.translate(offsetX, offsetY);
+    ctx.scale(scale, scale);
+
+    // 1. 空・太陽/月・星・雲
+    drawSkyAndCelestial(theme);
+
+    // 2. 遠景山並み・背景木々・時間帯別の環境生き物
+    drawDistantHills(theme);
+    drawBackgroundTrees(theme);
+    drawAmbientCritters(theme);
+
+    // 3. 坂の上に張り出す木
+    drawBranchTrees(theme);
+
+    // 4. メイン坂道・進み具合の路面ステップ石・背面装飾
+    drawMainHill(theme);
+    drawBackDecorations();
+
+    // 5. 坂の途中の目印【背面レイヤー】（旗・花アーチの奥柱・途中の小さな家・頂上の家）
+    drawHillLandmarksBack(theme);
+    drawGoalCottage(theme);
+
+    // 6. ふもとの「時間帯別・次の仲間と荷物の待合切り株」
+    drawWaitingRosterBench(theme);
+
+    // 7. ぶら下がる木の実・丸石、坂道の邪魔な小石、ふもとの落下荷物の山
+    drawHangingNuts();
+    drawPathPebbles();
+    drawFallenPile();
+
+    // 8. 大きく描かれた動物と荷物 ＋ 光る輪と手の印 ＋ スピード風の線
+    drawSpeedWindLines();
+    drawClimberAndSupport();
+
+    // 9. 坂の途中の目印【前面レイヤー】（花アーチの手前花冠を動物がくぐる立体表現）
+    drawHillLandmarksFront();
+
+    // 10. 転がる木の実・丸石
+    drawRollingHazards();
+
+    // 11. 大きくくっきりした応援の鳥たち
+    drawCheerBirds();
+
+    // 12. 前景の草花とパーティクル（足元の土煙パフ・花吹雪）
+    drawFrontDecorations();
+    drawParticles();
+
+    // 13. 細く明るい上下コレクション帯（小さな明るい丸枠14個ずつ）
+    drawSlimCollectionBands();
+
+    // 14. 飛んでいくスタンプアイコン＆右上サウンドボタン
+    drawFlyingIcons();
+    drawSoundToggleIcon();
+
+    ctx.restore();
+  }
+
+  function drawSkyAndCelestial(theme) {
+    const grad = ctx.createLinearGradient(0, 0, 0, 730);
+    grad.addColorStop(0, rgb(theme.skyTop));
+    grad.addColorStop(0.55, rgb(theme.skyMid));
+    grad.addColorStop(1, rgb(theme.skyBot));
+    ctx.fillStyle = grad;
+    ctx.fillRect(-200, -100, VW + 400, 860);
+
+    if (theme.nightRatio > 0.05) {
+      for (const st of stars) {
+        const twinkle = 0.45 + 0.55 * Math.sin(worldTime * 2.6 + st.phase);
+        ctx.fillStyle = `rgba(255, 250, 210, ${theme.nightRatio * twinkle})`;
+        ctx.beginPath();
+        ctx.arc(st.x, st.y, st.r, 0, Math.PI * 2);
+        ctx.fill();
+      }
+    }
+
+    ctx.save();
+    ctx.translate(theme.sunX, theme.sunY);
+    const glow = ctx.createRadialGradient(0, 0, 10, 0, 0, 92);
+    glow.addColorStop(0, rgb(theme.sunColor, 0.58));
+    glow.addColorStop(1, rgb(theme.sunColor, 0));
+    ctx.fillStyle = glow;
+    ctx.beginPath();
+    ctx.arc(0, 0, 92, 0, Math.PI * 2);
+    ctx.fill();
+
+    ctx.fillStyle = rgb(theme.sunColor);
+    ctx.beginPath();
+    ctx.arc(0, 0, 38, 0, Math.PI * 2);
+    ctx.fill();
+
+    if (theme.nightRatio > 0.35) {
+      ctx.fillStyle = rgb(theme.skyTop, Math.min(1, (theme.nightRatio - 0.35) * 1.6));
+      ctx.beginPath();
+      ctx.arc(13, -7, 33, 0, Math.PI * 2);
+      ctx.fill();
+    }
+    ctx.restore();
+
+    const cloudAlpha = 0.82 - theme.nightRatio * 0.55;
+    for (const c of clouds) {
+      ctx.fillStyle = `rgba(255, 252, 246, ${cloudAlpha})`;
+      ctx.beginPath();
+      ctx.arc(c.x, c.y, c.w * 0.26, 0, Math.PI * 2);
+      ctx.arc(c.x + c.w * 0.22, c.y - 10, c.w * 0.31, 0, Math.PI * 2);
+      ctx.arc(c.x + c.w * 0.48, c.y - 2, c.w * 0.24, 0, Math.PI * 2);
+      ctx.fill();
+    }
+  }
+
+  function drawDistantHills(theme) {
+    ctx.fillStyle = rgb(theme.farHill);
+    ctx.beginPath();
+    ctx.moveTo(-200, 750);
+    ctx.quadraticCurveTo(180, 395, 560, 475);
+    ctx.quadraticCurveTo(920, 545, 1400, 325);
+    ctx.lineTo(1400, 860);
+    ctx.closePath();
+    ctx.fill();
+
+    ctx.fillStyle = rgb(theme.midHill);
+    ctx.beginPath();
+    ctx.moveTo(-200, 770);
+    ctx.quadraticCurveTo(320, 530, 700, 438);
+    ctx.quadraticCurveTo(1040, 355, 1400, 398);
+    ctx.lineTo(1400, 860);
+    ctx.closePath();
+    ctx.fill();
+  }
+
+  function drawBackgroundTrees(theme) {
+    for (const tr of bgTrees) {
+      const pt = getHillPoint(tr.s);
+      const tx = tr.x;
+      const ty = pt.y + 8;
+      const sz = tr.size;
+      const sway = Math.sin(worldTime * 1.4 + tx * 0.02) * 3;
+
+      ctx.save();
+      ctx.translate(tx, ty);
+      ctx.scale(sz, sz);
+
+      ctx.fillStyle = '#7c583c';
+      ctx.beginPath();
+      ctx.moveTo(-9, 10);
+      ctx.lineTo(-5, -62);
+      ctx.lineTo(5, -62);
+      ctx.lineTo(9, 10);
+      ctx.closePath();
+      ctx.fill();
+
+      const leafBase = theme.treeTint;
+      const leafLight = lerpColor(leafBase, [225, 248, 170], 0.26);
+      if (tr.kind === 1) {
+        for (let k = 0; k < 3; k++) {
+          ctx.fillStyle = k === 2 ? rgb(leafLight) : rgb(leafBase);
+          ctx.beginPath();
+          ctx.moveTo(sway * (k + 1) * 0.4, -125 + k * 24);
+          ctx.lineTo(-38 - k * 5, -68 + k * 26);
+          ctx.lineTo(38 + k * 5, -68 + k * 26);
+          ctx.closePath();
+          ctx.fill();
+        }
+      } else {
+        ctx.fillStyle = rgb(leafBase);
+        ctx.beginPath();
+        ctx.arc(-18 + sway * 0.5, -72, 28, 0, Math.PI * 2);
+        ctx.arc(18 + sway * 0.5, -70, 27, 0, Math.PI * 2);
+        ctx.arc(sway * 0.7, -96, 33, 0, Math.PI * 2);
+        ctx.fill();
+
+        ctx.fillStyle = rgb(leafLight);
+        ctx.beginPath();
+        ctx.arc(-4 + sway * 0.7, -101, 20, 0, Math.PI * 2);
+        ctx.fill();
+      }
+      ctx.restore();
+    }
+  }
+
+  function drawBranchTrees(theme) {
+    const leafCol = lerpColor(theme.treeTint, [74, 152, 72], 0.35);
+    const leafHi = lerpColor(leafCol, [235, 248, 175], 0.28);
+
+    for (const bt of branchTrees) {
+      ctx.save();
+      ctx.strokeStyle = '#6d4a31';
+      ctx.lineCap = 'round';
+      ctx.lineWidth = 22;
+      ctx.beginPath();
+      ctx.moveTo(bt.baseX, bt.baseY + 25);
+      ctx.quadraticCurveTo(bt.baseX - 8, bt.branchEndY + 70, bt.baseX + 12, bt.branchEndY + 12);
+      ctx.stroke();
+
+      ctx.lineWidth = 14;
+      ctx.beginPath();
+      ctx.moveTo(bt.baseX + 6, bt.branchEndY + 36);
+      ctx.quadraticCurveTo((bt.baseX + bt.branchEndX) * 0.5, bt.branchEndY - 8, bt.branchEndX + 16, bt.branchEndY + 4);
+      ctx.stroke();
+
+      ctx.fillStyle = rgb(leafCol);
+      ctx.beginPath();
+      ctx.arc(bt.baseX + 8, bt.branchEndY - 12, 46, 0, Math.PI * 2);
+      ctx.arc(bt.baseX + 54, bt.branchEndY - 18, 42, 0, Math.PI * 2);
+      ctx.arc(bt.branchEndX - 10, bt.branchEndY - 14, 38, 0, Math.PI * 2);
+      ctx.arc(bt.branchEndX + 24, bt.branchEndY - 4, 30, 0, Math.PI * 2);
+      ctx.fill();
+
+      ctx.fillStyle = rgb(leafHi);
+      ctx.beginPath();
+      ctx.arc(bt.baseX + 44, bt.branchEndY - 28, 24, 0, Math.PI * 2);
+      ctx.arc(bt.branchEndX - 6, bt.branchEndY - 22, 20, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.restore();
+    }
+  }
+
+  function drawAmbientCritters(theme) {
+    for (const c of ambientCritters) {
+      const x = c.x + Math.sin(worldTime * 1.1 + c.seed) * 42;
+      const y = c.y + Math.cos(worldTime * 1.5 + c.seed * 1.3) * 24;
+
+      if (theme.nightRatio > 0.35) {
+        const pulse = 0.35 + 0.65 * Math.abs(Math.sin(worldTime * 2.5 + c.seed));
+        const a = theme.nightRatio * pulse;
+        const g = ctx.createRadialGradient(x, y, 1, x, y, 16);
+        g.addColorStop(0, `rgba(245, 255, 140, ${a})`);
+        g.addColorStop(1, 'rgba(180, 255, 90, 0)');
+        ctx.fillStyle = g;
+        ctx.beginPath();
+        ctx.arc(x, y, 16, 0, Math.PI * 2);
+        ctx.fill();
+      } else if (theme.eveningRatio > 0.35) {
+        ctx.save();
+        ctx.translate(x, y);
+        ctx.globalAlpha = theme.eveningRatio;
+        ctx.strokeStyle = '#d93829';
+        ctx.lineWidth = 2.5;
+        ctx.beginPath();
+        ctx.moveTo(-8, 0);
+        ctx.lineTo(10, 0);
+        ctx.stroke();
+        ctx.fillStyle = 'rgba(255,245,235,0.75)';
+        const wf = Math.sin(worldTime * 26 + c.seed) * 4;
+        ctx.beginPath();
+        ctx.ellipse(-2, -3 - wf * 0.3, 7, 2.5, -0.3, 0, Math.PI * 2);
+        ctx.ellipse(-2, 3 + wf * 0.3, 7, 2.5, 0.3, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.restore();
+      } else if (theme.morningRatio > 0.4) {
+        const tw = 0.3 + 0.7 * Math.abs(Math.sin(worldTime * 2 + c.seed));
+        ctx.fillStyle = `rgba(255, 255, 240, ${theme.morningRatio * tw * 0.75})`;
+        ctx.beginPath();
+        ctx.arc(x, y + 70, 3.2, 0, Math.PI * 2);
+        ctx.fill();
+      } else {
+        ctx.save();
+        ctx.translate(x, y);
+        const wing = 0.35 + 0.65 * Math.abs(Math.sin(worldTime * 11 + c.seed));
+        ctx.scale(1, wing);
+        ctx.fillStyle = c.seed % 2 > 1 ? '#ffe66d' : '#ffb8d1';
+        ctx.beginPath();
+        ctx.arc(-5, -3, 5.5, 0, Math.PI * 2);
+        ctx.arc(5, -3, 5.5, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.restore();
+      }
+    }
+  }
+
+  function drawMainHill(theme) {
+    ctx.fillStyle = rgb(theme.slopeSide);
+    ctx.beginPath();
+    ctx.moveTo(-200, getHillGroundY(0) + 30);
+    for (let x = 0; x <= VW + 200; x += 24) {
+      ctx.lineTo(x, getHillGroundY(x));
+    }
+    ctx.lineTo(VW + 200, VH + 150);
+    ctx.lineTo(-200, VH + 150);
+    ctx.closePath();
+    ctx.fill();
+
+    // 坂道の土の小道リボン（大きな動物に合わせて少し幅広に）
+    ctx.fillStyle = rgb(theme.slopeTop);
+    ctx.beginPath();
+    ctx.moveTo(-100, getHillGroundY(0) - 12);
+    for (let x = 0; x <= VW + 120; x += 20) {
+      ctx.lineTo(x, getHillGroundY(x) - 14);
+    }
+    for (let x = VW + 120; x >= -100; x -= 20) {
+      ctx.lineTo(x, getHillGroundY(x) + 26);
+    }
+    ctx.closePath();
+    ctx.fill();
+
+    // 坂道の進み具合が視覚的にリズムよく分かる飛び石模様（動物が過ぎた場所までほんのり明るく灯る）
+    for (let i = 1; i <= 14; i++) {
+      const s = i / 15;
+      const pt = getHillPoint(s);
+      const ang = getHillAngle(s);
+      const reached = climber && climber.s >= s;
+      ctx.save();
+      ctx.translate(pt.x, pt.y + 6);
+      ctx.rotate(ang);
+      ctx.fillStyle = reached ? 'rgba(255, 246, 190, 0.78)' : 'rgba(180, 148, 102, 0.38)';
+      ctx.beginPath();
+      ctx.ellipse(0, 0, 13, 5, 0, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.restore();
+    }
+
+    ctx.strokeStyle = rgb(lerpColor(theme.slopeSide, [245, 255, 190], 0.32));
+    ctx.lineWidth = 5;
+    ctx.beginPath();
+    for (let x = 0; x <= VW + 80; x += 20) {
+      const y = getHillGroundY(x) + 26;
+      if (x === 0) ctx.moveTo(x, y);
+      else ctx.lineTo(x, y);
+    }
+    ctx.stroke();
+
+    // ふもとの荷物ストッパー柵
+    ctx.fillStyle = '#7a5234';
+    ctx.beginPath();
+    ctx.roundRect(38, 636, 18, 56, 7);
+    ctx.roundRect(22, 650, 16, 46, 6);
+    ctx.fill();
+    ctx.fillStyle = '#a4744d';
+    ctx.beginPath();
+    ctx.ellipse(47, 638, 9, 4, 0, 0, Math.PI * 2);
+    ctx.fill();
+  }
+
+  // =========================================================
+  // 坂の途中の目印（旗・花のアーチ・小さな家・ゴール前小旗）
+  // 坂の右半分が間延びせず、どこまで登ったか楽しく見える設計
+  // =========================================================
+  function drawHillLandmarksBack(theme) {
+    for (const lm of hillLandmarks) {
+      const pt = getHillPoint(lm.s);
+      const pop = 1 + Math.sin(lm.bounce * Math.PI) * 0.16;
+
+      ctx.save();
+      ctx.translate(pt.x, pt.y);
+      ctx.scale(pop, pop);
+
+      if (lm.kind === 'flag_garland') {
+        // 目印1 (s=0.26): カラフルな2本旗ポール
+        ctx.strokeStyle = '#7f4f24';
+        ctx.lineWidth = 6;
+        ctx.lineCap = 'round';
+        ctx.beginPath();
+        ctx.moveTo(0, -4);
+        ctx.lineTo(0, -96);
+        ctx.stroke();
+
+        ctx.fillStyle = '#ffd166';
+        ctx.beginPath();
+        ctx.arc(0, -99, 7, 0, Math.PI * 2);
+        ctx.fill();
+
+        const wave = Math.sin(worldTime * (lm.passed ? 10 : 3.5)) * (lm.passed ? 7 : 3);
+        ctx.fillStyle = lm.passed ? '#ff5c8a' : '#ff9ebb';
+        ctx.beginPath();
+        ctx.moveTo(2, -94);
+        ctx.quadraticCurveTo(24, -90 + wave, 46, -82 + wave * 0.6);
+        ctx.lineTo(2, -70);
+        ctx.closePath();
+        ctx.fill();
+
+        ctx.fillStyle = lm.passed ? '#4ecdc4' : '#98e2dc';
+        ctx.beginPath();
+        ctx.moveTo(2, -66);
+        ctx.quadraticCurveTo(20, -63 - wave, 36, -56 - wave * 0.5);
+        ctx.lineTo(2, -46);
+        ctx.closePath();
+        ctx.fill();
+
+        if (lm.passed) {
+          ctx.fillStyle = '#ffe66d';
+          drawStarSparkle(18, -110, 9);
+        }
+
+      } else if (lm.kind === 'flower_arch') {
+        // 目印2 (s=0.51): 坂道をまたぐお花のアーチ【奥側の支柱とアーチ背面】
+        ctx.strokeStyle = '#6c9a4b';
+        ctx.lineWidth = 11;
+        ctx.lineCap = 'round';
+        ctx.beginPath();
+        ctx.moveTo(-16, -12);
+        ctx.quadraticCurveTo(-18, -126, 12, -118);
+        ctx.stroke();
+
+        // 奥側の葉っぱと花
+        const archCols = ['#ff6b8b', '#ffd93d', '#74c0fc', '#ff9f43'];
+        for (let a = 0; a < 5; a++) {
+          const t = a / 4;
+          const fx = lerp(-16, 14, t);
+          const fy = -82 - Math.sin(t * Math.PI) * 38;
+          ctx.fillStyle = '#52b788';
+          ctx.beginPath();
+          ctx.arc(fx, fy, 11, 0, Math.PI * 2);
+          ctx.fill();
+          ctx.fillStyle = archCols[a % archCols.length];
+          ctx.beginPath();
+          ctx.arc(fx, fy, 6.5, 0, Math.PI * 2);
+          ctx.fill();
+        }
+
+      } else if (lm.kind === 'way_house') {
+        // 目印3 (s=0.76): 坂の右半分にある可愛い「途中の小さな家（どんぐり屋根の小屋）」
+        ctx.save();
+        ctx.translate(0, -14);
+
+        // 小さな煙突
+        ctx.fillStyle = '#8d5b3c';
+        ctx.fillRect(15, -86, 11, 24);
+
+        // 壁
+        ctx.fillStyle = '#fff1d6';
+        ctx.strokeStyle = '#c69c6d';
+        ctx.lineWidth = 2.5;
+        ctx.beginPath();
+        ctx.roundRect(-30, -58, 60, 56, 10);
+        ctx.fill();
+        ctx.stroke();
+
+        // 青緑の三角とんがり屋根
+        ctx.fillStyle = lm.passed ? '#2ec4b6' : '#56ab91';
+        ctx.beginPath();
+        ctx.moveTo(-40, -54);
+        ctx.quadraticCurveTo(0, -108, 40, -54);
+        ctx.closePath();
+        ctx.fill();
+
+        // 小さな木の扉
+        ctx.fillStyle = '#9c6644';
+        ctx.beginPath();
+        ctx.roundRect(-10, -32, 18, 30, [9, 9, 0, 0]);
+        ctx.fill();
+
+        // 丸小窓（動物が通過したあとや夜はピカッと暖かく灯る）
+        const lit = lm.passed || theme.nightRatio > 0.3;
+        ctx.fillStyle = lit ? '#ffe066' : '#a8dadc';
+        ctx.beginPath();
+        ctx.arc(16, -34, 8, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.strokeStyle = '#8d5b3c';
+        ctx.lineWidth = 2;
+        ctx.stroke();
+
+        // 家の横の小さな花壇
+        ctx.fillStyle = '#ff758f';
+        ctx.beginPath();
+        ctx.arc(-22, -6, 5, 0, Math.PI * 2);
+        ctx.arc(-14, -5, 4.5, 0, Math.PI * 2);
+        ctx.fill();
+
+        if (lm.passed) {
+          ctx.fillStyle = '#ff85a1';
+          drawHeartShape(20, -98 - Math.sin(worldTime * 4) * 4, 9, '#ff85a1');
+        }
+        ctx.restore();
+
+      } else {
+        // 目印4 (s=0.91): ゴール手前の星つき小旗
+        ctx.strokeStyle = '#8d5b3c';
+        ctx.lineWidth = 5;
+        ctx.beginPath();
+        ctx.moveTo(0, -4);
+        ctx.lineTo(0, -72);
+        ctx.stroke();
+        const wv = Math.sin(worldTime * 5 + 1) * 4;
+        ctx.fillStyle = lm.passed ? '#ffd166' : '#ffe8a3';
+        ctx.beginPath();
+        ctx.moveTo(2, -70);
+        ctx.lineTo(32, -60 + wv);
+        ctx.lineTo(2, -50);
+        ctx.closePath();
+        ctx.fill();
+      }
+
+      ctx.restore();
+    }
+  }
+
+  function drawHillLandmarksFront() {
+    // 花のアーチの「手前側の柱と花飾り」を動物より手前に描くことで、動物がアーチをくぐり抜ける！
+    const lm = hillLandmarks[1];
+    if (!lm) return;
+    const pt = getHillPoint(lm.s);
+    const pop = 1 + Math.sin(lm.bounce * Math.PI) * 0.16;
+
+    ctx.save();
+    ctx.translate(pt.x, pt.y);
+    ctx.scale(pop, pop);
+
+    ctx.strokeStyle = '#52b788';
+    ctx.lineWidth = 11;
+    ctx.lineCap = 'round';
+    ctx.beginPath();
+    ctx.moveTo(18, 22);
+    ctx.quadraticCurveTo(24, -112, 6, -118);
+    ctx.stroke();
+
+    const cols = ['#ff5c8a', '#ffe66d', '#ff9f1c', '#a855f7', '#72efdd'];
+    for (let i = 0; i < 6; i++) {
+      const t = i / 5;
+      const fx = lerp(2, 20, t);
+      const fy = lerp(-118, -24, t * t);
+      ctx.fillStyle = '#40916c';
+      ctx.beginPath();
+      ctx.arc(fx, fy, 11, 0, Math.PI * 2);
+      ctx.fill();
+
+      ctx.fillStyle = cols[i % cols.length];
+      const petalR = lm.passed ? 8 : 6.5;
+      ctx.beginPath();
+      ctx.arc(fx, fy, petalR, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.fillStyle = '#fff3b0';
+      ctx.beginPath();
+      ctx.arc(fx, fy, 3, 0, Math.PI * 2);
+      ctx.fill();
+    }
+
+    if (lm.passed) {
+      ctx.fillStyle = '#ffe66d';
+      drawStarSparkle(6, -134, 10);
+    }
+
+    ctx.restore();
+  }
+
+  // =========================================================
+  // 時間帯ごとの「動物と荷物の入れ替わり」が見えるふもとの待合切り株
+  // =========================================================
+  function drawWaitingRosterBench(theme) {
+    if (!waitingBuddy) return;
+    const bx = 132;
+    const by = 682;
+
+    ctx.save();
+    ctx.translate(bx, by);
+
+    // 時間帯モチーフの小さな飾りポール（朝：太陽と若葉／昼：ひまわり／夕：夕焼け提灯／夜：三日月ランタン）
+    ctx.strokeStyle = '#7f4f24';
+    ctx.lineWidth = 4.5;
+    ctx.beginPath();
+    ctx.moveTo(-36, 2);
+    ctx.lineTo(-36, -68);
+    ctx.stroke();
+
+    const pIdx = targetPhaseIndex;
+    if (pIdx === 0) {
+      // 朝モチーフ
+      ctx.fillStyle = '#ffd166';
+      ctx.beginPath();
+      ctx.arc(-36, -74, 11, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.fillStyle = '#80ed99';
+      ctx.beginPath();
+      ctx.ellipse(-28, -56, 7, 4, -0.4, 0, Math.PI * 2);
+      ctx.fill();
+    } else if (pIdx === 1) {
+      // 昼モチーフ（ひまわり）
+      ctx.fillStyle = '#ffb703';
+      for (let a = 0; a < 8; a++) {
+        const ang = (a * Math.PI) / 4;
+        ctx.beginPath();
+        ctx.arc(-36 + Math.cos(ang) * 9, -74 + Math.sin(ang) * 9, 4.5, 0, Math.PI * 2);
+        ctx.fill();
+      }
+      ctx.fillStyle = '#7f4f24';
+      ctx.beginPath();
+      ctx.arc(-36, -74, 6, 0, Math.PI * 2);
+      ctx.fill();
+    } else if (pIdx === 2) {
+      // 夕方モチーフ（オレンジ提灯）
+      ctx.fillStyle = '#ff7b54';
+      ctx.beginPath();
+      ctx.ellipse(-36, -70, 10, 12, 0, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.fillStyle = '#ffe66d';
+      ctx.beginPath();
+      ctx.arc(-36, -70, 5, 0, Math.PI * 2);
+      ctx.fill();
+    } else {
+      // 夜モチーフ（光る三日月ランタン）
+      const lg = ctx.createRadialGradient(-36, -72, 2, -36, -72, 26);
+      lg.addColorStop(0, 'rgba(255, 244, 160, 0.85)');
+      lg.addColorStop(1, 'rgba(255, 244, 160, 0)');
+      ctx.fillStyle = lg;
+      ctx.beginPath();
+      ctx.arc(-36, -72, 26, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.fillStyle = '#fff3b0';
+      ctx.beginPath();
+      ctx.arc(-36, -72, 9, 0, Math.PI * 2);
+      ctx.fill();
+    }
+
+    // 待合切り株ベンチ
+    ctx.fillStyle = '#8d5b3c';
+    ctx.beginPath();
+    ctx.roundRect(-24, -14, 52, 18, 6);
+    ctx.fill();
+    ctx.fillStyle = '#ddb892';
+    ctx.beginPath();
+    ctx.ellipse(2, -14, 26, 6, 0, 0, Math.PI * 2);
+    ctx.fill();
+
+    // 次に運ぶ仲間と専用荷物がちょこんと揺れながら出番を待っている
+    const hop = Math.abs(Math.sin(worldTime * 3.2)) * 3 + phaseBannerPulse * 8;
+    ctx.save();
+    ctx.translate(-4, -15 - hop);
+    ctx.scale(0.95, 0.95);
+    drawAnimal(waitingBuddy.animal, 'walk', worldTime * 2);
+    ctx.restore();
+
+    ctx.save();
+    ctx.translate(22, -24 - hop * 0.5);
+    drawCargo(waitingBuddy.cargo, 0, 0, 17);
+    ctx.restore();
+
+    ctx.restore();
+  }
+
+  function drawBackDecorations() {
+    for (const rk of forestRocks) {
+      ctx.save();
+      ctx.translate(rk.x, rk.y);
+      if (rk.kind === 'rock') {
+        ctx.fillStyle = '#8b939c';
+        ctx.beginPath();
+        ctx.ellipse(0, 0, rk.r * 1.15, rk.r * 0.78, -0.1, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.fillStyle = '#aeb6bf';
+        ctx.beginPath();
+        ctx.ellipse(-rk.r * 0.25, -rk.r * 0.22, rk.r * 0.6, rk.r * 0.35, -0.2, 0, Math.PI * 2);
+        ctx.fill();
+      } else {
+        ctx.fillStyle = '#785032';
+        ctx.beginPath();
+        ctx.roundRect(-rk.r, -rk.r * 0.7, rk.r * 2, rk.r * 1.2, 4);
+        ctx.fill();
+        ctx.fillStyle = '#cfa372';
+        ctx.beginPath();
+        ctx.ellipse(0, -rk.r * 0.7, rk.r, rk.r * 0.36, 0, 0, Math.PI * 2);
+        ctx.fill();
+      }
+      ctx.restore();
+    }
+
+    for (const fl of forestFlora) {
+      if (!fl.front) drawSingleFlora(fl);
+    }
+  }
+
+  function drawFrontDecorations() {
+    for (const fl of forestFlora) {
+      if (fl.front) drawSingleFlora(fl);
+    }
+  }
+
+  function drawSingleFlora(fl) {
+    const sway = Math.sin(worldTime * 2.3 + fl.swayOffset) * 0.12 + fl.bend;
+    ctx.save();
+    ctx.translate(fl.x, fl.y);
+    ctx.rotate(sway);
+
+    ctx.strokeStyle = '#53a648';
+    ctx.lineWidth = 3;
+    ctx.lineCap = 'round';
+    ctx.beginPath();
+    ctx.moveTo(0, 0);
+    ctx.quadraticCurveTo(-6, -10, -9, -16);
+    ctx.moveTo(0, 0);
+    ctx.quadraticCurveTo(5, -11, 8, -17);
+    ctx.stroke();
+
+    if (fl.type === 0) {
+      ctx.strokeStyle = '#4c9c42';
+      ctx.beginPath();
+      ctx.moveTo(0, 0);
+      ctx.lineTo(0, -22);
+      ctx.stroke();
+      ctx.fillStyle = '#ff7695';
+      for (let a = 0; a < 5; a++) {
+        const ang = (a * Math.PI * 2) / 5;
+        ctx.beginPath();
+        ctx.arc(Math.cos(ang) * 5, -23 + Math.sin(ang) * 5, 4, 0, Math.PI * 2);
+        ctx.fill();
+      }
+      ctx.fillStyle = '#ffe66d';
+      ctx.beginPath();
+      ctx.arc(0, -23, 3.2, 0, Math.PI * 2);
+      ctx.fill();
+    } else if (fl.type === 1) {
+      ctx.strokeStyle = '#4c9c42';
+      ctx.beginPath();
+      ctx.moveTo(0, 0);
+      ctx.lineTo(1, -19);
+      ctx.stroke();
+      ctx.fillStyle = '#ffd93d';
+      ctx.beginPath();
+      ctx.arc(1, -21, 6.5, 0, Math.PI * 2);
+      ctx.fill();
+    } else if (fl.type === 2) {
+      ctx.strokeStyle = '#4c9c42';
+      ctx.beginPath();
+      ctx.moveTo(0, 0);
+      ctx.quadraticCurveTo(3, -15, 8, -20);
+      ctx.stroke();
+      ctx.fillStyle = '#74c0fc';
+      ctx.beginPath();
+      ctx.arc(8, -17, 4.5, 0, Math.PI * 2);
+      ctx.arc(4, -22, 4, 0, Math.PI * 2);
+      ctx.fill();
+    } else {
+      ctx.fillStyle = '#f5ead6';
+      ctx.beginPath();
+      ctx.roundRect(-3, -11, 6, 11, 2);
+      ctx.fill();
+      ctx.fillStyle = '#e85d56';
+      ctx.beginPath();
+      ctx.arc(0, -10, 8, Math.PI, 0);
+      ctx.fill();
+      ctx.fillStyle = '#ffffff';
+      ctx.beginPath();
+      ctx.arc(-3, -13, 1.6, 0, Math.PI * 2);
+      ctx.arc(3, -12, 1.4, 0, Math.PI * 2);
+      ctx.fill();
+    }
+    ctx.restore();
+  }
+
+  function drawGoalCottage(theme) {
+    const hx = 1090;
+    const hy = 303;
+    ctx.save();
+    ctx.translate(hx, hy);
+
+    ctx.fillStyle = '#9c6644';
+    ctx.fillRect(22, -152, 20, 44);
+    ctx.fillStyle = '#7f4f24';
+    ctx.fillRect(19, -156, 26, 7);
+
+    ctx.fillStyle = '#f5e6cc';
+    ctx.beginPath();
+    ctx.roundRect(-54, -96, 108, 96, 14);
+    ctx.fill();
+    ctx.strokeStyle = '#c29b6c';
+    ctx.lineWidth = 3;
+    ctx.stroke();
+
+    ctx.fillStyle = '#e05a47';
+    ctx.beginPath();
+    ctx.moveTo(-72, -90);
+    ctx.quadraticCurveTo(0, -174, 72, -90);
+    ctx.quadraticCurveTo(0, -80, -72, -90);
+    ctx.fill();
+
+    ctx.fillStyle = 'rgba(255,255,255,0.82)';
+    ctx.beginPath();
+    ctx.ellipse(-28, -110, 9, 6, -0.3, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.beginPath();
+    ctx.ellipse(6, -126, 11, 7, 0.1, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.beginPath();
+    ctx.ellipse(34, -106, 8, 5.5, 0.3, 0, Math.PI * 2);
+    ctx.fill();
+
+    const doorOpen = climber && climber.state === 'celebrating';
+    ctx.fillStyle = doorOpen ? '#ffe082' : '#8d5b3c';
+    ctx.beginPath();
+    ctx.roundRect(-22, -60, 34, 60, [17, 17, 0, 0]);
+    ctx.fill();
+    if (!doorOpen) {
+      ctx.fillStyle = '#ffd166';
+      ctx.beginPath();
+      ctx.arc(4, -29, 3.4, 0, Math.PI * 2);
+      ctx.fill();
+    }
+
+    const lampGlow = 0.38 + theme.nightRatio * 0.62;
+    ctx.fillStyle = `rgba(255, 224, 125, ${lampGlow})`;
+    ctx.beginPath();
+    ctx.arc(28, -54, 14, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.strokeStyle = '#8d5b3c';
+    ctx.lineWidth = 3;
+    ctx.stroke();
+
+    ctx.fillStyle = '#5c4033';
+    ctx.fillRect(-60, -58, 8, 4);
+    ctx.fillStyle = `rgba(255, 232, 130, ${0.48 + theme.nightRatio * 0.52})`;
+    ctx.beginPath();
+    ctx.arc(-60, -48, 7, 0, Math.PI * 2);
+    ctx.fill();
+    if (theme.nightRatio > 0.25) {
+      const lg = ctx.createRadialGradient(-60, -48, 2, -60, -48, 40);
+      lg.addColorStop(0, `rgba(255, 225, 120, ${theme.nightRatio * 0.55})`);
+      lg.addColorStop(1, 'rgba(255, 225, 120, 0)');
+      ctx.fillStyle = lg;
+      ctx.beginPath();
+      ctx.arc(-60, -48, 40, 0, Math.PI * 2);
+      ctx.fill();
+    }
+
+    ctx.restore();
+
+    for (const h of chimneyHearts) {
+      const a = Math.max(0, h.life / h.maxLife);
+      drawHeartShape(h.x, h.y, 12 * h.scale, `rgba(255, 182, 205, ${a * 0.85})`);
+    }
+  }
+
+  function drawHeartShape(x, y, size, color) {
+    ctx.save();
+    ctx.translate(x, y);
+    ctx.fillStyle = color;
+    ctx.beginPath();
+    ctx.moveTo(0, size * 0.35);
+    ctx.bezierCurveTo(-size, -size * 0.35, -size * 0.5, -size, 0, -size * 0.4);
+    ctx.bezierCurveTo(size * 0.5, -size, size, -size * 0.35, 0, size * 0.35);
+    ctx.fill();
+    ctx.restore();
+  }
+
+  function drawStarSparkle(x, y, r) {
+    ctx.beginPath();
+    ctx.moveTo(x, y - r);
+    ctx.quadraticCurveTo(x, y, x + r, y);
+    ctx.quadraticCurveTo(x, y, x, y + r);
+    ctx.quadraticCurveTo(x, y, x - r, y);
+    ctx.quadraticCurveTo(x, y, x, y - r);
+    ctx.fill();
+  }
+
+  function drawHangingNuts() {
+    for (const nut of hangingNuts) {
+      if (!nut.active) continue;
+      const sway = Math.sin(worldTime * 3.4 + nut.wobble) * 0.14;
+      ctx.save();
+      ctx.translate(nut.homeX, nut.homeY);
+
+      if (nut.kind !== 'boulder') {
+        ctx.strokeStyle = '#5c3d28';
+        ctx.lineWidth = 3;
+        ctx.beginPath();
+        ctx.moveTo(0, -18);
+        ctx.lineTo(0, 0);
+        ctx.stroke();
+      }
+
+      ctx.rotate(sway);
+      drawHazardBody(nut.kind, 0, 0, nut.kind === 'boulder' ? 21 : 17);
+
+      const glint = Math.max(0, Math.sin(worldTime * 2.8 + nut.wobble));
+      if (glint > 0.65) {
+        const gs = (glint - 0.65) * 2.8;
+        ctx.fillStyle = 'rgba(255, 255, 230, 0.85)';
+        drawStarSparkle(12, -12, 7.5 * gs);
+      }
+      ctx.restore();
+    }
+  }
+
+  function drawHazardBody(kind, x, y, r) {
+    ctx.save();
+    ctx.translate(x, y);
+    if (kind === 'nut') {
+      ctx.fillStyle = '#9c5a2b';
+      ctx.beginPath();
+      ctx.arc(0, 2, r, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.fillStyle = '#5e3416';
+      ctx.beginPath();
+      ctx.ellipse(0, -r * 0.55, r * 0.95, r * 0.45, 0, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.fillStyle = 'rgba(255,255,255,0.3)';
+      ctx.beginPath();
+      ctx.arc(-r * 0.35, 0, r * 0.25, 0, Math.PI * 2);
+      ctx.fill();
+    } else if (kind === 'pinecone') {
+      ctx.fillStyle = '#7f4f28';
+      ctx.beginPath();
+      ctx.ellipse(0, 2, r * 0.85, r * 1.1, 0, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.strokeStyle = '#a87042';
+      ctx.lineWidth = 2;
+      ctx.beginPath();
+      ctx.arc(0, -3, r * 0.55, 0.2, Math.PI - 0.2);
+      ctx.arc(0, 3, r * 0.62, 0.2, Math.PI - 0.2);
+      ctx.stroke();
+    } else if (kind === 'apple_green') {
+      ctx.fillStyle = '#8ac926';
+      ctx.beginPath();
+      ctx.arc(0, 2, r * 0.95, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.fillStyle = 'rgba(255,255,255,0.4)';
+      ctx.beginPath();
+      ctx.arc(-r * 0.3, -r * 0.2, r * 0.26, 0, Math.PI * 2);
+      ctx.fill();
+    } else {
+      ctx.fillStyle = '#7e868f';
+      ctx.beginPath();
+      ctx.arc(0, 0, r, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.fillStyle = '#a4adb7';
+      ctx.beginPath();
+      ctx.arc(-r * 0.25, -r * 0.25, r * 0.45, 0, Math.PI * 2);
+      ctx.fill();
+    }
+    ctx.restore();
+  }
+
+  function drawPathPebbles() {
+    for (const peb of pathPebbles) {
+      if (peb.cleared && peb.y > VH + 40) continue;
+      ctx.save();
+      const sx = peb.shake > 0 ? Math.sin(worldTime * 45) * 3.5 * peb.shake : 0;
+      ctx.translate(peb.x + sx, peb.y);
+      ctx.rotate(peb.rot);
+      ctx.fillStyle = '#7d7870';
+      ctx.beginPath();
+      ctx.ellipse(0, 0, peb.r * 1.15, peb.r * 0.82, 0, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.fillStyle = '#a9a39a';
+      ctx.beginPath();
+      ctx.ellipse(-3, -3, peb.r * 0.55, peb.r * 0.35, -0.2, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.restore();
+    }
+  }
+
+  function drawRollingHazards() {
+    for (const hz of rollingHazards) {
+      ctx.save();
+      ctx.translate(hz.x, hz.y);
+      ctx.rotate(hz.angle);
+      drawHazardBody(hz.kind, 0, 0, hz.r);
+      ctx.restore();
+    }
+  }
+
+  function drawFallenPile() {
+    for (const item of fallenPile) {
+      ctx.save();
+      const jx = item.jolt > 0 ? Math.sin(worldTime * 42) * 4 * item.jolt : 0;
+      const jy = item.jolt > 0 ? -Math.abs(Math.cos(worldTime * 36)) * 3 * item.jolt : 0;
+      ctx.translate(item.x + jx, item.y + jy);
+      ctx.rotate(item.angle);
+      drawCargo(item.cargo, 0, 0, item.r);
+      ctx.restore();
+    }
+  }
+
+  // =========================================================
+  // 支え続けるほど強まる「風の線（スピードライン）」描画
+  // =========================================================
+  function drawSpeedWindLines() {
+    if (speedWindLines.length === 0) return;
+    ctx.save();
+    ctx.lineCap = 'round';
+    for (const wl of speedWindLines) {
+      const a = Math.max(0, wl.life / wl.maxLife);
+      ctx.save();
+      ctx.translate(wl.x, wl.y);
+      ctx.rotate(wl.angle);
+      ctx.strokeStyle = `rgba(255, 255, 245, ${a * 0.82})`;
+      ctx.lineWidth = 3.2;
+      ctx.beginPath();
+      ctx.moveTo(0, 0);
+      ctx.lineTo(-wl.len, 0);
+      if (wl.curl !== 0) {
+        // 風のくるんとした渦巻き尻尾
+        ctx.arc(-wl.len, wl.curl * 7, 7, -wl.curl * Math.PI * 0.5, wl.curl * Math.PI * 0.85, wl.curl < 0);
+      }
+      ctx.stroke();
+      ctx.restore();
+    }
+    ctx.restore();
+  }
+
+  // =========================================================
+  // 大きくした動物と荷物 ＋ 支える場所の「光る輪と手の印」描画
+  // =========================================================
+  function drawSupportHandGlyph(x, y, scaleVal, isHolding) {
+    ctx.save();
+    ctx.translate(x, y);
+    ctx.scale(scaleVal, scaleVal);
+
+    // わかりやすい5本指の温かい「手のひら印」アイコン
+    ctx.fillStyle = isHolding ? '#fff6cc' : 'rgba(255, 250, 224, 0.96)';
+    ctx.strokeStyle = isHolding ? '#ff9f1c' : '#e07a22';
+    ctx.lineWidth = 2.4;
+
+    // 手のひら丸ベース
+    ctx.beginPath();
+    ctx.arc(0, 5, 11, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.stroke();
+
+    // 指4本＋親指
+    const fingers = [
+      { fx: -8, fy: -8, ang: -0.25, h: 12 },
+      { fx: -3, fy: -11, ang: -0.06, h: 14 },
+      { fx: 3, fy: -11, ang: 0.08, h: 13.5 },
+      { fx: 8, fy: -7, ang: 0.26, h: 11 },
+      { fx: 11, fy: 3, ang: 0.85, h: 10 }
+    ];
+    for (const fg of fingers) {
+      ctx.save();
+      ctx.translate(fg.fx, fg.fy);
+      ctx.rotate(fg.ang);
+      ctx.beginPath();
+      ctx.roundRect(-2.8, -fg.h * 0.5, 5.6, fg.h, 2.8);
+      ctx.fill();
+      ctx.stroke();
+      ctx.restore();
+    }
+    // 手のひら中央のハート印
+    drawHeartShape(0, 6, 5.2, isHolding ? '#ff5c8a' : '#ff85a1');
+    ctx.restore();
+  }
+
+  function drawClimberAndSupport() {
+    if (!climber) return;
+    const pos = getClimberWorldPos();
+    const supPos = getSupportTargetPos(pos.x, pos.y, pos.angle);
+
+    // 1. 待機中／入場中：支える場所（背中・荷物の後ろ）に常時くっきり「光る輪と手の印」を表示！
+    if (climber.state === 'waiting' || climber.state === 'entering') {
+      const pulse = 1 + Math.sin(worldTime * 4.5) * 0.1;
+      const ringR = 40 * pulse;
+
+      ctx.save();
+      // ふんわり光る後光グラデーション
+      const glow = ctx.createRadialGradient(supPos.x, supPos.y, 8, supPos.x, supPos.y, ringR + 18);
+      glow.addColorStop(0, 'rgba(255, 245, 175, 0.72)');
+      glow.addColorStop(0.65, 'rgba(255, 196, 130, 0.35)');
+      glow.addColorStop(1, 'rgba(255, 196, 130, 0)');
+      ctx.fillStyle = glow;
+      ctx.beginPath();
+      ctx.arc(supPos.x, supPos.y, ringR + 18, 0, Math.PI * 2);
+      ctx.fill();
+
+      // 外側の光る輪（回転する明るい点線＋実線二重リング）
+      ctx.strokeStyle = 'rgba(255, 250, 200, 0.95)';
+      ctx.lineWidth = 4;
+      ctx.beginPath();
+      ctx.arc(supPos.x, supPos.y, ringR, 0, Math.PI * 2);
+      ctx.stroke();
+
+      ctx.save();
+      ctx.translate(supPos.x, supPos.y);
+      ctx.rotate(worldTime * 1.2);
+      ctx.setLineDash([10, 8]);
+      ctx.strokeStyle = '#ffb703';
+      ctx.lineWidth = 3;
+      ctx.beginPath();
+      ctx.arc(0, 0, ringR - 7, 0, Math.PI * 2);
+      ctx.stroke();
+      ctx.restore();
+
+      // 荷物の方へぐっと添える動きをする手の印
+      const nudgeX = Math.cos(pos.angle) * (Math.sin(worldTime * 4.5) * 5);
+      const nudgeY = Math.sin(pos.angle) * (Math.sin(worldTime * 4.5) * 5);
+      drawSupportHandGlyph(supPos.x + nudgeX, supPos.y + nudgeY, 1.15, false);
+      ctx.restore();
+    }
+
+    // 2. 長押しサポート中：光る輪が力強く輝き、手の印が背中と荷物をしっかり支える！
+    if (climber.state === 'supported') {
+      const pulse = 1 + Math.sin(worldTime * 10) * 0.08;
+      const power = climber.speedRatio;
+      const ptr = pointers.get(supportPointerId);
+
+      if (ptr) {
+        const grad = ctx.createLinearGradient(ptr.x, ptr.y, supPos.x, supPos.y);
+        grad.addColorStop(0, 'rgba(255, 232, 140, 0.5)');
+        grad.addColorStop(1, 'rgba(255, 165, 195, 0.72)');
+        ctx.strokeStyle = grad;
+        ctx.lineCap = 'round';
+        ctx.lineWidth = 26 * pulse;
+        ctx.beginPath();
+        ctx.moveTo(ptr.x, ptr.y);
+        ctx.lineTo(supPos.x, supPos.y);
+        ctx.stroke();
+
+        ctx.strokeStyle = 'rgba(255, 248, 185, 0.9)';
+        ctx.lineWidth = 3.5;
+        ctx.beginPath();
+        ctx.arc(ptr.x, ptr.y, 34 * pulse, 0, Math.PI * 2);
+        ctx.stroke();
+      }
+
+      const auraR = (52 + power * 22) * pulse;
+      const aura = ctx.createRadialGradient(supPos.x, supPos.y, 8, supPos.x, supPos.y, auraR);
+      aura.addColorStop(0, 'rgba(255, 250, 195, 0.92)');
+      aura.addColorStop(0.55, 'rgba(255, 182, 205, 0.52)');
+      aura.addColorStop(1, 'rgba(255, 182, 205, 0)');
+      ctx.fillStyle = aura;
+      ctx.beginPath();
+      ctx.arc(supPos.x, supPos.y, auraR, 0, Math.PI * 2);
+      ctx.fill();
+
+      // 支えている光る二重輪
+      ctx.strokeStyle = '#fff3b0';
+      ctx.lineWidth = 4.5;
+      ctx.beginPath();
+      ctx.arc(supPos.x, supPos.y, (42 + power * 8) * pulse, 0, Math.PI * 2);
+      ctx.stroke();
+
+      drawSupportHandGlyph(supPos.x + 6, supPos.y - 2, 1.24, true);
+    }
+
+    // 3. 大きく拡大した動物本体と荷物
+    ctx.save();
+    ctx.translate(pos.x, pos.y);
+    ctx.rotate(pos.angle);
+
+    // 大きな影
+    ctx.fillStyle = 'rgba(30, 45, 25, 0.24)';
+    ctx.beginPath();
+    ctx.ellipse(0, 4, 38, 10, 0, 0, Math.PI * 2);
+    ctx.fill();
+
+    let strainX = 0;
+    if (climber.state === 'waiting' || climber.blockedTime > 0) {
+      strainX = Math.sin(worldTime * 34) * 3;
+    }
+    ctx.translate(strainX, 0);
+
+    // 動物と荷物を ANIMAL_SCALE (1.56倍) で大きく描画！
+    ctx.scale(ANIMAL_SCALE, ANIMAL_SCALE);
+
+    // 加速するほど少し前傾姿勢になって一生懸命走る！
+    const forwardLean = climber.state === 'supported' ? climber.speedRatio * 0.14 : 0;
+    ctx.rotate(forwardLean);
+
+    // 加速中の足元残像ホイール（タタタッと速く走っている表現）
+    if (climber.state === 'supported' && climber.speedRatio > 0.35 && climber.blockedTime === 0) {
+      ctx.save();
+      ctx.strokeStyle = `rgba(255, 250, 225, ${climber.speedRatio * 0.65})`;
+      ctx.lineWidth = 2.6;
+      ctx.beginPath();
+      const spin = worldTime * 22;
+      ctx.arc(2, -6, 11, spin, spin + Math.PI * 1.1);
+      ctx.stroke();
+      ctx.beginPath();
+      ctx.arc(-3, -6, 8, spin + 2.2, spin + 2.2 + Math.PI);
+      ctx.stroke();
+      ctx.restore();
+    }
+
+    // 背中の大きな荷物
+    if (climber.hasCargo && climber.state !== 'celebrating') {
+      const bob = Math.abs(Math.sin(climber.walkCycle)) * -(3 + climber.speedRatio * 3);
+      ctx.save();
+      ctx.translate(-16, -35 + bob);
+      ctx.rotate(-0.22);
+      drawCargo(climber.cargo, 0, 0, 24);
+      ctx.restore();
+    } else if (climber.state === 'celebrating') {
+      ctx.save();
+      ctx.translate(32, -18);
+      drawCargo(climber.cargo, 0, 0, 23);
+      ctx.restore();
+    }
+
+    let expr = 'walk';
+    if (climber.state === 'waiting' || climber.blockedTime > 0) expr = 'strain';
+    else if (climber.state === 'supported') expr = 'supported';
+    else if (climber.state === 'celebrating') expr = 'happy';
+    else if (climber.state === 'dropped') expr = 'sad';
+
+    const facing = climber.state === 'dropped' && climber.sadTimer > 1.1 ? -1 : 1;
+    ctx.scale(facing, 1);
+    drawAnimal(climber.animal, expr, climber.walkCycle, climber.speedRatio);
+
+    if (expr === 'strain') {
+      const dropY = (worldTime * 18) % 10;
+      ctx.fillStyle = '#74c0fc';
+      ctx.beginPath();
+      ctx.arc(19, -36 + dropY * 0.4, 3.6, 0, Math.PI * 2);
+      ctx.moveTo(16, -37 + dropY * 0.4);
+      ctx.lineTo(19, -43 + dropY * 0.4);
+      ctx.lineTo(22, -37 + dropY * 0.4);
+      ctx.fill();
+    } else if (expr === 'sad' && climber.sadTimer <= 1.1) {
+      ctx.fillStyle = '#74c0fc';
+      ctx.beginPath();
+      ctx.arc(15, -20, 3.8, 0, Math.PI * 2);
+      ctx.fill();
+    }
+
+    ctx.restore();
+  }
+
+  // =========================================================
+  // 動物8種 ベクター描画（加速するほど歩幅が大きく跳ねる！）
+  // =========================================================
+  function drawAnimal(type, expr, cycle, speedRatio = 0) {
+    const stride = 5 + speedRatio * 5.5;
+    const stepA = (expr === 'walk' || expr === 'supported') ? Math.sin(cycle) * stride : 0;
+    const stepB = (expr === 'walk' || expr === 'supported') ? -Math.sin(cycle) * stride : 0;
+    const liftA = (expr === 'walk' || expr === 'supported') ? Math.max(0, -Math.cos(cycle)) * (2 + speedRatio * 3.5) : 0;
+    const liftB = (expr === 'walk' || expr === 'supported') ? Math.max(0, Math.cos(cycle)) * (2 + speedRatio * 3.5) : 0;
+    const bob = (expr === 'walk' || expr === 'supported')
+      ? Math.abs(Math.sin(cycle)) * -(3.5 + speedRatio * 3.5)
+      : (expr === 'sad' ? 4 : 0);
+
+    ctx.save();
+    ctx.translate(0, bob);
+
+    if (type === 'rabbit') {
+      // 1. うさぎ
+      ctx.fillStyle = '#ffffff';
+      ctx.strokeStyle = 'rgba(180, 160, 170, 0.45)';
+      ctx.lineWidth = 1.2;
+      ctx.beginPath();
+      ctx.arc(-13, -10, 6, 0, Math.PI * 2);
+      ctx.ellipse(-2, -16, 15, 13, 0.1, 0, Math.PI * 2);
+      ctx.arc(10, -28, 12, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.stroke();
+
+      const earTilt = expr === 'sad' ? 0.6 : -0.15 - speedRatio * 0.35 + Math.sin(cycle * 0.5) * 0.1;
+      for (const ex of [6, 13]) {
+        ctx.save();
+        ctx.translate(ex, -38);
+        ctx.rotate(earTilt + (ex === 6 ? -0.14 : 0.1));
+        ctx.fillStyle = '#ffffff';
+        ctx.beginPath();
+        ctx.ellipse(0, -10, 4.5, 12, 0, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.stroke();
+        ctx.fillStyle = '#ffb3c6';
+        ctx.beginPath();
+        ctx.ellipse(0, -10, 2.3, 8, 0, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.restore();
+      }
+      ctx.fillStyle = '#f2eef0';
+      ctx.beginPath();
+      ctx.ellipse(-5 + stepA, -3 - liftA, 6, 3.5, 0, 0, Math.PI * 2);
+      ctx.ellipse(7 + stepB, -3 - liftB, 6, 3.5, 0, 0, Math.PI * 2);
+      ctx.fill();
+      drawAnimalFace(14, -28, expr, '#ff8fab');
+
+    } else if (type === 'turtle') {
+      // 2. かめ
+      ctx.fillStyle = '#7ec850';
+      ctx.beginPath();
+      ctx.arc(-8 + stepA * 0.85, -4 - liftA, 5.2, 0, Math.PI * 2);
+      ctx.arc(8 + stepB * 0.85, -4 - liftB, 5.2, 0, Math.PI * 2);
+      ctx.arc(17, -18, 10, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.fillStyle = '#3c8d40';
+      ctx.beginPath();
+      ctx.arc(-2, -13, 17, Math.PI, 0);
+      ctx.closePath();
+      ctx.fill();
+      ctx.strokeStyle = '#a7e074';
+      ctx.lineWidth = 2;
+      ctx.beginPath();
+      ctx.arc(-2, -13, 12, Math.PI + 0.3, -0.3);
+      ctx.stroke();
+      ctx.fillStyle = '#f4e285';
+      ctx.fillRect(-19, -14, 34, 4);
+      drawAnimalFace(20, -19, expr, '#ff9aa2');
+
+    } else if (type === 'mouse') {
+      // 3. ねずみ
+      ctx.strokeStyle = '#f2a6b8';
+      ctx.lineWidth = 3;
+      ctx.beginPath();
+      ctx.moveTo(-12, -12);
+      ctx.quadraticCurveTo(-28, -18, -24, -28);
+      ctx.stroke();
+      ctx.fillStyle = '#b8c2ce';
+      ctx.beginPath();
+      ctx.ellipse(-1, -14, 14, 11, 0, 0, Math.PI * 2);
+      ctx.arc(11, -24, 11, 0, Math.PI * 2);
+      ctx.arc(4, -34, 8, 0, Math.PI * 2);
+      ctx.arc(15, -35, 7.5, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.fillStyle = '#ffc2d1';
+      ctx.beginPath();
+      ctx.arc(4, -34, 4.8, 0, Math.PI * 2);
+      ctx.arc(15, -35, 4.5, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.fillStyle = '#96a1ad';
+      ctx.beginPath();
+      ctx.arc(-4 + stepA, -3 - liftA, 4.5, 0, Math.PI * 2);
+      ctx.arc(6 + stepB, -3 - liftB, 4.5, 0, Math.PI * 2);
+      ctx.fill();
+      drawAnimalFace(15, -24, expr, '#ff758f');
+
+    } else if (type === 'squirrel') {
+      // 4. りす
+      ctx.fillStyle = '#d97b29';
+      ctx.beginPath();
+      ctx.arc(-18, -22, 13, 0, Math.PI * 2);
+      ctx.arc(-22, -33, 10, 0, Math.PI * 2);
+      ctx.ellipse(-1, -15, 13, 12, 0, 0, Math.PI * 2);
+      ctx.arc(10, -27, 11, 0, Math.PI * 2);
+      ctx.moveTo(4, -35); ctx.lineTo(7, -44); ctx.lineTo(12, -36);
+      ctx.moveTo(11, -35); ctx.lineTo(15, -43); ctx.lineTo(18, -35);
+      ctx.fill();
+      ctx.fillStyle = '#fff1d6';
+      ctx.beginPath();
+      ctx.ellipse(4, -14, 6, 9, 0.1, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.fillStyle = '#b8621b';
+      ctx.beginPath();
+      ctx.arc(-4 + stepA, -3 - liftA, 4.5, 0, Math.PI * 2);
+      ctx.arc(6 + stepB, -3 - liftB, 4.5, 0, Math.PI * 2);
+      ctx.fill();
+      drawAnimalFace(14, -27, expr, '#ff8c7a');
+
+    } else if (type === 'hedgehog') {
+      // 5. はりねずみ
+      ctx.fillStyle = '#6f4e37';
+      ctx.beginPath();
+      for (let a = 0; a < 9; a++) {
+        const ang = Math.PI * 0.55 + (a / 8) * Math.PI * 1.1;
+        const px = -3 + Math.cos(ang) * 21;
+        const py = -16 + Math.sin(ang) * 18;
+        ctx.moveTo(-3, -16);
+        ctx.arc(-3 + Math.cos(ang) * 14, -16 + Math.sin(ang) * 13, 6, 0, Math.PI * 2);
+        ctx.lineTo(px, py);
+      }
+      ctx.fill();
+      ctx.fillStyle = '#ebd3b0';
+      ctx.beginPath();
+      ctx.ellipse(7, -15, 13, 10, -0.1, 0, Math.PI * 2);
+      ctx.arc(14, -20, 9.5, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.fillStyle = '#4a3324';
+      ctx.beginPath();
+      ctx.arc(23, -20, 2.8, 0, Math.PI * 2);
+      ctx.arc(-4 + stepA * 0.85, -3 - liftA, 4.2, 0, Math.PI * 2);
+      ctx.arc(7 + stepB * 0.85, -3 - liftB, 4.2, 0, Math.PI * 2);
+      ctx.fill();
+      drawAnimalFace(16, -21, expr, '#ff8fa3');
+
+    } else if (type === 'bear') {
+      // 6. こぐま
+      ctx.fillStyle = '#9c6644';
+      ctx.beginPath();
+      ctx.arc(-13, -12, 5, 0, Math.PI * 2);
+      ctx.ellipse(0, -17, 16, 15, 0, 0, Math.PI * 2);
+      ctx.arc(11, -31, 13, 0, Math.PI * 2);
+      ctx.arc(3, -41, 5.5, 0, Math.PI * 2);
+      ctx.arc(17, -41, 5.5, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.fillStyle = '#ddb892';
+      ctx.beginPath();
+      ctx.ellipse(5, -16, 8, 10, 0, 0, Math.PI * 2);
+      ctx.arc(15, -28, 5.5, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.fillStyle = '#7f4f24';
+      ctx.beginPath();
+      ctx.arc(-5 + stepA, -3 - liftA, 5.5, 0, Math.PI * 2);
+      ctx.arc(7 + stepB, -3 - liftB, 5.5, 0, Math.PI * 2);
+      ctx.fill();
+      drawAnimalFace(14, -32, expr, '#ff8fa3');
+
+    } else if (type === 'chick') {
+      // 7. ひよこ
+      ctx.strokeStyle = '#e07a22';
+      ctx.lineWidth = 3;
+      ctx.beginPath();
+      ctx.moveTo(-3, -7); ctx.lineTo(-3 + stepA, -1 - liftA);
+      ctx.moveTo(5, -7); ctx.lineTo(5 + stepB, -1 - liftB);
+      ctx.stroke();
+      ctx.fillStyle = '#ffd93d';
+      ctx.beginPath();
+      ctx.ellipse(0, -15, 14, 12, 0, 0, Math.PI * 2);
+      ctx.arc(9, -26, 11, 0, Math.PI * 2);
+      ctx.fill();
+      const flap = Math.sin(cycle * 2) * (0.35 + speedRatio * 0.35);
+      ctx.save();
+      ctx.translate(-1, -16);
+      ctx.rotate(flap);
+      ctx.fillStyle = '#f4c41c';
+      ctx.beginPath();
+      ctx.ellipse(-4, 2, 7, 4.5, -0.3, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.restore();
+      ctx.fillStyle = '#ff8811';
+      ctx.beginPath();
+      ctx.moveTo(19, -28);
+      ctx.lineTo(25, -25);
+      ctx.lineTo(19, -22);
+      ctx.closePath();
+      ctx.fill();
+      drawAnimalFace(13, -27, expr, '#ff8585');
+
+    } else {
+      // 8. たぬき
+      ctx.fillStyle = '#8d6e53';
+      ctx.beginPath();
+      ctx.ellipse(-17, -14, 9, 5.5, -0.4, 0, Math.PI * 2);
+      ctx.ellipse(0, -16, 15, 14, 0, 0, Math.PI * 2);
+      ctx.arc(11, -29, 12, 0, Math.PI * 2);
+      ctx.arc(4, -39, 5, 0, Math.PI * 2);
+      ctx.arc(16, -39, 5, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.fillStyle = '#ede0d4';
+      ctx.beginPath();
+      ctx.ellipse(5, -15, 8, 10, 0, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.fillStyle = '#4a3728';
+      ctx.beginPath();
+      ctx.ellipse(14, -29, 5.5, 4, 0.1, 0, Math.PI * 2);
+      ctx.arc(-5 + stepA, -3 - liftA, 5, 0, Math.PI * 2);
+      ctx.arc(7 + stepB, -3 - liftB, 5, 0, Math.PI * 2);
+      ctx.fill();
+      drawAnimalFace(14, -29, expr, '#ff9aa2', true);
+    }
+
+    if (expr === 'happy') {
+      ctx.fillStyle = '#ffb703';
+      drawStarSparkle(24, -40, 7.5);
+    }
+
+    ctx.restore();
+  }
+
+  function drawAnimalFace(x, y, expr, cheekCol, lightEye = false) {
+    ctx.fillStyle = cheekCol;
+    ctx.globalAlpha = expr === 'supported' || expr === 'happy' ? 0.88 : 0.48;
+    ctx.beginPath();
+    ctx.arc(x - 1, y + 4, 3.4, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.globalAlpha = 1;
+
+    ctx.strokeStyle = lightEye ? '#fff8f0' : '#2b2118';
+    ctx.fillStyle = lightEye ? '#fff8f0' : '#2b2118';
+    ctx.lineWidth = 2.2;
+    ctx.lineCap = 'round';
+
+    if (expr === 'happy' || expr === 'supported') {
+      ctx.beginPath();
+      ctx.arc(x + 1, y - 1, 3, Math.PI, 0);
+      ctx.stroke();
+    } else if (expr === 'strain') {
+      ctx.beginPath();
+      ctx.moveTo(x - 2, y - 3);
+      ctx.lineTo(x + 2, y - 0.5);
+      ctx.lineTo(x - 2, y + 2);
+      ctx.stroke();
+    } else if (expr === 'sad') {
+      ctx.beginPath();
+      ctx.arc(x + 1, y, 1.8, 0, Math.PI * 2);
+      ctx.fill();
+    } else {
+      ctx.beginPath();
+      ctx.arc(x + 1, y - 1, 2.5, 0, Math.PI * 2);
+      ctx.fill();
+    }
+  }
+
+  // =========================================================
+  // 荷物10種 ベクター描画
+  // =========================================================
+  function drawCargo(type, x, y, r) {
+    ctx.save();
+    ctx.translate(x, y);
+    const s = r / 23;
+    ctx.scale(s, s);
+
+    if (type === 'apple') {
+      ctx.fillStyle = '#e63946';
+      ctx.beginPath();
+      ctx.arc(-5, 2, 16, 0, Math.PI * 2);
+      ctx.arc(5, 2, 16, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.strokeStyle = '#6d4c3d';
+      ctx.lineWidth = 3;
+      ctx.beginPath();
+      ctx.moveTo(0, -12);
+      ctx.lineTo(2, -21);
+      ctx.stroke();
+      ctx.fillStyle = '#70e000';
+      ctx.beginPath();
+      ctx.ellipse(9, -18, 7, 4, -0.4, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.fillStyle = 'rgba(255,255,255,0.45)';
+      ctx.beginPath();
+      ctx.arc(-8, -4, 4.5, 0, Math.PI * 2);
+      ctx.fill();
+
+    } else if (type === 'acorn') {
+      ctx.fillStyle = '#b5651d';
+      ctx.beginPath();
+      ctx.ellipse(0, 4, 17, 19, 0, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.fillStyle = '#6f3b12';
+      ctx.beginPath();
+      ctx.arc(0, -5, 18, Math.PI, 0);
+      ctx.closePath();
+      ctx.fill();
+      ctx.strokeStyle = '#6f3b12';
+      ctx.lineWidth = 3.5;
+      ctx.beginPath();
+      ctx.moveTo(0, -21);
+      ctx.lineTo(0, -26);
+      ctx.stroke();
+      ctx.fillStyle = 'rgba(255,255,255,0.35)';
+      ctx.beginPath();
+      ctx.arc(-6, 5, 4, 0, Math.PI * 2);
+      ctx.fill();
+
+    } else if (type === 'pumpkin') {
+      ctx.fillStyle = '#ea7317';
+      ctx.beginPath();
+      ctx.ellipse(-9, 3, 12, 16, 0, 0, Math.PI * 2);
+      ctx.ellipse(9, 3, 12, 16, 0, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.fillStyle = '#ff922b';
+      ctx.beginPath();
+      ctx.ellipse(0, 3, 12, 17, 0, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.fillStyle = '#4c956c';
+      ctx.fillRect(-3, -21, 6, 8);
+
+    } else if (type === 'honey') {
+      ctx.fillStyle = '#f4a261';
+      ctx.beginPath();
+      ctx.ellipse(0, 3, 18, 17, 0, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.fillStyle = '#e76f51';
+      ctx.beginPath();
+      ctx.roundRect(-14, -18, 28, 8, 4);
+      ctx.fill();
+      ctx.fillStyle = '#ffd166';
+      ctx.beginPath();
+      ctx.roundRect(-13, -12, 26, 7, 3);
+      ctx.arc(-5, -4, 4, 0, Math.PI * 2);
+      ctx.arc(4, -2, 3.5, 0, Math.PI * 2);
+      ctx.fill();
+
+    } else if (type === 'berry_basket') {
+      const berries = [
+        [-9, -6, '#e63946'], [0, -9, '#7209b7'], [9, -6, '#e63946'],
+        [-5, -13, '#4361ee'], [5, -13, '#f72585']
+      ];
+      for (const [bx, by, bc] of berries) {
+        ctx.fillStyle = bc;
+        ctx.beginPath();
+        ctx.arc(bx, by, 6.5, 0, Math.PI * 2);
+        ctx.fill();
+      }
+      ctx.fillStyle = '#c68b59';
+      ctx.beginPath();
+      ctx.moveTo(-19, -4);
+      ctx.lineTo(19, -4);
+      ctx.lineTo(13, 16);
+      ctx.lineTo(-13, 16);
+      ctx.closePath();
+      ctx.fill();
+      ctx.strokeStyle = '#8d5b3c';
+      ctx.lineWidth = 2.5;
+      ctx.beginPath();
+      ctx.arc(0, -4, 15, Math.PI, 0);
+      ctx.stroke();
+
+    } else if (type === 'cheese') {
+      ctx.fillStyle = '#ffd43b';
+      ctx.beginPath();
+      ctx.moveTo(-19, 13);
+      ctx.lineTo(19, 13);
+      ctx.lineTo(19, -8);
+      ctx.lineTo(-6, -17);
+      ctx.closePath();
+      ctx.fill();
+      ctx.fillStyle = '#fab005';
+      ctx.beginPath();
+      ctx.arc(-4, 4, 4.2, 0, Math.PI * 2);
+      ctx.arc(9, -1, 3.5, 0, Math.PI * 2);
+      ctx.arc(8, 8, 2.6, 0, Math.PI * 2);
+      ctx.fill();
+
+    } else if (type === 'flower_pot') {
+      ctx.strokeStyle = '#40916c';
+      ctx.lineWidth = 3.5;
+      ctx.beginPath();
+      ctx.moveTo(0, 0);
+      ctx.lineTo(0, -14);
+      ctx.stroke();
+      ctx.fillStyle = '#ff6b8b';
+      for (let a = 0; a < 6; a++) {
+        const ang = (a * Math.PI) / 3;
+        ctx.beginPath();
+        ctx.arc(Math.cos(ang) * 7, -16 + Math.sin(ang) * 7, 5, 0, Math.PI * 2);
+        ctx.fill();
+      }
+      ctx.fillStyle = '#ffe66d';
+      ctx.beginPath();
+      ctx.arc(0, -16, 4.5, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.fillStyle = '#d96b43';
+      ctx.beginPath();
+      ctx.moveTo(-14, 0);
+      ctx.lineTo(14, 0);
+      ctx.lineTo(10, 18);
+      ctx.lineTo(-10, 18);
+      ctx.closePath();
+      ctx.fill();
+
+    } else if (type === 'mushroom_bundle') {
+      ctx.fillStyle = '#f5ebe0';
+      ctx.beginPath();
+      ctx.roundRect(-11, -3, 9, 19, 3);
+      ctx.roundRect(2, -1, 9, 17, 3);
+      ctx.fill();
+      ctx.fillStyle = '#d62828';
+      ctx.beginPath();
+      ctx.arc(-6, -2, 13, Math.PI, 0);
+      ctx.fill();
+      ctx.fillStyle = '#f77f00';
+      ctx.beginPath();
+      ctx.arc(7, 0, 11, Math.PI, 0);
+      ctx.fill();
+      ctx.fillStyle = '#ffffff';
+      ctx.beginPath();
+      ctx.arc(-10, -8, 2.5, 0, Math.PI * 2);
+      ctx.arc(-2, -9, 2.2, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.fillStyle = '#8d5b3c';
+      ctx.fillRect(-12, 6, 24, 4);
+
+    } else if (type === 'stump_cake') {
+      ctx.fillStyle = '#8d5b3c';
+      ctx.beginPath();
+      ctx.roundRect(-17, -6, 34, 22, 5);
+      ctx.fill();
+      ctx.fillStyle = '#fff8f0';
+      ctx.beginPath();
+      ctx.roundRect(-18, -10, 36, 9, 4);
+      ctx.arc(-9, -1, 4, 0, Math.PI * 2);
+      ctx.arc(3, -1, 4.5, 0, Math.PI * 2);
+      ctx.arc(12, -2, 3.5, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.fillStyle = '#e63946';
+      ctx.beginPath();
+      ctx.arc(-5, -14, 5, 0, Math.PI * 2);
+      ctx.arc(6, -14, 5, 0, Math.PI * 2);
+      ctx.fill();
+
+    } else {
+      const glow = ctx.createRadialGradient(0, 0, 3, 0, 0, 24);
+      glow.addColorStop(0, 'rgba(255, 252, 180, 0.9)');
+      glow.addColorStop(1, 'rgba(255, 230, 100, 0)');
+      ctx.fillStyle = glow;
+      ctx.beginPath();
+      ctx.arc(0, 0, 24, 0, Math.PI * 2);
+      ctx.fill();
+
+      ctx.fillStyle = '#ffe66d';
+      ctx.strokeStyle = '#ffbe0b';
+      ctx.lineWidth = 2;
+      ctx.beginPath();
+      for (let i = 0; i < 10; i++) {
+        const rad = i % 2 === 0 ? 19 : 9;
+        const ang = -Math.PI / 2 + (i * Math.PI) / 5;
+        const px = Math.cos(ang) * rad;
+        const py = Math.sin(ang) * rad;
+        if (i === 0) ctx.moveTo(px, py);
+        else ctx.lineTo(px, py);
+      }
+      ctx.closePath();
+      ctx.fill();
+      ctx.stroke();
+    }
+
+    ctx.restore();
+  }
+
+  // =========================================================
+  // 大きくはっきり分かる形にした「応援の鳥」描画
+  // =========================================================
+  function drawCheerBirds() {
+    for (const b of cheerBirds) {
+      ctx.save();
+      ctx.translate(b.x, b.y);
+      ctx.scale(1.68, 1.68); // 大きくはっきり見やすい鳥サイズ
+      const wingY = Math.sin(b.wingPhase) * 9;
+
+      // 白いソフト輪郭でどんな時間帯の空でもくっきり見える
+      ctx.strokeStyle = 'rgba(255, 255, 255, 0.85)';
+      ctx.lineWidth = 2.2;
+
+      // 尾羽（三つ又で鳥らしさを強調）
+      ctx.fillStyle = b.palette.body;
+      ctx.beginPath();
+      ctx.moveTo(-8, 0);
+      ctx.lineTo(-19, -6);
+      ctx.lineTo(-16, 0);
+      ctx.lineTo(-19, 5);
+      ctx.closePath();
+      ctx.fill();
+      ctx.stroke();
+
+      // ぷっくり丸い胴体と頭・冠羽
+      ctx.fillStyle = b.palette.body;
+      ctx.beginPath();
+      ctx.ellipse(-1, 1, 11.5, 8.5, 0, 0, Math.PI * 2);
+      ctx.arc(8, -4, 7.2, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.stroke();
+
+      // 頭のちょんまげ冠羽
+      ctx.beginPath();
+      ctx.ellipse(6, -12, 2.5, 4.5, -0.35, 0, Math.PI * 2);
+      ctx.fill();
+
+      // 明るいお腹
+      ctx.fillStyle = b.palette.belly;
+      ctx.beginPath();
+      ctx.ellipse(2, 4, 7.5, 4.8, 0.1, 0, Math.PI * 2);
+      ctx.fill();
+
+      // 大きく羽ばたく翼
+      ctx.fillStyle = b.palette.wing;
+      ctx.beginPath();
+      ctx.ellipse(-2, -2 - wingY * 0.55, 7.5, Math.max(3, Math.abs(wingY) + 2), -0.25, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.strokeStyle = '#ffffff';
+      ctx.lineWidth = 1.2;
+      ctx.stroke();
+
+      // くちばし・つぶらな目・ピンクほっぺ
+      ctx.fillStyle = '#ff9f1c';
+      ctx.beginPath();
+      ctx.moveTo(14, -6);
+      ctx.lineTo(20, -3.5);
+      ctx.lineTo(14, -1);
+      ctx.closePath();
+      ctx.fill();
+
+      ctx.fillStyle = '#ff8fab';
+      ctx.beginPath();
+      ctx.arc(10, -1.5, 2, 0, Math.PI * 2);
+      ctx.fill();
+
+      ctx.fillStyle = '#1d1e2c';
+      ctx.beginPath();
+      ctx.arc(10.5, -5, 1.8, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.fillStyle = '#ffffff';
+      ctx.beginPath();
+      ctx.arc(11, -5.6, 0.65, 0, Math.PI * 2);
+      ctx.fill();
+
+      // 応援の音符図形（文字不使用）
+      if (!b.leaving && Math.sin(b.orbitPhase * 2) > 0.05) {
+        ctx.fillStyle = '#fff3b0';
+        ctx.strokeStyle = '#ff9f1c';
+        ctx.lineWidth = 1.6;
+        ctx.beginPath();
+        ctx.arc(18, -14, 2.8, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.beginPath();
+        ctx.moveTo(20.5, -14);
+        ctx.lineTo(20.5, -23);
+        ctx.lineTo(26, -21);
+        ctx.stroke();
+      }
+      ctx.restore();
+    }
+  }
+
+  function drawParticles() {
+    for (const p of particles) {
+      const a = Math.max(0, p.life / p.maxLife);
+      ctx.save();
+      ctx.globalAlpha = a;
+      ctx.translate(p.x, p.y);
+      if (p.kind === 'confetti') {
+        ctx.rotate(p.rot || 0);
+        ctx.fillStyle = p.color;
+        ctx.fillRect(-p.r, -p.r * 0.55, p.r * 2, p.r * 1.1);
+      } else if (p.kind === 'heart_dust') {
+        drawHeartShape(0, 0, p.r * 1.3, p.color);
+      } else if (p.kind === 'dust_puff') {
+        ctx.fillStyle = p.color;
+        ctx.beginPath();
+        ctx.arc(0, 0, p.r, 0, Math.PI * 2);
+        ctx.arc(-p.r * 0.45, 2, p.r * 0.65, 0, Math.PI * 2);
+        ctx.fill();
+      } else {
+        ctx.fillStyle = p.color;
+        ctx.beginPath();
+        ctx.arc(0, 0, p.r, 0, Math.PI * 2);
+        ctx.fill();
+      }
+      ctx.restore();
+    }
+  }
+
+  // =========================================================
+  // 細く明るく刷新した上下コレクション帯（小さな明るい丸枠14個ずつ）
+  // =========================================================
+  function drawSlimCollectionBands() {
+    // --- 1. 上部：支え切った動物のスリムで明るいリボン帯（高さ40px・小丸枠半径15px） ---
+    ctx.save();
+    ctx.fillStyle = 'rgba(255, 251, 238, 0.72)';
+    ctx.strokeStyle = 'rgba(255, 214, 138, 0.88)';
+    ctx.lineWidth = 2;
+    ctx.beginPath();
+    ctx.roundRect(192, 7, 774, 40, 20);
+    ctx.fill();
+    ctx.stroke();
+
+    // 左端の小さなハート葉っぱ目印
+    drawHeartShape(216, 30, 10.5, '#ff7597');
+    ctx.fillStyle = '#6ad48b';
+    ctx.beginPath();
+    ctx.ellipse(210, 18, 5, 2.6, -0.5, 0, Math.PI * 2);
+    ctx.ellipse(222, 18, 5, 2.6, 0.5, 0, Math.PI * 2);
+    ctx.fill();
+
+    for (let i = 0; i < COLLECTION_SLOTS; i++) {
+      const sp = getTopSlotPos(i);
+      const entry = savedCollection[i];
+
+      // 暗くない明るく軽やかな小丸枠
+      ctx.fillStyle = entry ? 'rgba(255, 255, 255, 0.94)' : 'rgba(255, 255, 255, 0.42)';
+      ctx.strokeStyle = entry ? (entry.lap > 0 ? '#ffb703' : '#f4c07a') : 'rgba(220, 195, 150, 0.65)';
+      ctx.lineWidth = entry ? 2 : 1.4;
+      ctx.beginPath();
+      ctx.arc(sp.x, sp.y, 15.5, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.stroke();
+
+      if (entry) {
+        const popScale = 1 + (entry.pop || 0) * 0.35;
+        ctx.save();
+        ctx.translate(sp.x, sp.y + 8);
+        ctx.scale(0.36 * popScale, 0.36 * popScale);
+        drawAnimal(entry.animal, 'happy', 0);
+        ctx.translate(-16, -14);
+        drawCargo(entry.cargo, 0, 0, 15);
+        ctx.restore();
+
+        if (entry.lap > 0) {
+          ctx.fillStyle = '#ffb703';
+          drawStarSparkle(sp.x + 11, sp.y - 11, 5.5);
+        }
+      }
+    }
+    ctx.restore();
+
+    // --- 2. 下部：落とした荷物のスリムで明るいトレー帯（高さ38px・小丸枠半径14.5px） ---
+    ctx.save();
+    ctx.fillStyle = 'rgba(244, 250, 242, 0.68)';
+    ctx.strokeStyle = 'rgba(192, 214, 186, 0.85)';
+    ctx.lineWidth = 2;
+    ctx.beginPath();
+    ctx.roundRect(212, 794, 774, 38, 19);
+    ctx.fill();
+    ctx.stroke();
+
+    // 左端の小さな転がり目印
+    ctx.strokeStyle = '#8fa893';
+    ctx.lineWidth = 2.2;
+    ctx.lineCap = 'round';
+    ctx.beginPath();
+    ctx.moveTo(243, 804);
+    ctx.quadraticCurveTo(232, 808, 231, 818);
+    ctx.stroke();
+    ctx.fillStyle = '#8fa893';
+    ctx.beginPath();
+    ctx.arc(231, 822, 3.5, 0, Math.PI * 2);
+    ctx.fill();
+
+    for (let i = 0; i < COLLECTION_SLOTS; i++) {
+      const sp = getBottomSlotPos(i);
+      const entry = droppedCollection[i];
+
+      ctx.fillStyle = entry ? 'rgba(255, 255, 255, 0.9)' : 'rgba(255, 255, 255, 0.38)';
+      ctx.strokeStyle = entry ? '#aec4ae' : 'rgba(180, 198, 178, 0.6)';
+      ctx.lineWidth = 1.4;
+      ctx.beginPath();
+      ctx.arc(sp.x, sp.y, 14.5, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.stroke();
+
+      if (entry) {
+        ctx.save();
+        ctx.translate(sp.x, sp.y);
+        ctx.rotate(-0.22);
+        drawCargo(entry.cargo, 0, 0, 10.5);
+        ctx.restore();
+      }
+    }
+    ctx.restore();
+  }
+
+  function drawFlyingIcons() {
+    for (const f of flyingIcons) {
+      if (f.t < 0) continue;
+      const u = Math.min(1, f.t / f.dur);
+      const ease = 1 - Math.pow(1 - u, 3);
+      const arc = Math.sin(u * Math.PI) * (f.mode === 'save' ? -80 : -50);
+      const x = lerp(f.x, f.tx, ease);
+      const y = lerp(f.y, f.ty, ease) + arc;
+
+      ctx.save();
+      ctx.translate(x, y);
+      if (f.mode === 'save') {
+        ctx.fillStyle = 'rgba(255, 250, 210, 0.85)';
+        ctx.beginPath();
+        ctx.arc(0, 0, 22, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.translate(0, 10);
+        ctx.scale(0.52, 0.52);
+        drawAnimal(f.animal, 'happy', 0);
+        ctx.translate(-16, -14);
+        drawCargo(f.cargo, 0, 0, 16);
+      } else {
+        drawCargo(f.cargo, 0, 0, 15);
+      }
+      ctx.restore();
+    }
+  }
+
+  function drawSoundToggleIcon() {
+    const bx = 1156;
+    const by = 28;
+    ctx.save();
+    ctx.translate(bx, by);
+    ctx.fillStyle = 'rgba(255, 251, 238, 0.78)';
+    ctx.strokeStyle = 'rgba(235, 198, 132, 0.9)';
+    ctx.lineWidth = 2;
+    ctx.beginPath();
+    ctx.arc(0, 0, 20, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.stroke();
+
+    ctx.fillStyle = '#7f4f24';
+    ctx.strokeStyle = '#7f4f24';
+    ctx.lineWidth = 2.4;
+    ctx.lineCap = 'round';
+    ctx.beginPath();
+    ctx.ellipse(-4.5, 5, 4.2, 3.2, -0.3, 0, Math.PI * 2);
+    ctx.ellipse(4.5, 3.5, 4.2, 3.2, -0.3, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.beginPath();
+    ctx.moveTo(-1, 4.5);
+    ctx.lineTo(-1, -8);
+    ctx.lineTo(8, -9.5);
+    ctx.lineTo(8, 3);
+    ctx.stroke();
+
+    if (soundMuted) {
+      ctx.strokeStyle = '#e63946';
+      ctx.lineWidth = 3.2;
+      ctx.beginPath();
+      ctx.moveTo(-11, -11);
+      ctx.lineTo(11, 11);
+      ctx.stroke();
+    }
+    ctx.restore();
+  }
+
+  // =========================================================
+  // アニメーションループ起動 (dt >= 0 クランプ保証)
+  // =========================================================
+  function loop(now) {
+    const rawDt = (now - lastTime) / 1000;
+    const dt = Math.min(0.05, Math.max(0, rawDt));
+    lastTime = now;
+    update(dt);
+    render();
+    requestAnimationFrame(loop);
+  }
+  requestAnimationFrame(loop);
+})();
+</script>
+</body>
+</html>
