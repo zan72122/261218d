@@ -1,0 +1,3051 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no, viewport-fit=cover">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<title>根に持つお菓子配り</title>
+<style>
+  * {
+    box-sizing: border-box;
+    margin: 0;
+    padding: 0;
+    -webkit-user-select: none;
+    user-select: none;
+    -webkit-touch-callout: none;
+    -webkit-tap-highlight-color: transparent;
+  }
+  html, body {
+    width: 100%;
+    height: 100%;
+    overflow: hidden;
+    background: #8fd3f4;
+    touch-action: none;
+  }
+  canvas {
+    display: block;
+    width: 100vw;
+    height: 100vh;
+    touch-action: none;
+  }
+</style>
+</head>
+<body>
+<canvas id="game"></canvas>
+<script>
+(() => {
+  'use strict';
+
+  const canvas = document.getElementById('game');
+  const ctx = canvas.getContext('2d');
+
+  // Virtual stage coordinates designed for iPad Pro Landscape
+  const STAGE_W = 1280;
+  const STAGE_H = 860;
+  let viewW = window.innerWidth;
+  let viewH = window.innerHeight;
+  let dpr = Math.min(window.devicePixelRatio || 1, 2);
+  let stageScale = 1;
+  let stageOffsetX = 0;
+  let stageOffsetY = 0;
+
+  function resize() {
+    viewW = window.innerWidth;
+    viewH = window.innerHeight;
+    dpr = Math.min(window.devicePixelRatio || 1, 2);
+    canvas.width = Math.floor(viewW * dpr);
+    canvas.height = Math.floor(viewH * dpr);
+    stageScale = Math.min(viewW / STAGE_W, viewH / STAGE_H);
+    stageOffsetX = (viewW - STAGE_W * stageScale) * 0.5;
+    stageOffsetY = (viewH - STAGE_H * stageScale) * 0.5;
+  }
+  window.addEventListener('resize', resize);
+  resize();
+
+  function toStageCoords(clientX, clientY) {
+    return {
+      x: (clientX - stageOffsetX) / stageScale,
+      y: (clientY - stageOffsetY) / stageScale
+    };
+  }
+
+  function rr(x, y, w, h, r) {
+    const rad = Math.min(r, w * 0.5, h * 0.5);
+    ctx.beginPath();
+    ctx.moveTo(x + rad, y);
+    ctx.arcTo(x + w, y, x + w, y + h, rad);
+    ctx.arcTo(x + w, y + h, x, y + h, rad);
+    ctx.arcTo(x, y + h, x, y, rad);
+    ctx.arcTo(x, y, x + w, y, rad);
+    ctx.closePath();
+  }
+
+  function lerp(a, b, t) { return a + (b - a) * t; }
+  function clamp(v, lo, hi) { return Math.max(lo, Math.min(hi, v)); }
+  function easeOutBack(t) {
+    const c1 = 1.70158;
+    const c3 = c1 + 1;
+    return 1 + c3 * Math.pow(t - 1, 3) + c1 * Math.pow(t - 1, 2);
+  }
+
+  // =========================================================================
+  // Procedural Gentle WebAudio Synthesizer (No external files)
+  // =========================================================================
+  const Sound = (() => {
+    let actx = null;
+    let muted = false;
+
+    function ensure() {
+      if (!actx) {
+        const AC = window.AudioContext || window.webkitAudioContext;
+        if (AC) actx = new AC();
+      }
+      if (actx && actx.state === 'suspended') {
+        actx.resume().catch(() => {});
+      }
+    }
+
+    function tone(freq, dur, type = 'sine', vol = 0.14, delay = 0, slideTo = null) {
+      if (muted) return;
+      ensure();
+      if (!actx) return;
+      const now = actx.currentTime + delay;
+      const osc = actx.createOscillator();
+      const gain = actx.createGain();
+      const filter = actx.createBiquadFilter();
+      filter.type = 'lowpass';
+      filter.frequency.setValueAtTime(2200, now);
+
+      osc.type = type;
+      osc.frequency.setValueAtTime(freq, now);
+      if (slideTo) {
+        osc.frequency.exponentialRampToValueAtTime(Math.max(40, slideTo), now + dur);
+      }
+
+      gain.gain.setValueAtTime(0.0001, now);
+      gain.gain.linearRampToValueAtTime(vol, now + Math.min(0.025, dur * 0.25));
+      gain.gain.exponentialRampToValueAtTime(0.0001, now + dur);
+
+      osc.connect(filter);
+      filter.connect(gain);
+      gain.connect(actx.destination);
+
+      osc.start(now);
+      osc.stop(now + dur + 0.03);
+    }
+
+    return {
+      ensure,
+      isMuted: () => muted,
+      toggleMute() {
+        muted = !muted;
+        if (!muted) {
+          ensure();
+          tone(523.25, 0.14, 'sine', 0.12, 0);
+          tone(659.25, 0.18, 'sine', 0.12, 0.08);
+        }
+      },
+      pickup() {
+        tone(523.25, 0.12, 'triangle', 0.14, 0, 587.33);
+        tone(783.99, 0.14, 'sine', 0.10, 0.05);
+      },
+      eatSmall(orderIdx) {
+        const base = [523.25, 587.33, 659.25, 698.46, 783.99, 880, 987.77, 1046.5][orderIdx % 8];
+        tone(base, 0.13, 'triangle', 0.13, 0);
+        tone(base * 1.25, 0.18, 'sine', 0.12, 0.09);
+      },
+      eatBigCake() {
+        const notes = [523.25, 659.25, 783.99, 1046.5];
+        notes.forEach((n, i) => tone(n, 0.24, 'sine', 0.13, i * 0.065));
+      },
+      grudgePuff(level) {
+        const f = Math.max(150, 300 - level * 32);
+        tone(f, 0.24, 'triangle', 0.15, 0, f * 0.75);
+        tone(f * 0.85, 0.28, 'sine', 0.13, 0.15, f * 0.68);
+      },
+      cakeBell() {
+        tone(659.25, 0.16, 'sine', 0.13, 0);
+        tone(880, 0.20, 'sine', 0.14, 0.09);
+        tone(1046.5, 0.28, 'triangle', 0.12, 0.18);
+      },
+      snatchDash(partyMode) {
+        const run = [392, 440, 493.88, 523.25, 587.33, 659.25, 783.99];
+        run.forEach((n, i) => tone(n, 0.09, 'triangle', 0.12, i * 0.042));
+        tone(280, 0.28, 'sine', 0.16, 0.28, 690);
+        if (partyMode) {
+          tone(783.99, 0.24, 'triangle', 0.13, 0.40);
+          tone(1046.5, 0.32, 'sine', 0.14, 0.48);
+        }
+      },
+      snatchChomp(interest) {
+        for (let i = 0; i <= Math.min(3, interest); i++) {
+          tone(440 + i * 90, 0.13, 'triangle', 0.14, i * 0.09, 560 + i * 90);
+        }
+        tone(880, 0.25, 'sine', 0.12, 0.26);
+      },
+      startled() {
+        tone(740, 0.10, 'sine', 0.11, 0, 960);
+        tone(880, 0.12, 'triangle', 0.11, 0.08, 1120);
+      },
+      stageChange() {
+        const chord = [523.25, 659.25, 783.99, 987.77, 1046.5];
+        chord.forEach((n, i) => tone(n, 0.38, 'sine', 0.11, i * 0.08));
+      },
+      animalHopIn(idx) {
+        tone(420 + idx * 48, 0.15, 'sine', 0.11, 0, 620 + idx * 48);
+      },
+      spawnPop(i) {
+        tone(440 + (i % 6) * 52, 0.11, 'sine', 0.08, 0, 540 + (i % 6) * 52);
+      }
+    };
+  })();
+
+  // =========================================================================
+  // 8 Species Definitions & 10 Dessert Types (7 Small Sweets + 3 Big Cakes)
+  // =========================================================================
+  const SPECIES = [
+    { id: 'rabbit',   main: '#ffe5ec', sub: '#fff7f9', earIn: '#ff9ebb', cheek: '#ff8fab', nose: '#e05780' },
+    { id: 'bear',     main: '#c98a5b', sub: '#f3dcc4', earIn: '#9c6239', cheek: '#f28482', nose: '#5c3a21' },
+    { id: 'fox',      main: '#f78c37', sub: '#fff3e2', earIn: '#59331d', cheek: '#ff758f', nose: '#3b2112' },
+    { id: 'squirrel', main: '#b86f43', sub: '#f5dec6', earIn: '#8c4f2b', cheek: '#ff928b', nose: '#4a2816' },
+    { id: 'cat',      main: '#fce1a6', sub: '#fff9eb', earIn: '#f7a399', cheek: '#ff8fa3', nose: '#e06d79', stripe: '#e0a958' },
+    { id: 'dog',      main: '#eab66a', sub: '#fff4dc', earIn: '#b87d37', cheek: '#f48c8c', nose: '#422918' },
+    { id: 'panda',    main: '#ffffff', sub: '#f2f4f7', earIn: '#2d3138', cheek: '#ff9ebb', nose: '#23262b' },
+    { id: 'sheep',    main: '#fff8ef', sub: '#f4d5b8', earIn: '#e6b095', cheek: '#ff9797', nose: '#8a5a44' }
+  ];
+
+  // 7 distinct small sweets so 6+ types always fill the compact picnic mat richly!
+  const SMALL_SWEETS = ['cookie', 'donut', 'cupcake', 'pudding', 'macaron', 'pancake', 'tart'];
+
+  // =========================================================================
+  // Scenery Props: 55+ Forest Plaza Items
+  // =========================================================================
+  const TREES = [
+    { x: 68,   y: 235, s: 1.15, hue: 132, phase: 0.2 },
+    { x: 185,  y: 202, s: 0.95, hue: 122, phase: 1.4 },
+    { x: 330,  y: 182, s: 0.86, hue: 138, phase: 2.5 },
+    { x: 955,  y: 182, s: 0.86, hue: 126, phase: 0.9 },
+    { x: 1095, y: 202, s: 0.96, hue: 136, phase: 2.1 },
+    { x: 1215, y: 240, s: 1.16, hue: 120, phase: 3.3 },
+    { x: 52,   y: 520, s: 1.05, hue: 128, phase: 1.8 },
+    { x: 1232, y: 515, s: 1.05, hue: 134, phase: 2.9 }
+  ];
+
+  const BUSHES = [
+    { x: 138,  y: 335, s: 0.95, phase: 0.5, berry: '#ff6b8b' },
+    { x: 268,  y: 255, s: 0.82, phase: 1.7, berry: '#ffa94d' },
+    { x: 465,  y: 222, s: 0.78, phase: 2.3, berry: '#ff6b8b' },
+    { x: 815,  y: 222, s: 0.78, phase: 0.9, berry: '#ffa94d' },
+    { x: 1015, y: 258, s: 0.84, phase: 2.8, berry: '#ff6b8b' },
+    { x: 1150, y: 340, s: 0.94, phase: 1.2, berry: '#ffa94d' }
+  ];
+
+  const FLOWER_PALETTE = ['#ff758f', '#ffd166', '#a9def9', '#e4c1f9', '#ff9ebb', '#fff3b0'];
+  const FLOWERS = [
+    { x: 112, y: 412 }, { x: 156, y: 455 }, { x: 96,  y: 615 }, { x: 140, y: 715 },
+    { x: 198, y: 785 }, { x: 310, y: 812 }, { x: 455, y: 824 }, { x: 595, y: 830 },
+    { x: 735, y: 826 }, { x: 875, y: 814 }, { x: 1005, y: 796 }, { x: 1168, y: 605 },
+    { x: 1135, y: 428 }, { x: 1188, y: 468 }, { x: 352, y: 250 }, { x: 505, y: 240 },
+    { x: 768, y: 240 }, { x: 920, y: 252 }, { x: 258, y: 326 }, { x: 1028, y: 328 }
+  ].map((f, idx) => ({
+    x: f.x,
+    y: f.y,
+    color: FLOWER_PALETTE[idx % FLOWER_PALETTE.length],
+    scale: 0.84 + (idx % 4) * 0.11,
+    phase: idx * 0.67
+  }));
+
+  const MUSHROOMS = [
+    { x: 98,   y: 312, s: 0.95, cap: '#ff6b6b' },
+    { x: 215,  y: 272, s: 0.78, cap: '#ffa94d' },
+    { x: 1068, y: 274, s: 0.80, cap: '#ff6b6b' },
+    { x: 1182, y: 316, s: 0.94, cap: '#ff8787' },
+    { x: 115,  y: 775, s: 0.92, cap: '#ff6b6b' },
+    { x: 1212, y: 775, s: 0.90, cap: '#ffa94d' }
+  ];
+
+  const GARLAND_ITEMS = Array.from({ length: 12 }, (_, i) => {
+    const t = i / 11;
+    const x = lerp(115, 1165, t);
+    const sag = Math.sin(t * Math.PI) * 46;
+    return {
+      x,
+      y: 106 + sag,
+      isLantern: i % 2 === 1,
+      color: ['#ff8fab', '#ffd166', '#80ed99', '#9bf6ff', '#bdb2ff', '#ffc6ff'][i % 6],
+      phase: i * 0.55
+    };
+  });
+
+  const SKY_CLOUDS = [
+    { x: 180, y: 108, s: 0.92, spd: 9 },
+    { x: 490, y: 92,  s: 0.74, spd: 6.5 },
+    { x: 830, y: 114, s: 1.00, spd: 8 },
+    { x: 1120, y: 98, s: 0.80, spd: 7 }
+  ];
+
+  const STARS = Array.from({ length: 38 }, (_, i) => ({
+    x: (i * 197 + 63) % 1260 + 10,
+    y: (i * 89 + 21) % 200 + 12,
+    r: 1.4 + (i % 3) * 0.9,
+    phase: i * 0.8
+  }));
+
+  const AMBIENT_CRITTERS = Array.from({ length: 12 }, (_, i) => ({
+    cx: 160 + (i * 93) % 960,
+    cy: 230 + (i * 127) % 520,
+    rx: 32 + (i % 4) * 16,
+    ry: 18 + (i % 3) * 12,
+    spd: 0.7 + (i % 5) * 0.22,
+    phase: i * 1.1,
+    hue: [48, 330, 195, 56][i % 4]
+  }));
+
+  // =========================================================================
+  // Stage Configurations (4 Time Phases: Morning -> Noon -> Evening -> Night)
+  // =========================================================================
+  const STAGES = [
+    {
+      // (a) Morning: 3 animals, small sweets first (round 1), then Big Cake opportunity!
+      id: 'morning',
+      animalCount: 3,
+      cakeType: 'cake1',
+      skyTop: '#8be0ff',
+      skyBot: '#fff3d6',
+      hillBack: '#97dfa8',
+      hillFront: '#7bd389',
+      grassTop: '#8ce08a',
+      grassBot: '#65c46c'
+    },
+    {
+      // (b) Noon: 5 animals hop in! Order gets harder & Big Cake appears
+      id: 'noon',
+      animalCount: 5,
+      cakeType: 'cake1',
+      skyTop: '#4cc3ff',
+      skyBot: '#d6f5ff',
+      hillBack: '#7ed493',
+      hillFront: '#5ec576',
+      grassTop: '#7cd979',
+      grassBot: '#51b85e'
+    },
+    {
+      // (c) Evening: 7 animals, multiple Big Cakes appear!
+      id: 'evening',
+      animalCount: 7,
+      cakeType: 'cake2',
+      skyTop: '#7b52ab',
+      skyBot: '#ff9e6d',
+      hillBack: '#728f78',
+      hillFront: '#5d8a66',
+      grassTop: '#74b56b',
+      grassBot: '#4c8f54'
+    },
+    {
+      // (d) Night Party: all 8 animals, 3 Giant Party Cakes, flashiest snatches!
+      id: 'night',
+      animalCount: 8,
+      cakeType: 'cake3',
+      skyTop: '#1b1f4a',
+      skyBot: '#3b3378',
+      hillBack: '#2d4654',
+      hillFront: '#28524b',
+      grassTop: '#356b59',
+      grassBot: '#254f43'
+    }
+  ];
+
+  // Compact picnic mat coordinates & cozy surrounding animal seats!
+  const BLANKET_CX = 620;
+  const BLANKET_CY = 576;
+  const BLANKET_RX = 188; // Compact! (Reduced from 274 so mat looks overflowing with big sweets)
+  const BLANKET_RY = 104; // Compact! (Reduced from 148)
+  const BASKET_POS = { x: 255, y: 742 };
+  const BAKERY_STAND_POS = { x: 1142, y: 716 };
+
+  function getSeatsForCount(count) {
+    if (count === 3) {
+      return [
+        { x: 330, y: 555 },
+        { x: 620, y: 365 },
+        { x: 910, y: 555 }
+      ];
+    }
+    if (count === 5) {
+      return [
+        { x: 305, y: 635 },
+        { x: 375, y: 418 },
+        { x: 620, y: 348 },
+        { x: 865, y: 418 },
+        { x: 935, y: 635 }
+      ];
+    }
+    if (count === 7) {
+      return [
+        { x: 285, y: 660 },
+        { x: 315, y: 472 },
+        { x: 450, y: 360 },
+        { x: 620, y: 332 },
+        { x: 790, y: 360 },
+        { x: 925, y: 472 },
+        { x: 955, y: 660 }
+      ];
+    }
+    return [
+      { x: 280, y: 668 },
+      { x: 305, y: 486 },
+      { x: 422, y: 364 },
+      { x: 550, y: 330 },
+      { x: 690, y: 330 },
+      { x: 818, y: 364 },
+      { x: 935, y: 486 },
+      { x: 960, y: 668 }
+    ];
+  }
+
+  // =========================================================================
+  // Game State
+  // =========================================================================
+  let animals = [];
+  let treats = [];
+  let particles = [];
+  let flyingBadges = [];
+  let bonusFlyers = [];
+
+  let roundNum = 1;
+  let stageIdx = 0;
+  let prevSkyStageIdx = 0;
+  let skyTransitionT = 1;          // Smooth animated dawn->noon->evening->night sky shift!
+  let stageBannerTimer = 0;        // Visual celebration arc when new animals arrive at Noon/Evening/Night
+
+  let roundOrderRecords = [];      // Current/recent feed order shown LARGE in top-left slim band
+  let stolenCakeGallery = [];      // Stolen cakes shown LARGE in top-right slim band
+
+  let activeSnatch = null;
+  let roundEndTimer = 0;
+  let roundIntroTimer = 0;
+  let autoSnatchCooldown = 0.85;   // Quick, unmistakable snatch when a Big Cake appears!
+  let reserveCakeBounce = 1;
+  let reserveCakeType = 'cake1';
+
+  let dragTreat = null;
+  let selectedTreat = null;
+  let activePointerId = null;
+  let pointerPos = { x: BLANKET_CX, y: BLANKET_CY };
+  let hasInteracted = false;
+  let spotlightAlpha = 0;
+
+  function initAnimals() {
+    animals = SPECIES.map((sp, idx) => ({
+      idx,
+      sp,
+      active: false,
+      seatIndex: idx,
+      x: BLANKET_CX,
+      y: 360,
+      homeX: BLANKET_CX,
+      homeY: 360,
+      hopInT: 1,              // < 1 while hopping in enthusiastically from forest edge!
+      hopStartX: BLANKET_CX,
+      hopStartY: 360,
+      hopSoundPlayed: true,
+      grudgeLevel: 0,         // 0 = calm, 1..4 = overhead grudge cloud (bigger & darker!)
+      consecutiveLast: 0,     // Consecutive rounds postponed to last (compound interest!)
+      wantFirst: false,       // Startled by neighbor's snatch -> wants next sweet FIRST!
+      startledTimer: 0,
+      fedThisRound: false,
+      fedOrder: 0,
+      fedTreatType: null,
+      fedViaSnatch: false,
+      chewTimer: 0,
+      happyTimer: 0,
+      puffAnim: 0,
+      breathPhase: idx * 0.85,
+      swayPhase: idx * 1.23,
+      blinkTimer: 1.5 + (idx * 0.73) % 3.2,
+      blinkClosed: 0
+    }));
+  }
+
+  // Round-to-Stage progression:
+  // Round 1: Morning (3 animals, 6 small sweets -> 1st animal gets postponed & grows overhead cloud!)
+  // Round 2: Morning Cake Time! (Big Cake pops onto mat -> postponed animal immediately snatches it!)
+  // Round 3: NOON! (+2 new animals visibly hop in from the woods -> 5 animals! Small sweets + Big Cake cycle)
+  // Round 4: Noon Round 2 (5 animals + Big Cake)
+  // Round 5: EVENING! (+2 new animals hop in -> 7 animals, 2 Big Cakes!)
+  // Round 6: Evening Round 2 (7 animals, 2 Big Cakes!)
+  // Round 7+: NIGHT PARTY! (All 8 animals, 3 Giant Party Cakes, spotlight & dessert cart snatches!)
+  function getStageForRound(r) {
+    if (r <= 2) return 0;
+    if (r <= 4) return 1;
+    if (r <= 6) return 2;
+    return 3;
+  }
+
+  function getBigCakeCountOnMat(r, stIdx) {
+    // Round 1 Morning intentionally serves 6 small sweets (while Bakery Stand displays a Big Cake),
+    // so the player naturally feeds 3 animals -> the 3rd animal gets a Grudge Cloud above its head ->
+    // then in Round 2 a Big Cake lands center-stage on the mat and gets SNATCHED!
+    if (r === 1) return 0;
+    if (stIdx === 0) return 1; // Morning Round 2: 1 Big Cake on mat
+    if (stIdx === 1) return 1; // Noon: 1 Big Cake on mat
+    if (stIdx === 2) return 2; // Evening: 2 Big Cakes on mat
+    return 3;                  // Night Party: 3 Giant Cakes on mat!
+  }
+
+  // Always populate the compact picnic mat with 6 to 8 LARGE treats (6+ distinct varieties!)
+  function createBlanketTreats(stage) {
+    const totalOnMat = Math.max(7, stage.animalCount + 1); // 7 in Morning/Noon, 8 in Evening/Night
+    const bigCount = getBigCakeCountOnMat(roundNum, stageIdx);
+    const list = [];
+
+    for (let i = 0; i < bigCount; i++) {
+      list.push({
+        isBig: true,
+        type: stage.cakeType
+      });
+    }
+
+    // Ensure at least 6 distinct dessert varieties appear on the mat simultaneously!
+    const offset = (roundNum - 1) % SMALL_SWEETS.length;
+    for (let i = bigCount; i < totalOnMat; i++) {
+      const sType = SMALL_SWEETS[(offset + (i - bigCount)) % SMALL_SWEETS.length];
+      list.push({
+        isBig: false,
+        type: sType
+      });
+    }
+
+    // Tight, overflowing 2-to-3 row arrangement on the compact mat (RX=188, RY=104)
+    let positions;
+    if (totalOnMat === 7) {
+      // Center highlight spot (for Big Cake!) + 6 surrounding spots packed snugly on the mat
+      positions = [
+        { x: BLANKET_CX,       y: BLANKET_CY - 4 },
+        { x: BLANKET_CX - 112, y: BLANKET_CY - 44 },
+        { x: BLANKET_CX + 112, y: BLANKET_CY - 44 },
+        { x: BLANKET_CX - 126, y: BLANKET_CY + 34 },
+        { x: BLANKET_CX + 126, y: BLANKET_CY + 34 },
+        { x: BLANKET_CX - 48,  y: BLANKET_CY - 58 },
+        { x: BLANKET_CX + 48,  y: BLANKET_CY + 56 }
+      ];
+    } else {
+      // 8 spots (up to 3 Big Cakes across center + 5 colorful small sweets)
+      positions = [
+        { x: BLANKET_CX - 88,  y: BLANKET_CY - 22 },
+        { x: BLANKET_CX,       y: BLANKET_CY - 28 },
+        { x: BLANKET_CX + 88,  y: BLANKET_CY - 22 },
+        { x: BLANKET_CX - 132, y: BLANKET_CY + 40 },
+        { x: BLANKET_CX - 46,  y: BLANKET_CY + 48 },
+        { x: BLANKET_CX + 46,  y: BLANKET_CY + 48 },
+        { x: BLANKET_CX + 132, y: BLANKET_CY + 40 },
+        { x: BLANKET_CX,       y: BLANKET_CY - 72 }
+      ];
+    }
+
+    treats = list.map((item, i) => ({
+      id: i + '_' + roundNum,
+      type: item.type,
+      isBig: item.isBig,
+      homeX: positions[i].x,
+      homeY: positions[i].y,
+      x: positions[i].x,
+      y: positions[i].y,
+      scale: 0.01,
+      spawnDelay: 0.08 + i * 0.055,
+      consumed: false,
+      fadingOut: false,
+      dragging: false,
+      flyTo: null
+    }));
+
+    if (bigCount > 0 && roundNum > 1) {
+      setTimeout(() => { Sound.cakeBell(); }, 180);
+    }
+  }
+
+  function startRound(rNum) {
+    roundNum = rNum;
+    const nextStage = getStageForRound(roundNum);
+    const stageChanged = nextStage !== stageIdx && roundNum > 1;
+
+    if (stageChanged) {
+      prevSkyStageIdx = stageIdx;
+      skyTransitionT = 0;
+      stageBannerTimer = 2.4;
+      Sound.stageChange();
+      spawnConfettiBurst(STAGE_W * 0.5, 165, 36);
+    }
+
+    stageIdx = nextStage;
+    const stage = STAGES[stageIdx];
+    reserveCakeType = stage.cakeType;
+    reserveCakeBounce = 0.25;
+
+    const seats = getSeatsForCount(stage.animalCount);
+    let newArrivalOrder = 0;
+
+    animals.forEach((a, idx) => {
+      if (idx < stage.animalCount) {
+        const wasInactive = !a.active;
+        a.active = true;
+        a.seatIndex = idx;
+        a.homeX = seats[idx].x;
+        a.homeY = seats[idx].y;
+
+        if (roundNum === 1) {
+          a.x = seats[idx].x;
+          a.y = seats[idx].y;
+          a.hopInT = 1;
+          a.hopSoundPlayed = true;
+        } else if (wasInactive) {
+          // Dramatic entrance! New animals hop in merrily from the forest edges when Noon/Evening/Night begins!
+          const fromLeft = seats[idx].x < STAGE_W * 0.5;
+          a.hopStartX = fromLeft ? -70 : STAGE_W + 70;
+          a.hopStartY = clamp(seats[idx].y + 30, 320, 720);
+          a.x = a.hopStartX;
+          a.y = a.hopStartY;
+          a.hopInT = -newArrivalOrder * 0.22;
+          a.hopSoundPlayed = false;
+          a.happyTimer = 1.6;
+          newArrivalOrder++;
+        }
+      } else {
+        a.active = false;
+      }
+      a.fedThisRound = false;
+      a.fedOrder = 0;
+      a.fedTreatType = null;
+      a.fedViaSnatch = false;
+    });
+
+    dragTreat = null;
+    selectedTreat = null;
+    activeSnatch = null;
+    roundEndTimer = 0;
+    roundIntroTimer = stageChanged ? 1.25 : 0.65;
+    // Fast, guaranteed snatch trigger right after the Big Cake pops onto the mat!
+    autoSnatchCooldown = 0.75;
+
+    createBlanketTreats(stage);
+  }
+
+  function resetGame() {
+    roundNum = 1;
+    stageIdx = 0;
+    prevSkyStageIdx = 0;
+    skyTransitionT = 1;
+    stageBannerTimer = 0;
+    roundOrderRecords = [];
+    stolenCakeGallery = [];
+    particles = [];
+    flyingBadges = [];
+    bonusFlyers = [];
+    initAnimals();
+    startRound(1);
+  }
+
+  // =========================================================================
+  // Particle & Visual Burst Helpers
+  // =========================================================================
+  function spawnSparkles(x, y, color, count = 12, speed = 130) {
+    for (let i = 0; i < count; i++) {
+      const ang = (Math.PI * 2 * i) / count + Math.random() * 0.4;
+      const spd = speed * (0.45 + Math.random() * 0.75);
+      particles.push({
+        kind: 'star',
+        x, y,
+        vx: Math.cos(ang) * spd,
+        vy: Math.sin(ang) * spd - 35,
+        size: 5 + Math.random() * 6,
+        color,
+        life: 0,
+        maxLife: 0.55 + Math.random() * 0.35,
+        rot: Math.random() * Math.PI
+      });
+    }
+  }
+
+  function spawnConfettiBurst(x, y, count = 34) {
+    const cols = ['#ff6b8b', '#ffd166', '#70e000', '#4cc9f0', '#c77dff', '#ff9e00'];
+    for (let i = 0; i < count; i++) {
+      const ang = -Math.PI + Math.random() * Math.PI * 2;
+      const spd = 120 + Math.random() * 260;
+      particles.push({
+        kind: 'confetti',
+        x, y,
+        vx: Math.cos(ang) * spd,
+        vy: Math.sin(ang) * spd - 120,
+        size: 6 + Math.random() * 6,
+        color: cols[i % cols.length],
+        life: 0,
+        maxLife: 1.1 + Math.random() * 0.6,
+        rot: Math.random() * 6
+      });
+    }
+  }
+
+  function spawnPuffCloud(x, y, level) {
+    const col = level >= 3 ? '#4c2a85' : level === 2 ? '#724bb7' : '#9d7be0';
+    for (let i = 0; i < 11; i++) {
+      const ang = (Math.PI * 2 * i) / 11;
+      particles.push({
+        kind: 'puff',
+        x: x + Math.cos(ang) * 14,
+        y: y + Math.sin(ang) * 10,
+        vx: Math.cos(ang) * 52,
+        vy: Math.sin(ang) * 36 - 22,
+        size: 12 + level * 3.5,
+        color: col,
+        life: 0,
+        maxLife: 0.68
+      });
+    }
+  }
+
+  // =========================================================================
+  // Core Mechanics: Order, Overhead Grudge Cloud Growth & Guaranteed Snatch!
+  // =========================================================================
+  function getActiveUnfedAnimals() {
+    return animals.filter(a => a.active && !a.fedThisRound);
+  }
+
+  function getAvailableBigCake() {
+    return treats.find(t => !t.consumed && !t.fadingOut && t.isBig);
+  }
+
+  function getTopGrudgeAnimal(excludeAnimal = null) {
+    const candidates = animals.filter(
+      a => a.active && !a.fedThisRound && a.grudgeLevel > 0 && a !== excludeAnimal
+    );
+    if (!candidates.length) return null;
+    candidates.sort((a, b) => b.grudgeLevel - a.grudgeLevel || b.consecutiveLast - a.consecutiveLast);
+    return candidates[0];
+  }
+
+  function recordOrderEntry(animal, treatType, snatched, wasLast, interestCount = 0) {
+    // Clear previous round's order display right when the 1st animal of the new round eats
+    const fedSoFarThisRound = animals.filter(a => a.active && a.fedThisRound).length;
+    if (fedSoFarThisRound === 0) {
+      roundOrderRecords = [];
+    }
+
+    const orderNum = roundOrderRecords.length + 1;
+    animal.fedThisRound = true;
+    animal.fedOrder = orderNum;
+    animal.fedTreatType = treatType;
+    animal.fedViaSnatch = snatched;
+    animal.chewTimer = 1.45;
+    animal.happyTimer = 1.65;
+
+    roundOrderRecords.push({
+      speciesIdx: animal.idx,
+      treatType,
+      snatched,
+      wasLast,
+      orderNum,
+      interestCount
+    });
+
+    // Visual badge flying up to Slim Top-Left Order Band
+    const slotX = Math.min(502, 74 + (orderNum - 1) * 58);
+    flyingBadges.push({
+      kind: 'order',
+      speciesIdx: animal.idx,
+      treatType,
+      x: animal.homeX,
+      y: animal.homeY - 30,
+      tx: slotX,
+      ty: 39,
+      t: 0
+    });
+  }
+
+  function triggerSnatch(snatcher, targetCakeTreat) {
+    if (activeSnatch || !snatcher || !targetCakeTreat) return;
+
+    if (dragTreat) {
+      dragTreat.dragging = false;
+      dragTreat = null;
+    }
+    selectedTreat = null;
+
+    let useReserveStand = false;
+    let cakeType = targetCakeTreat.type;
+
+    if (!targetCakeTreat.isBig) {
+      useReserveStand = true;
+      cakeType = reserveCakeType;
+    }
+
+    targetCakeTreat.dragging = false;
+    const cakeStartX = useReserveStand ? BAKERY_STAND_POS.x : targetCakeTreat.x;
+    const cakeStartY = useReserveStand ? BAKERY_STAND_POS.y - 44 : targetCakeTreat.y;
+
+    const interestCount = Math.max(0, snatcher.grudgeLevel - 1);
+    const isNightParty = stageIdx === 3;
+
+    Sound.snatchDash(isNightParty);
+    if (isNightParty) {
+      spotlightAlpha = 1;
+    }
+
+    activeSnatch = {
+      snatcher,
+      treatRef: targetCakeTreat,
+      useReserveStand,
+      cakeType,
+      interestCount,
+      isNightParty,
+      phase: 'windup', // Brief comical cloud-flash & jump before dashing to the Big Cake!
+      timer: 0,
+      startX: snatcher.homeX,
+      startY: snatcher.homeY,
+      cakeX: cakeStartX,
+      cakeY: cakeStartY
+    };
+  }
+
+  function completeSnatch(sn) {
+    const { snatcher, treatRef, cakeType, interestCount, isNightParty, useReserveStand } = sn;
+    treatRef.consumed = true;
+    snatcher.x = snatcher.homeX;
+    snatcher.y = snatcher.homeY;
+
+    if (useReserveStand) {
+      reserveCakeBounce = 0.15;
+    }
+
+    Sound.snatchChomp(interestCount);
+    spawnSparkles(snatcher.homeX, snatcher.homeY - 20, '#ffd166', 18 + interestCount * 6, 175);
+    if (isNightParty || interestCount >= 1) {
+      spawnConfettiBurst(snatcher.homeX, snatcher.homeY - 40, isNightParty ? 46 : 24);
+    }
+
+    // Overhead cloud clears once payback with interest succeeds!
+    snatcher.grudgeLevel = 0;
+    snatcher.wantFirst = false;
+
+    const remainingAfter = getActiveUnfedAnimals().length - 1;
+    const wasLast = remainingAfter === 0;
+    recordOrderEntry(snatcher, cakeType, true, wasLast, interestCount);
+
+    // Large stolen cake trophy flies to Slim Top-Right Stolen Cake Band!
+    const visibleCount = Math.min(6, stolenCakeGallery.length);
+    flyingBadges.push({
+      kind: 'stolen',
+      cakeType,
+      culpritIdx: snatcher.idx,
+      interest: interestCount,
+      x: snatcher.homeX,
+      y: snatcher.homeY - 45,
+      tx: 804 + visibleCount * 54,
+      ty: 39,
+      t: 0,
+      onArrive() {
+        stolenCakeGallery.push({
+          cakeType,
+          culpritIdx: snatcher.idx,
+          interest: interestCount
+        });
+      }
+    });
+
+    // CHAIN REACTION: Neighboring animals jump with "!!" and wave paws wanting to be served FIRST!
+    const activeCount = STAGES[stageIdx].animalCount;
+    animals.forEach(other => {
+      if (!other.active || other === snatcher || other.fedThisRound) return;
+      const distSeats = Math.min(
+        Math.abs(other.seatIndex - snatcher.seatIndex),
+        activeCount - Math.abs(other.seatIndex - snatcher.seatIndex)
+      );
+      if (distSeats <= 1) {
+        other.startledTimer = 1.1;
+        other.wantFirst = true;
+      }
+    });
+    Sound.startled();
+
+    activeSnatch = null;
+    autoSnatchCooldown = 0.9;
+    checkRoundCompletion();
+  }
+
+  function deliverTreatToAnimal(animal, treat) {
+    if (!animal || !treat || treat.consumed || treat.fadingOut || animal.fedThisRound || activeSnatch) return;
+
+    // 1. GUARANTEED CHAIN INTERCEPTION:
+    // Whenever ANY Big Cake is touched/delivered to someone else while an animal has a Grudge Cloud,
+    // OR even if the player tries to give a small sweet while a Big Cake is sitting right there and a
+    // grumpy animal is tired of waiting, the grumpy animal dashes out & snatches the Big Cake!
+    const topGrudge = getTopGrudgeAnimal(treat.isBig ? animal : null);
+    const matBigCake = treat.isBig ? treat : getAvailableBigCake();
+
+    if (topGrudge && matBigCake) {
+      // If player tried to give the Big Cake to someone else, OR skipped the grumpy animal again while a Big Cake is out:
+      if (treat.isBig || animal !== topGrudge) {
+        if (!treat.isBig) {
+          // Return the small sweet gently to the mat while the Big Cake heist steals the spotlight!
+          treat.dragging = false;
+        }
+        triggerSnatch(topGrudge, matBigCake);
+        return;
+      }
+    }
+
+    // Normal treat consumption
+    treat.consumed = true;
+    treat.dragging = false;
+    if (dragTreat === treat) dragTreat = null;
+    if (selectedTreat === treat) selectedTreat = null;
+
+    const unfedRemainingAfter = getActiveUnfedAnimals().length - 1;
+    const isFirst = animals.filter(a => a.active && a.fedThisRound).length === 0;
+    const isSecondToLast = unfedRemainingAfter === 1;
+    const isLast = unfedRemainingAfter === 0;
+
+    if (treat.isBig) {
+      Sound.eatBigCake();
+      spawnSparkles(animal.homeX, animal.homeY - 15, '#ff8fab', 18, 155);
+    } else {
+      Sound.eatSmall(roundOrderRecords.length);
+      spawnSparkles(animal.homeX, animal.homeY - 10, '#ffd166', 11, 115);
+    }
+
+    // Appeased if willingly served FIRST or given a Big Cake directly!
+    if (animal.grudgeLevel > 0 && (isFirst || treat.isBig)) {
+      animal.grudgeLevel = 0;
+      animal.consecutiveLast = 0;
+      spawnSparkles(animal.homeX, animal.homeY - 82, '#80ed99', 15, 125);
+    }
+    if (isFirst) {
+      animal.wantFirst = false;
+      animal.consecutiveLast = 0;
+    }
+
+    recordOrderEntry(animal, treat.type, false, isLast, 0);
+
+    // 2. LIVE VISIBLE CLOUD DARKENING DURING FEEDING:
+    // When only 1 unfed animal remains (`isSecondToLast`), they ALREADY see they are being left for last!
+    // Right then and there, a puffy grudge cloud sprouts/darkens directly over their head so the child
+    // sees the consequence of postponing them BEFORE even feeding the final sweet!
+    if (isSecondToLast) {
+      const lastWaiting = getActiveUnfedAnimals()[0];
+      if (lastWaiting && lastWaiting.grudgeLevel === 0) {
+        lastWaiting.grudgeLevel = 1;
+        lastWaiting.puffAnim = 1.0;
+        spawnPuffCloud(lastWaiting.homeX, lastWaiting.homeY - 96, 1);
+        Sound.grudgePuff(1);
+      }
+    }
+
+    // Any waiting animal who ALREADY had a grudge cloud and just got skipped again watches their
+    // overhead cloud visibly swell & darken (+compound interest)!
+    animals.forEach(g => {
+      if (!g.active || g.fedThisRound || g === animal) return;
+      if (g.grudgeLevel > 0 && !isSecondToLast) {
+        if (g.grudgeLevel < 4) {
+          g.grudgeLevel += 1;
+          g.puffAnim = 1.0;
+          spawnPuffCloud(g.homeX, g.homeY - 98, g.grudgeLevel);
+          Sound.grudgePuff(g.grudgeLevel);
+        }
+      }
+    });
+
+    // 3. FINAL ANIMAL POSTPONED -> Cloud Locks In & Grows Bigger/Darker with Compound Interest!
+    if (isLast) {
+      animals.forEach(a => {
+        if (a !== animal && a.active) {
+          a.consecutiveLast = 0;
+        }
+      });
+
+      animal.consecutiveLast += 1;
+      const bonusFromStartled = animal.wantFirst ? 1 : 0;
+      // If they sprouted level 1 when 2nd-to-last ate, lock in level 1 on first streak, level 2+ on repeat streaks!
+      const targetLv = Math.min(4, Math.max(animal.grudgeLevel, animal.consecutiveLast + bonusFromStartled + (animal.consecutiveLast >= 2 ? 1 : 0)));
+      animal.grudgeLevel = Math.max(1, targetLv);
+      animal.wantFirst = false;
+      animal.puffAnim = 1.0;
+      spawnPuffCloud(animal.homeX, animal.homeY - 98, animal.grudgeLevel);
+      Sound.grudgePuff(animal.grudgeLevel);
+    }
+
+    checkRoundCompletion();
+  }
+
+  function checkRoundCompletion() {
+    if (getActiveUnfedAnimals().length === 0 && !activeSnatch) {
+      // Gently pack remaining extra sweets back into the picnic basket
+      treats.forEach(t => {
+        if (!t.consumed) t.fadingOut = true;
+      });
+      roundEndTimer = 1.45;
+    }
+  }
+
+  // =========================================================================
+  // Pointer / Touch Input
+  // =========================================================================
+  function hitTestButtons(sx, sy) {
+    if (Math.hypot(sx - 1192, sy - 39) <= 25) {
+      Sound.toggleMute();
+      return true;
+    }
+    if (Math.hypot(sx - 1244, sy - 39) <= 25) {
+      Sound.ensure();
+      Sound.stageChange();
+      resetGame();
+      return true;
+    }
+    return false;
+  }
+
+  function findNearestTreat(sx, sy, maxDist = 74) {
+    let best = null;
+    let bestD = maxDist;
+    for (const t of treats) {
+      if (t.consumed || t.fadingOut || t.flyTo || t.scale < 0.35) continue;
+      const d = Math.hypot(sx - t.x, sy - t.y);
+      if (d < bestD) {
+        bestD = d;
+        best = t;
+      }
+    }
+    return best;
+  }
+
+  function findNearestHungryAnimal(sx, sy, maxDist = 102) {
+    let best = null;
+    let bestD = maxDist;
+    for (const a of animals) {
+      if (!a.active || a.fedThisRound || a.hopInT < 0.7) continue;
+      const d = Math.hypot(sx - a.homeX, sy - a.homeY);
+      if (d < bestD) {
+        bestD = d;
+        best = a;
+      }
+    }
+    return best;
+  }
+
+  canvas.addEventListener('pointerdown', e => {
+    e.preventDefault();
+    Sound.ensure();
+    hasInteracted = true;
+
+    const p = toStageCoords(e.clientX, e.clientY);
+    pointerPos = p;
+
+    if (hitTestButtons(p.x, p.y)) return;
+    if (activeSnatch || roundEndTimer > 0) return;
+
+    if (activePointerId !== null && dragTreat) return;
+
+    if (selectedTreat && !selectedTreat.consumed && !selectedTreat.fadingOut) {
+      const tappedAnimal = findNearestHungryAnimal(p.x, p.y, 100);
+      if (tappedAnimal) {
+        const st = selectedTreat;
+        selectedTreat = null;
+        st.flyTo = { animal: tappedAnimal, t: 0, sx: st.x, sy: st.y };
+        Sound.pickup();
+        return;
+      }
+    }
+
+    const hitTreat = findNearestTreat(p.x, p.y, 74);
+    if (hitTreat) {
+      // If the child even touches/grabs a Big Cake while someone else holds a grudge,
+      // let them lift it briefly or intercept if another animal is waiting!
+      activePointerId = e.pointerId;
+      dragTreat = hitTreat;
+      selectedTreat = hitTreat;
+      hitTreat.dragging = true;
+      hitTreat.x = p.x;
+      hitTreat.y = p.y - 14;
+      Sound.pickup();
+      spawnSparkles(hitTreat.x, hitTreat.y, '#fff3b0', 6, 70);
+    } else {
+      selectedTreat = null;
+    }
+  }, { passive: false });
+
+  canvas.addEventListener('pointermove', e => {
+    e.preventDefault();
+    if (activePointerId !== null && e.pointerId !== activePointerId) return;
+    const p = toStageCoords(e.clientX, e.clientY);
+    pointerPos = p;
+
+    if (dragTreat && !dragTreat.consumed && !activeSnatch) {
+      dragTreat.x = clamp(p.x, 55, STAGE_W - 55);
+      dragTreat.y = clamp(p.y - 14, 92, STAGE_H - 45);
+    }
+  }, { passive: false });
+
+  function finishPointer(e) {
+    if (activePointerId !== null && e.pointerId !== activePointerId) return;
+    const p = toStageCoords(e.clientX, e.clientY);
+    activePointerId = null;
+
+    if (dragTreat && !dragTreat.consumed && !activeSnatch) {
+      const targetAnimal = findNearestHungryAnimal(dragTreat.x, dragTreat.y, 106);
+      const movedDist = Math.hypot(p.x - dragTreat.homeX, p.y - dragTreat.homeY);
+      dragTreat.dragging = false;
+      const released = dragTreat;
+      dragTreat = null;
+
+      if (targetAnimal) {
+        selectedTreat = null;
+        deliverTreatToAnimal(targetAnimal, released);
+      } else if (movedDist < 24) {
+        selectedTreat = released;
+      } else {
+        selectedTreat = null;
+      }
+    }
+  }
+
+  canvas.addEventListener('pointerup', finishPointer, { passive: false });
+  canvas.addEventListener('pointercancel', finishPointer, { passive: false });
+  window.addEventListener('touchmove', e => e.preventDefault(), { passive: false });
+
+  // =========================================================================
+  // Simulation Update Loop (Continuous idle world animation 30+ seconds)
+  // =========================================================================
+  let lastTime = performance.now();
+  let elapsed = 0;
+
+  function update(dt) {
+    elapsed += dt;
+    reserveCakeBounce = Math.min(1, reserveCakeBounce + dt * 2.8);
+    spotlightAlpha = Math.max(0, spotlightAlpha - dt * 0.65);
+
+    if (skyTransitionT < 1) {
+      skyTransitionT = Math.min(1, skyTransitionT + dt * 0.9);
+    }
+    if (stageBannerTimer > 0) {
+      stageBannerTimer = Math.max(0, stageBannerTimer - dt);
+    }
+    if (roundIntroTimer > 0) {
+      roundIntroTimer = Math.max(0, roundIntroTimer - dt);
+    }
+
+    // Update treats scale-in, extra-treat basket pack-away, return-spring, or tap-fly
+    for (const t of treats) {
+      if (t.consumed) continue;
+      if (t.fadingOut) {
+        t.scale = Math.max(0, t.scale - dt * 3.5);
+        t.x = lerp(t.x, BASKET_POS.x, Math.min(1, dt * 6));
+        t.y = lerp(t.y, BASKET_POS.y - 10, Math.min(1, dt * 6));
+        if (t.scale <= 0.02) t.consumed = true;
+        continue;
+      }
+      if (t.spawnDelay > 0) {
+        t.spawnDelay -= dt;
+        if (t.spawnDelay <= 0) Sound.spawnPop(Math.floor(Math.random() * 6));
+      } else {
+        t.scale = Math.min(1, t.scale + dt * 4.5);
+      }
+
+      if (t.flyTo) {
+        t.flyTo.t += dt * 3.4;
+        const k = Math.min(1, t.flyTo.t);
+        t.x = lerp(t.flyTo.sx, t.flyTo.animal.homeX, k);
+        t.y = lerp(t.flyTo.sy, t.flyTo.animal.homeY, k) - Math.sin(k * Math.PI) * 75;
+        if (k >= 1) {
+          const targetA = t.flyTo.animal;
+          t.flyTo = null;
+          deliverTreatToAnimal(targetA, t);
+        }
+      } else if (!t.dragging && (!activeSnatch || activeSnatch.treatRef !== t)) {
+        t.x = lerp(t.x, t.homeX, Math.min(1, dt * 11));
+        t.y = lerp(t.y, t.homeY, Math.min(1, dt * 11));
+      }
+    }
+
+    // GUARANTEED VISIBLE SNATCH WHEN BIG CAKE APPEARS:
+    // As soon as a Big Cake pops onto the mat and an animal has an overhead Grudge Cloud,
+    // after a brief 0.75s beat (even if the player is dragging a small sweet!), the animal dashes in!
+    if (!activeSnatch && roundEndTimer <= 0 && roundIntroTimer <= 0) {
+      const topGrudge = getTopGrudgeAnimal();
+      const bigCake = getAvailableBigCake();
+      if (topGrudge && bigCake && bigCake.scale >= 0.85 && topGrudge.hopInT >= 1) {
+        // Only pause countdown if the player is literally dragging the Big Cake directly onto the grumpy animal itself
+        const draggingCakeToGrudger = dragTreat === bigCake &&
+          Math.hypot(dragTreat.x - topGrudge.homeX, dragTreat.y - topGrudge.homeY) < 115;
+        if (!draggingCakeToGrudger) {
+          autoSnatchCooldown -= dt;
+          if (autoSnatchCooldown <= 0) {
+            triggerSnatch(topGrudge, bigCake);
+          }
+        }
+      }
+    }
+
+    // Update Active Comical Snatch Choreography
+    if (activeSnatch) {
+      const sn = activeSnatch;
+      sn.timer += dt;
+      if (sn.phase === 'windup') {
+        // Exited little jump in place while overhead cloud flashes!
+        const dur = 0.28;
+        const k = Math.min(1, sn.timer / dur);
+        sn.snatcher.x = sn.startX;
+        sn.snatcher.y = sn.startY - Math.sin(k * Math.PI) * 26;
+        sn.snatcher.puffAnim = 1 - k * 0.5;
+        if (k >= 1) {
+          sn.phase = 'dash';
+          sn.timer = 0;
+        }
+      } else if (sn.phase === 'dash') {
+        const dur = sn.isNightParty ? 0.54 : 0.46;
+        const k = Math.min(1, sn.timer / dur);
+        const hop = Math.abs(Math.sin(k * Math.PI * 3)) * 34;
+        sn.snatcher.x = lerp(sn.startX, sn.cakeX, k);
+        sn.snatcher.y = lerp(sn.startY, sn.cakeY, k) - hop;
+
+        if (Math.random() < 0.45) {
+          particles.push({
+            kind: 'puff',
+            x: sn.snatcher.x,
+            y: sn.snatcher.y + 26,
+            vx: (Math.random() - 0.5) * 30,
+            vy: -15,
+            size: 8.5,
+            color: '#fff6e0',
+            life: 0,
+            maxLife: 0.35
+          });
+        }
+
+        if (k >= 1) {
+          sn.phase = 'grab';
+          sn.timer = 0;
+          for (let i = 0; i < sn.interestCount; i++) {
+            bonusFlyers.push({
+              type: SMALL_SWEETS[(sn.snatcher.idx + i) % SMALL_SWEETS.length],
+              sx: BASKET_POS.x,
+              sy: BASKET_POS.y - 16,
+              t: -i * 0.08
+            });
+          }
+          spawnSparkles(sn.cakeX, sn.cakeY, '#ffd166', 16, 135);
+        }
+      } else if (sn.phase === 'grab') {
+        const waitDur = sn.interestCount > 0 ? 0.44 : 0.25;
+        sn.snatcher.x = sn.cakeX;
+        sn.snatcher.y = sn.cakeY - Math.sin(Math.min(1, sn.timer / waitDur) * Math.PI) * 18;
+        if (!sn.useReserveStand) {
+          sn.treatRef.x = sn.snatcher.x;
+          sn.treatRef.y = sn.snatcher.y - 44;
+        }
+        if (sn.timer >= waitDur) {
+          sn.phase = 'return';
+          sn.timer = 0;
+        }
+      } else if (sn.phase === 'return') {
+        const dur = 0.52;
+        const k = Math.min(1, sn.timer / dur);
+        const hop = Math.abs(Math.sin(k * Math.PI * 3)) * 28;
+        sn.snatcher.x = lerp(sn.cakeX, sn.startX, k);
+        sn.snatcher.y = lerp(sn.cakeY, sn.startY, k) - hop;
+        if (!sn.useReserveStand) {
+          sn.treatRef.x = sn.snatcher.x;
+          sn.treatRef.y = sn.snatcher.y - 48;
+        }
+        if (k >= 1) {
+          bonusFlyers = [];
+          completeSnatch(sn);
+        }
+      }
+    }
+
+    for (const bf of bonusFlyers) {
+      bf.t += dt * 3.1;
+    }
+
+    // Update animals (new-stage hop-in arrival, idle breathing, blinking, waiting sway, chewing)
+    for (const a of animals) {
+      if (!a.active) continue;
+      if (a.hopInT < 1) {
+        const prevT = a.hopInT;
+        a.hopInT = Math.min(1, a.hopInT + dt * 1.45);
+        if (prevT <= 0 && a.hopInT > 0 && !a.hopSoundPlayed) {
+          a.hopSoundPlayed = true;
+          Sound.animalHopIn(a.idx);
+        }
+        if (a.hopInT > 0) {
+          const k = clamp(a.hopInT, 0, 1);
+          const bounce = Math.abs(Math.sin(k * Math.PI * 3)) * 38 * (1 - k * 0.35);
+          a.x = lerp(a.hopStartX, a.homeX, k);
+          a.y = lerp(a.hopStartY, a.homeY, k) - bounce;
+          if (a.hopInT >= 1) {
+            spawnSparkles(a.homeX, a.homeY, '#fff3b0', 10, 95);
+          }
+        }
+      } else if (!activeSnatch || activeSnatch.snatcher !== a) {
+        a.x = lerp(a.x, a.homeX, Math.min(1, dt * 8));
+        a.y = lerp(a.y, a.homeY, Math.min(1, dt * 8));
+      }
+
+      a.blinkTimer -= dt;
+      if (a.blinkTimer <= 0) {
+        a.blinkClosed = 0.15;
+        a.blinkTimer = 2.4 + Math.random() * 3.4;
+      }
+      if (a.blinkClosed > 0) a.blinkClosed = Math.max(0, a.blinkClosed - dt);
+      if (a.chewTimer > 0) a.chewTimer = Math.max(0, a.chewTimer - dt);
+      if (a.happyTimer > 0) a.happyTimer = Math.max(0, a.happyTimer - dt);
+      if (a.startledTimer > 0) a.startledTimer = Math.max(0, a.startledTimer - dt);
+      if (a.puffAnim > 0) a.puffAnim = Math.max(0, a.puffAnim - dt * 1.8);
+    }
+
+    for (let i = flyingBadges.length - 1; i >= 0; i--) {
+      const b = flyingBadges[i];
+      b.t += dt * 2.2;
+      if (b.t >= 1) {
+        if (b.onArrive) b.onArrive();
+        flyingBadges.splice(i, 1);
+      }
+    }
+
+    for (let i = particles.length - 1; i >= 0; i--) {
+      const p = particles[i];
+      p.life += dt;
+      if (p.life >= p.maxLife) {
+        particles.splice(i, 1);
+        continue;
+      }
+      p.x += p.vx * dt;
+      p.y += p.vy * dt;
+      if (p.kind === 'confetti') {
+        p.vy += 260 * dt;
+        p.vx *= 0.98;
+        p.rot += dt * 6;
+      } else if (p.kind === 'star') {
+        p.vy += 150 * dt;
+      }
+    }
+
+    if (roundEndTimer > 0) {
+      roundEndTimer -= dt;
+      if (roundEndTimer <= 0) {
+        startRound(roundNum + 1);
+      }
+    }
+  }
+
+  // =========================================================================
+  // Vector Illustration Renderers: Large Desserts, Animals, Direct Clouds & HUD
+  // =========================================================================
+  function drawDessert(type, x, y, s = 1, withPlate = true) {
+    ctx.save();
+    ctx.translate(x, y);
+    ctx.scale(s, s);
+
+    const isBig = type.startsWith('cake');
+    if (withPlate) {
+      ctx.fillStyle = 'rgba(40, 60, 35, 0.17)';
+      ctx.beginPath();
+      ctx.ellipse(0, isBig ? 26 : 19, isBig ? 46 : 32, isBig ? 15 : 11.5, 0, 0, Math.PI * 2);
+      ctx.fill();
+
+      ctx.fillStyle = isBig ? '#fff6d6' : '#ffffff';
+      ctx.strokeStyle = isBig ? '#f0c45a' : '#d8e2dc';
+      ctx.lineWidth = 2.5;
+      ctx.beginPath();
+      ctx.ellipse(0, isBig ? 21 : 14.5, isBig ? 44 : 30, isBig ? 14 : 10.5, 0, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.stroke();
+    }
+
+    if (type === 'cookie') {
+      // Golden Star Cookie
+      ctx.fillStyle = '#f3b552';
+      ctx.strokeStyle = '#c9822b';
+      ctx.lineWidth = 2.2;
+      ctx.beginPath();
+      for (let i = 0; i < 10; i++) {
+        const r = i % 2 === 0 ? 23 : 11.5;
+        const a = (i * Math.PI) / 5 - Math.PI * 0.5;
+        const px = Math.cos(a) * r;
+        const py = Math.sin(a) * r + 2;
+        if (i === 0) ctx.moveTo(px, py); else ctx.lineTo(px, py);
+      }
+      ctx.closePath();
+      ctx.fill();
+      ctx.stroke();
+      [['#ff6b8b', -5, 0], ['#4cc9f0', 5, -2], ['#70e000', 0, 7]].forEach(([c, dx, dy]) => {
+        ctx.fillStyle = c;
+        ctx.beginPath();
+        ctx.arc(dx, dy, 2.8, 0, Math.PI * 2);
+        ctx.fill();
+      });
+    } else if (type === 'donut') {
+      // Strawberry Ring Donut
+      ctx.fillStyle = '#e6a15c';
+      ctx.beginPath();
+      ctx.ellipse(0, 4, 22, 15.5, 0, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.fillStyle = '#ff7597';
+      ctx.beginPath();
+      ctx.ellipse(0, 1.5, 20.5, 14, 0, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.fillStyle = withPlate ? '#ffffff' : '#ffe8c2';
+      ctx.beginPath();
+      ctx.ellipse(0, 2.5, 6.8, 4.8, 0, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.strokeStyle = '#fff3b0';
+      ctx.lineWidth = 2.3;
+      [[-10, -3], [9, -4], [-8, 8], [10, 6]].forEach(([sx, sy]) => {
+        ctx.beginPath();
+        ctx.moveTo(sx - 2, sy);
+        ctx.lineTo(sx + 2, sy + 1.5);
+        ctx.stroke();
+      });
+    } else if (type === 'cupcake') {
+      // Swirl Cherry Cupcake
+      ctx.fillStyle = '#74c0fc';
+      ctx.beginPath();
+      ctx.moveTo(-16, 2);
+      ctx.lineTo(16, 2);
+      ctx.lineTo(11.5, 16);
+      ctx.lineTo(-11.5, 16);
+      ctx.closePath();
+      ctx.fill();
+      ctx.fillStyle = '#fff0f5';
+      ctx.beginPath();
+      ctx.arc(0, 0, 15.5, Math.PI, 0);
+      ctx.ellipse(0, 2, 16.5, 6.2, 0, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.beginPath();
+      ctx.ellipse(0, -8, 11.5, 5.8, 0, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.fillStyle = '#ff3b5c';
+      ctx.beginPath();
+      ctx.arc(0, -16.5, 5.4, 0, Math.PI * 2);
+      ctx.fill();
+    } else if (type === 'pudding') {
+      // Caramel Custard Pudding
+      ctx.fillStyle = '#ffd452';
+      ctx.beginPath();
+      ctx.moveTo(-18, 14);
+      ctx.lineTo(-12.5, -8);
+      ctx.lineTo(12.5, -8);
+      ctx.lineTo(18, 14);
+      ctx.closePath();
+      ctx.fill();
+      ctx.fillStyle = '#7f3b16';
+      ctx.beginPath();
+      ctx.moveTo(-13, -8);
+      ctx.quadraticCurveTo(0, -2, 13, -8);
+      ctx.ellipse(0, -8, 13, 4.8, 0, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.fillStyle = '#ffffff';
+      ctx.beginPath();
+      ctx.arc(0, -13.5, 5.2, 0, Math.PI * 2);
+      ctx.fill();
+    } else if (type === 'macaron') {
+      // Mint-Berry Double Macaron
+      ctx.fillStyle = '#ff85a9';
+      ctx.beginPath();
+      ctx.ellipse(0, 8, 19, 8, 0, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.fillStyle = '#fff8fa';
+      ctx.beginPath();
+      ctx.ellipse(0, 3.5, 19.5, 4.8, 0, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.fillStyle = '#ff9ebb';
+      ctx.beginPath();
+      ctx.ellipse(0, -1.5, 19, 8.8, 0, 0, Math.PI * 2);
+      ctx.fill();
+    } else if (type === 'pancake') {
+      // Honey Pancake Stack
+      for (let i = 0; i < 3; i++) {
+        const py = 10 - i * 6;
+        ctx.fillStyle = '#fff1d6';
+        ctx.beginPath();
+        ctx.ellipse(0, py + 2, 19, 6.8, 0, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.fillStyle = '#d98a3c';
+        ctx.beginPath();
+        ctx.ellipse(0, py, 19, 6.8, 0, 0, Math.PI * 2);
+        ctx.fill();
+      }
+      ctx.fillStyle = '#ffe066';
+      rr(-5.5, -8.5, 11, 6.5, 2);
+      ctx.fill();
+    } else if (type === 'tart') {
+      // Jewel Fruit Tart (7th small dessert type!)
+      ctx.fillStyle = '#e59f54';
+      ctx.beginPath();
+      ctx.moveTo(-20, 1);
+      ctx.lineTo(20, 1);
+      ctx.lineTo(15, 14);
+      ctx.lineTo(-15, 14);
+      ctx.closePath();
+      ctx.fill();
+      ctx.fillStyle = '#fff6cc';
+      ctx.beginPath();
+      ctx.ellipse(0, 1, 18.5, 7, 0, 0, Math.PI * 2);
+      ctx.fill();
+      // Kiwi, berry & orange slices
+      ctx.fillStyle = '#69db7c';
+      ctx.beginPath(); ctx.arc(-8, -2, 5.5, 0, Math.PI * 2); ctx.fill();
+      ctx.fillStyle = '#ffa94d';
+      ctx.beginPath(); ctx.arc(8, -2, 5.5, 0, Math.PI * 2); ctx.fill();
+      ctx.fillStyle = '#ff4d6d';
+      ctx.beginPath(); ctx.arc(0, -6, 6, 0, Math.PI * 2); ctx.fill();
+    } else if (type === 'cake1') {
+      drawCakeTier(0, 12, 35, 22, '#fff9fb', '#ffd6e0', true);
+    } else if (type === 'cake2') {
+      drawCakeTier(0, 14, 37, 20, '#7a4430', '#ffb3c6', false);
+      drawCakeTier(0, -7, 25, 16, '#fff8fa', '#ff7597', true);
+    } else if (type === 'cake3') {
+      drawCakeTier(0, 16, 39, 18, '#ffd6ff', '#ff9ebb', false);
+      drawCakeTier(0, -3, 28, 15, '#c8f7ff', '#72efdd', false);
+      drawCakeTier(0, -19, 18, 13, '#fff9db', '#ffd166', true);
+      ctx.fillStyle = '#ffd166';
+      ctx.beginPath();
+      for (let i = 0; i < 10; i++) {
+        const r = i % 2 === 0 ? 10.5 : 4.8;
+        const a = (i * Math.PI) / 5 - Math.PI * 0.5;
+        const px = Math.cos(a) * r;
+        const py = -39 + Math.sin(a) * r;
+        if (i === 0) ctx.moveTo(px, py); else ctx.lineTo(px, py);
+      }
+      ctx.closePath();
+      ctx.fill();
+    }
+
+    if (isBig) {
+      const glint = 0.65 + Math.sin(elapsed * 5 + x) * 0.35;
+      ctx.fillStyle = `rgba(255, 255, 220, ${glint})`;
+      ctx.beginPath();
+      ctx.arc(-22, -22, 3.4, 0, Math.PI * 2);
+      ctx.arc(25, -14, 2.7, 0, Math.PI * 2);
+      ctx.fill();
+    }
+
+    ctx.restore();
+  }
+
+  function drawCakeTier(cx, baseY, rx, h, sideCol, dripCol, strawberriesOnTop) {
+    ctx.fillStyle = sideCol;
+    ctx.beginPath();
+    ctx.moveTo(cx - rx, baseY - h);
+    ctx.lineTo(cx - rx, baseY);
+    ctx.ellipse(cx, baseY, rx, rx * 0.34, 0, Math.PI, 0, true);
+    ctx.lineTo(cx + rx, baseY - h);
+    ctx.closePath();
+    ctx.fill();
+    ctx.strokeStyle = 'rgba(140, 80, 95, 0.22)';
+    ctx.lineWidth = 1.6;
+    ctx.stroke();
+
+    ctx.fillStyle = dripCol;
+    for (let i = -3; i <= 3; i++) {
+      const dx = cx + (i / 3.4) * rx;
+      ctx.beginPath();
+      ctx.arc(dx, baseY - h + 3, 4.5, 0, Math.PI * 2);
+      ctx.fill();
+    }
+    ctx.fillStyle = sideCol === '#7a4430' ? '#99583f' : '#ffffff';
+    ctx.beginPath();
+    ctx.ellipse(cx, baseY - h, rx, rx * 0.34, 0, 0, Math.PI * 2);
+    ctx.fill();
+
+    if (strawberriesOnTop) {
+      const count = rx > 22 ? 5 : 3;
+      for (let i = 0; i < count; i++) {
+        const a = (i / count) * Math.PI * 2 + 0.4;
+        const sx = cx + Math.cos(a) * (rx * 0.56);
+        const sy = baseY - h + Math.sin(a) * (rx * 0.18) - 3;
+        ctx.fillStyle = '#ffffff';
+        ctx.beginPath();
+        ctx.arc(sx, sy + 2, 4.2, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.fillStyle = '#ff3355';
+        ctx.beginPath();
+        ctx.arc(sx, sy - 1, 4.2, 0, Math.PI * 2);
+        ctx.fill();
+      }
+    }
+  }
+
+  function drawAnimalHead(sp, s = 1, opts = {}) {
+    ctx.save();
+    ctx.scale(s, s);
+    const id = sp.id;
+
+    if (id === 'rabbit') {
+      [-15, 15].forEach((ex, i) => {
+        ctx.save();
+        ctx.translate(ex, -26);
+        ctx.rotate((i === 0 ? -0.14 : 0.14) + (opts.earWiggle || 0) * (i === 0 ? 1 : -1));
+        ctx.fillStyle = sp.main;
+        ctx.beginPath();
+        ctx.ellipse(0, -14, 8.5, 22, 0, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.fillStyle = sp.earIn;
+        ctx.beginPath();
+        ctx.ellipse(0, -13, 4.5, 15, 0, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.restore();
+      });
+    } else if (id === 'bear' || id === 'panda' || id === 'squirrel') {
+      [-22, 22].forEach(ex => {
+        ctx.fillStyle = id === 'panda' ? sp.earIn : sp.main;
+        ctx.beginPath();
+        ctx.arc(ex, -24, 11, 0, Math.PI * 2);
+        ctx.fill();
+        if (id !== 'panda') {
+          ctx.fillStyle = sp.earIn;
+          ctx.beginPath();
+          ctx.arc(ex, -24, 6, 0, Math.PI * 2);
+          ctx.fill();
+        }
+      });
+    } else if (id === 'fox' || id === 'cat') {
+      [-1, 1].forEach(dir => {
+        ctx.fillStyle = sp.main;
+        ctx.beginPath();
+        ctx.moveTo(dir * 8, -26);
+        ctx.lineTo(dir * 27, -42);
+        ctx.lineTo(dir * 29, -14);
+        ctx.closePath();
+        ctx.fill();
+        ctx.fillStyle = sp.earIn;
+        ctx.beginPath();
+        ctx.moveTo(dir * 13, -25);
+        ctx.lineTo(dir * 24, -36);
+        ctx.lineTo(dir * 25, -18);
+        ctx.closePath();
+        ctx.fill();
+      });
+    } else if (id === 'dog') {
+      [-28, 28].forEach((ex, i) => {
+        ctx.save();
+        ctx.translate(ex, -10);
+        ctx.rotate(i === 0 ? 0.25 : -0.25);
+        ctx.fillStyle = sp.earIn;
+        ctx.beginPath();
+        ctx.ellipse(0, 8, 9, 19, 0, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.restore();
+      });
+    } else if (id === 'sheep') {
+      [-28, 28].forEach(ex => {
+        ctx.fillStyle = sp.sub;
+        ctx.beginPath();
+        ctx.ellipse(ex, -8, 9, 5.5, 0, 0, Math.PI * 2);
+        ctx.fill();
+      });
+      ctx.fillStyle = sp.main;
+      for (let i = 0; i < 7; i++) {
+        const a = Math.PI + (i / 6) * Math.PI;
+        ctx.beginPath();
+        ctx.arc(Math.cos(a) * 24, Math.sin(a) * 20 - 6, 12, 0, Math.PI * 2);
+        ctx.fill();
+      }
+    }
+
+    const puffed = opts.puffed ? 3.8 : 0;
+    ctx.fillStyle = id === 'sheep' ? sp.sub : sp.main;
+    ctx.beginPath();
+    ctx.ellipse(0, 0, 31 + puffed, 27, 0, 0, Math.PI * 2);
+    ctx.fill();
+
+    if (id === 'fox') {
+      ctx.fillStyle = sp.sub;
+      ctx.beginPath();
+      ctx.ellipse(-14, 8, 15, 13, -0.2, 0, Math.PI * 2);
+      ctx.ellipse(14, 8, 15, 13, 0.2, 0, Math.PI * 2);
+      ctx.fill();
+    } else if (id === 'cat') {
+      ctx.fillStyle = sp.stripe;
+      [-5, 0, 5].forEach(sx => {
+        rr(sx - 1.5, -25, 3, 9, 1.5);
+        ctx.fill();
+      });
+    } else if (id === 'panda') {
+      ctx.fillStyle = sp.earIn;
+      ctx.beginPath();
+      ctx.ellipse(-12, -2, 8.5, 10.5, -0.25, 0, Math.PI * 2);
+      ctx.ellipse(12, -2, 8.5, 10.5, 0.25, 0, Math.PI * 2);
+      ctx.fill();
+    } else if (id === 'sheep') {
+      ctx.fillStyle = sp.main;
+      [-10, 0, 10].forEach(wx => {
+        ctx.beginPath();
+        ctx.arc(wx, -23, 9, 0, Math.PI * 2);
+        ctx.fill();
+      });
+    }
+
+    if (id === 'bear' || id === 'dog' || id === 'squirrel') {
+      ctx.fillStyle = sp.sub;
+      ctx.beginPath();
+      ctx.ellipse(0, 7, 13, 9.5, 0, 0, Math.PI * 2);
+      ctx.fill();
+    }
+
+    ctx.fillStyle = sp.cheek;
+    ctx.globalAlpha = opts.puffed || opts.chewing ? 0.78 : 0.45;
+    const cheekR = opts.puffed || opts.chewing ? 7.8 : 5.8;
+    ctx.beginPath();
+    ctx.arc(-19 - puffed * 0.5, 6, cheekR, 0, Math.PI * 2);
+    ctx.arc(19 + puffed * 0.5, 6, cheekR, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.globalAlpha = 1;
+
+    const lookX = opts.lookX || 0;
+    const lookY = opts.lookY || 0;
+    [-12, 12].forEach(ex => {
+      if (opts.happy) {
+        ctx.strokeStyle = id === 'panda' ? '#ffffff' : '#2d2420';
+        ctx.lineWidth = 2.8;
+        ctx.lineCap = 'round';
+        ctx.beginPath();
+        ctx.arc(ex, -2, 5, Math.PI * 1.1, Math.PI * 1.9);
+        ctx.stroke();
+      } else if (opts.blink) {
+        ctx.strokeStyle = id === 'panda' ? '#ffffff' : '#2d2420';
+        ctx.lineWidth = 2.6;
+        ctx.beginPath();
+        ctx.moveTo(ex - 5, -2);
+        ctx.lineTo(ex + 5, -2);
+        ctx.stroke();
+      } else {
+        const er = opts.startled ? 5.6 : 4.4;
+        ctx.fillStyle = id === 'panda' ? '#ffffff' : '#2b211d';
+        ctx.beginPath();
+        ctx.arc(ex + lookX * 0.35, -3 + lookY * 0.35, er, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.fillStyle = id === 'panda' ? '#2b211d' : '#ffffff';
+        ctx.beginPath();
+        ctx.arc(ex + lookX * 0.55 - 1.3, -4.5 + lookY * 0.55, id === 'panda' ? 2.6 : 1.7, 0, Math.PI * 2);
+        ctx.fill();
+      }
+
+      if (opts.grumpy && !opts.happy) {
+        ctx.strokeStyle = '#4a3531';
+        ctx.lineWidth = 2.6;
+        ctx.lineCap = 'round';
+        ctx.beginPath();
+        if (ex < 0) {
+          ctx.moveTo(ex - 5, -12);
+          ctx.lineTo(ex + 4, -9);
+        } else {
+          ctx.moveTo(ex + 5, -12);
+          ctx.lineTo(ex - 4, -9);
+        }
+        ctx.stroke();
+      }
+    });
+
+    ctx.fillStyle = sp.nose;
+    ctx.beginPath();
+    ctx.ellipse(0, 3.5, 4.2, 3, 0, 0, Math.PI * 2);
+    ctx.fill();
+
+    if (opts.mouthOpen) {
+      ctx.fillStyle = '#d94e67';
+      ctx.beginPath();
+      ctx.ellipse(0, 12, 7.5, 8.5, 0, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.fillStyle = '#ff9ebb';
+      ctx.beginPath();
+      ctx.ellipse(0, 15, 5, 3.5, 0, 0, Math.PI * 2);
+      ctx.fill();
+    } else if (opts.grumpy && !opts.happy && !opts.chewing) {
+      ctx.strokeStyle = '#52362b';
+      ctx.lineWidth = 2.4;
+      ctx.beginPath();
+      ctx.arc(0, 13.5, 4.5, Math.PI * 1.15, Math.PI * 1.85);
+      ctx.stroke();
+    } else {
+      ctx.strokeStyle = '#52362b';
+      ctx.lineWidth = 2.2;
+      ctx.lineCap = 'round';
+      const chewY = opts.chewing ? Math.sin(elapsed * 18) * 2.2 : 0;
+      ctx.beginPath();
+      ctx.arc(-3.5, 8.5 + chewY, 3.8, 0, Math.PI * 0.9);
+      ctx.stroke();
+      ctx.beginPath();
+      ctx.arc(3.5, 8.5 + chewY, 3.8, Math.PI * 0.1, Math.PI);
+      ctx.stroke();
+    }
+
+    if (id === 'cat') {
+      ctx.strokeStyle = '#b08954';
+      ctx.lineWidth = 1.5;
+      [-1, 1].forEach(dir => {
+        ctx.beginPath();
+        ctx.moveTo(dir * 18, 4); ctx.lineTo(dir * 30, 2);
+        ctx.moveTo(dir * 18, 8); ctx.lineTo(dir * 30, 9);
+        ctx.stroke();
+      });
+    }
+
+    if (opts.partyHat) {
+      ctx.fillStyle = ['#ff6b8b', '#4cc9f0', '#ffd166', '#c77dff'][opts.hatIdx % 4];
+      ctx.beginPath();
+      ctx.moveTo(-10, -24);
+      ctx.lineTo(0, -47);
+      ctx.lineTo(10, -24);
+      ctx.closePath();
+      ctx.fill();
+      ctx.fillStyle = '#fff3b0';
+      ctx.beginPath();
+      ctx.arc(0, -48, 4.5, 0, Math.PI * 2);
+      ctx.fill();
+    }
+
+    ctx.restore();
+  }
+
+  function drawFullAnimal(a) {
+    if (a.hopInT <= 0) return;
+
+    const isNight = stageIdx === 3;
+    const breath = Math.sin(elapsed * 2.6 + a.breathPhase);
+    const waitSway = a.fedThisRound ? Math.sin(elapsed * 1.8 + a.swayPhase) * 0.03
+      : Math.sin(elapsed * (a.wantFirst ? 7.5 : 3.2) + a.swayPhase) * (a.wantFirst ? 0.09 : 0.05);
+    const eagerHop = (!a.fedThisRound && a.wantFirst) ? Math.abs(Math.sin(elapsed * 6.5 + a.swayPhase)) * 10 : 0;
+    const startleJump = a.startledTimer > 0 ? Math.sin((a.startledTimer / 1.1) * Math.PI) * 24 : 0;
+
+    let nearDrag = false;
+    let lookX = 0, lookY = 0;
+    const focusTreat = dragTreat || selectedTreat;
+    if (!a.fedThisRound && focusTreat && !focusTreat.consumed && !focusTreat.fadingOut) {
+      const dx = focusTreat.x - a.x;
+      const dy = focusTreat.y - a.y;
+      const dist = Math.hypot(dx, dy);
+      if (dist < 108 && dragTreat) nearDrag = true;
+      if (dist > 5) {
+        lookX = (dx / dist) * 3.5;
+        lookY = (dy / dist) * 3.5;
+      }
+    }
+
+    ctx.save();
+    ctx.translate(a.x, a.y - eagerHop - startleJump);
+
+    // Subtle soft aura around grumpy animal so the eye immediately connects animal + overhead cloud!
+    if (a.grudgeLevel > 0 && (!activeSnatch || activeSnatch.snatcher !== a)) {
+      const pulse = 0.20 + Math.sin(elapsed * 5 + a.idx) * 0.08;
+      ctx.fillStyle = a.grudgeLevel >= 3
+        ? `rgba(82, 42, 148, ${pulse + 0.12})`
+        : `rgba(132, 94, 194, ${pulse})`;
+      ctx.beginPath();
+      ctx.ellipse(0, 18, 48 + a.grudgeLevel * 5, 22 + a.grudgeLevel * 3, 0, 0, Math.PI * 2);
+      ctx.fill();
+    }
+
+    if (nearDrag) {
+      ctx.strokeStyle = '#fff3b0';
+      ctx.lineWidth = 5;
+      ctx.beginPath();
+      ctx.ellipse(0, 22, 55, 25, 0, 0, Math.PI * 2);
+      ctx.stroke();
+    }
+
+    ctx.fillStyle = 'rgba(28, 52, 30, 0.20)';
+    ctx.beginPath();
+    ctx.ellipse(0, 42 + eagerHop + startleJump, 38, 13, 0, 0, Math.PI * 2);
+    ctx.fill();
+
+    ctx.rotate(waitSway);
+    ctx.scale(1 + breath * 0.024, 1 - breath * 0.024);
+
+    const wag = Math.sin(elapsed * 5 + a.swayPhase) * 0.22;
+    if (a.sp.id === 'squirrel' || a.sp.id === 'fox') {
+      ctx.save();
+      ctx.translate(24, 18);
+      ctx.rotate(wag);
+      ctx.fillStyle = a.sp.main;
+      ctx.beginPath();
+      ctx.ellipse(14, -8, 16, 24, 0.45, 0, Math.PI * 2);
+      ctx.fill();
+      if (a.sp.id === 'fox') {
+        ctx.fillStyle = '#fff9f0';
+        ctx.beginPath();
+        ctx.arc(23, -22, 9, 0, Math.PI * 2);
+        ctx.fill();
+      }
+      ctx.restore();
+    }
+
+    ctx.fillStyle = a.sp.id === 'panda' ? '#2d3138' : a.sp.main;
+    ctx.beginPath();
+    ctx.ellipse(0, 22, 27, 23, 0, 0, Math.PI * 2);
+    ctx.fill();
+
+    ctx.fillStyle = a.sp.id === 'panda' ? '#ffffff' : a.sp.sub;
+    ctx.beginPath();
+    ctx.ellipse(0, 24, 18, 16, 0, 0, Math.PI * 2);
+    ctx.fill();
+
+    // Comical Napkin Bib & Dessert Fork whenever holding a grudge or snatching!
+    const isSnatchingNow = activeSnatch && activeSnatch.snatcher === a;
+    if (a.grudgeLevel >= 1 || isSnatchingNow) {
+      ctx.fillStyle = a.grudgeLevel >= 2 ? '#ff4d6d' : '#ff8fab';
+      ctx.strokeStyle = '#ffffff';
+      ctx.lineWidth = 2;
+      ctx.beginPath();
+      ctx.arc(0, 17, 15, 0, Math.PI);
+      ctx.closePath();
+      ctx.fill();
+      ctx.stroke();
+
+      if (a.grudgeLevel >= 2 || isSnatchingNow) {
+        ctx.save();
+        ctx.translate(29, 6);
+        ctx.rotate(0.2 + Math.sin(elapsed * 9) * 0.16);
+        ctx.fillStyle = '#e9ecef';
+        ctx.strokeStyle = '#adb5bd';
+        ctx.lineWidth = 1.2;
+        rr(-2.5, -8, 5, 22, 2);
+        ctx.fill();
+        ctx.stroke();
+        [-3, 0, 3].forEach(tx => {
+          rr(tx - 1, -16, 2, 9, 1);
+          ctx.fill();
+        });
+        ctx.restore();
+      }
+    }
+
+    const pawWave = (a.wantFirst || nearDrag || a.hopInT < 1) && !a.fedThisRound
+      ? Math.sin(elapsed * 12) * 8 - 10 : 0;
+    [-22, 22].forEach((px, i) => {
+      ctx.fillStyle = a.sp.id === 'panda' ? '#2d3138' : a.sp.main;
+      ctx.beginPath();
+      ctx.arc(px, 16 + (i === 0 ? pawWave : -pawWave * 0.8), 8, 0, Math.PI * 2);
+      ctx.fill();
+    });
+
+    if (isSnatchingNow && isNight) {
+      ctx.fillStyle = '#ffd166';
+      rr(-36, 36, 72, 10, 5);
+      ctx.fill();
+      ctx.fillStyle = '#ff6b8b';
+      [-22, 22].forEach(wx => {
+        ctx.beginPath();
+        ctx.arc(wx, 48, 7, 0, Math.PI * 2);
+        ctx.fill();
+      });
+    }
+
+    ctx.save();
+    ctx.translate(0, -10);
+    drawAnimalHead(a.sp, 1.02, {
+      earWiggle: Math.sin(elapsed * 3 + a.swayPhase) * 0.06,
+      blink: a.blinkClosed > 0,
+      happy: a.happyTimer > 0 && a.grudgeLevel === 0,
+      chewing: a.chewTimer > 0,
+      grumpy: a.grudgeLevel > 0,
+      puffed: a.grudgeLevel > 0 || a.chewTimer > 0,
+      startled: a.startledTimer > 0,
+      mouthOpen: nearDrag,
+      lookX,
+      lookY,
+      partyHat: isNight,
+      hatIdx: a.idx
+    });
+    ctx.restore();
+
+    if (isSnatchingNow && (activeSnatch.phase === 'grab' || activeSnatch.phase === 'return')) {
+      drawDessert(activeSnatch.cakeType, 0, -60, 0.98, true);
+      for (let i = 0; i < activeSnatch.interestCount; i++) {
+        const stType = SMALL_SWEETS[(a.idx + i) % SMALL_SWEETS.length];
+        drawDessert(stType, (i % 2 === 0 ? -1 : 1) * 9, -98 - i * 24, 0.78, false);
+      }
+    }
+
+    ctx.restore();
+
+    // Direct Overhead Cloud / Bubble right above THIS animal's head!
+    drawAnimalOverheadBubble(a, eagerHop + startleJump);
+  }
+
+  function drawPuffyCloudShape(cx, cy, scale, fillCol, strokeCol, extraLayers = 0) {
+    ctx.save();
+    ctx.translate(cx, cy);
+    ctx.scale(scale, scale);
+
+    // Outer billowing dark storm-puff halo for repeated grudges (Level 2..4)!
+    if (extraLayers >= 1) {
+      ctx.fillStyle = extraLayers >= 2 ? 'rgba(46, 20, 92, 0.45)' : 'rgba(95, 58, 162, 0.35)';
+      [[-28, 2, 18], [28, 2, 18], [0, -16, 21]].forEach(([px, py, pr]) => {
+        ctx.beginPath();
+        ctx.arc(px, py, pr, 0, Math.PI * 2);
+        ctx.fill();
+      });
+    }
+
+    ctx.fillStyle = fillCol;
+    ctx.strokeStyle = strokeCol;
+    ctx.lineWidth = 2.8;
+
+    const puffs = [
+      [-24, 4, 16], [-11, -9, 19], [11, -9, 19], [24, 4, 16], [0, 8, 18]
+    ];
+    puffs.forEach(([px, py, pr]) => {
+      ctx.beginPath();
+      ctx.arc(px, py, pr, 0, Math.PI * 2);
+      ctx.fill();
+    });
+    ctx.beginPath();
+    ctx.arc(-24, 4, 16, Math.PI * 0.5, Math.PI * 1.5);
+    ctx.arc(-11, -9, 19, Math.PI, Math.PI * 1.85);
+    ctx.arc(11, -9, 19, Math.PI * 1.15, 0);
+    ctx.arc(24, 4, 16, Math.PI * 1.5, Math.PI * 0.5);
+    ctx.closePath();
+    ctx.stroke();
+
+    // Cute harmless comic squiggle / spark on level 2+ clouds so accumulation is crystal clear!
+    if (extraLayers >= 1) {
+      ctx.strokeStyle = '#ffd166';
+      ctx.lineWidth = 2.4;
+      ctx.lineCap = 'round';
+      ctx.beginPath();
+      ctx.moveTo(-26, -16);
+      ctx.lineTo(-20, -22);
+      ctx.lineTo(-23, -25);
+      ctx.moveTo(26, -16);
+      ctx.lineTo(20, -22);
+      ctx.lineTo(23, -25);
+      ctx.stroke();
+    }
+
+    // Thought tail dots connecting directly down to the animal's head!
+    ctx.fillStyle = fillCol;
+    ctx.strokeStyle = strokeCol;
+    ctx.lineWidth = 1.8;
+    ctx.beginPath();
+    ctx.arc(-5, 27, 5.2, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.stroke();
+    ctx.beginPath();
+    ctx.arc(-2, 37, 3.6, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.stroke();
+    ctx.restore();
+  }
+
+  function drawMiniCrown(x, y, s = 1) {
+    ctx.save();
+    ctx.translate(x, y);
+    ctx.scale(s, s);
+    ctx.fillStyle = '#ffd166';
+    ctx.strokeStyle = '#d98a2b';
+    ctx.lineWidth = 1.6;
+    ctx.beginPath();
+    ctx.moveTo(-11, 7);
+    ctx.lineTo(-13, -6);
+    ctx.lineTo(-5, 1);
+    ctx.lineTo(0, -9);
+    ctx.lineTo(5, 1);
+    ctx.lineTo(13, -6);
+    ctx.lineTo(11, 7);
+    ctx.closePath();
+    ctx.fill();
+    ctx.stroke();
+    ctx.restore();
+  }
+
+  function drawAnimalOverheadBubble(a, extraLift) {
+    if (activeSnatch && activeSnatch.snatcher === a && activeSnatch.phase !== 'windup') return;
+    if (a.hopInT < 0.85) return;
+
+    const bx = a.x;
+    const by = a.y - 96 - extraLift + Math.sin(elapsed * 3.8 + a.swayPhase) * 4;
+
+    // 1. Startled Comic Burst ("!!") when neighbor snatches!
+    if (a.startledTimer > 0) {
+      ctx.save();
+      ctx.translate(bx, by);
+      ctx.fillStyle = '#ffe066';
+      ctx.strokeStyle = '#f08c00';
+      ctx.lineWidth = 2.5;
+      ctx.beginPath();
+      for (let i = 0; i < 12; i++) {
+        const r = i % 2 === 0 ? 29 : 16;
+        const ang = (i * Math.PI) / 6;
+        const px = Math.cos(ang) * r;
+        const py = Math.sin(ang) * r;
+        if (i === 0) ctx.moveTo(px, py); else ctx.lineTo(px, py);
+      }
+      ctx.closePath();
+      ctx.fill();
+      ctx.stroke();
+
+      ctx.fillStyle = '#e03131';
+      [-5, 5].forEach(dx => {
+        rr(dx - 2.4, -11, 4.8, 13, 2.4);
+        ctx.fill();
+        ctx.beginPath();
+        ctx.arc(dx, 7, 2.6, 0, Math.PI * 2);
+        ctx.fill();
+      });
+      ctx.restore();
+      return;
+    }
+
+    // 2. DIRECT OVERHEAD GRUDGE CLOUD!
+    // Scales progressively larger AND darker purple/indigo the more times an animal is postponed!
+    // Level 1: Soft lavender cloud (scale 1.05) -> Whole Cake inside
+    // Level 2: Rich purple cloud (scale 1.28) -> Whole Cake + 1 bonus sweet inside
+    // Level 3: Deep indigo cloud (scale 1.50) -> 2-Tier Cake + 2 bonus sweets inside
+    // Level 4: Giant royal thunder-puff cloud (scale 1.68) -> 3-Tier Cake + 3 bonus sweets!
+    if (a.grudgeLevel > 0) {
+      const lv = clamp(a.grudgeLevel, 1, 4);
+      const baseScales = [0, 1.06, 1.28, 1.50, 1.68];
+      const throb = 1 + Math.sin(elapsed * (3.5 + lv * 1.4) + a.idx) * (0.03 + lv * 0.015);
+      const popScale = baseScales[lv] * (1 + a.puffAnim * 0.28) * throb;
+
+      const fills = ['', '#b497f0', '#7e52c8', '#4c2889', '#311463'];
+      const strokes = ['', '#6f48b8', '#ffd166', '#ffd166', '#ff9e00'];
+      const liftBySize = (lv - 1) * 11;
+
+      drawPuffyCloudShape(bx, by - 6 - liftBySize, popScale, fills[lv], strokes[lv], lv - 1);
+
+      // Visual desire inside the cloud: Big Cake + stacked interest sweets!
+      const interest = lv - 1;
+      const cy = by - 7 - liftBySize;
+      if (interest === 0) {
+        drawDessert('cake1', bx, cy, 0.50, false);
+      } else {
+        const cType = lv >= 4 ? 'cake3' : (lv >= 3 ? 'cake2' : 'cake1');
+        drawDessert(cType, bx - 12 * (popScale * 0.78), cy + 2, 0.48 * (0.85 + lv * 0.08), false);
+        for (let i = 0; i < Math.min(3, interest); i++) {
+          drawDessert(
+            SMALL_SWEETS[(a.idx + i) % SMALL_SWEETS.length],
+            bx + 16 * (popScale * 0.78),
+            cy + 8 - i * 13,
+            0.39 * (0.85 + lv * 0.06),
+            false
+          );
+        }
+      }
+      return;
+    }
+
+    // 3. "Me First!" Chain-Reaction Desire Bubble (Crown + Sweet)
+    if (!a.fedThisRound && a.wantFirst) {
+      const pulse = 1 + Math.sin(elapsed * 8) * 0.08;
+      drawPuffyCloudShape(bx, by - 2, 0.92 * pulse, '#fffdf5', '#ffa94d', 0);
+      drawMiniCrown(bx - 11, by - 3, 0.9);
+      drawDessert('cupcake', bx + 11, by - 1, 0.42, false);
+      return;
+    }
+
+    // 4. Served Order Medal (Only when animal has no active grudge cloud)
+    if (a.fedThisRound && a.fedOrder > 0) {
+      ctx.save();
+      ctx.translate(bx, by + 12);
+      ctx.fillStyle = a.fedViaSnatch ? '#f3e8ff' : (a.fedOrder === 1 ? '#fff3bf' : '#ffffff');
+      ctx.strokeStyle = a.fedViaSnatch ? '#9775fa' : (a.fedOrder === 1 ? '#fab005' : '#a9def9');
+      ctx.lineWidth = 2.5;
+      ctx.beginPath();
+      ctx.arc(0, 0, 20, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.stroke();
+
+      if (a.fedOrder === 1 && !a.fedViaSnatch) {
+        drawMiniCrown(0, 0, 1.0);
+      } else {
+        drawDessert(a.fedTreatType || 'cookie', 0, 1, 0.36, false);
+        for (let i = 0; i < a.fedOrder; i++) {
+          const ang = -Math.PI * 0.5 + (i / Math.max(4, a.fedOrder)) * Math.PI * 2;
+          ctx.fillStyle = a.fedViaSnatch ? '#845ec2' : '#ff6b8b';
+          ctx.beginPath();
+          ctx.arc(Math.cos(ang) * 15, Math.sin(ang) * 15, 2.6, 0, Math.PI * 2);
+          ctx.fill();
+        }
+      }
+      ctx.restore();
+    }
+  }
+
+  // =========================================================================
+  // Forest Plaza Scenery, Compact Overflowing Picnic Mat & Stage Transition
+  // =========================================================================
+  function hexToRgb(hex) {
+    const n = parseInt(hex.slice(1), 16);
+    return [(n >> 16) & 255, (n >> 8) & 255, n & 255];
+  }
+
+  function blendHex(h1, h2, t) {
+    if (t >= 1) return h2;
+    if (t <= 0) return h1;
+    const a = hexToRgb(h1);
+    const b = hexToRgb(h2);
+    const r = Math.round(lerp(a[0], b[0], t));
+    const g = Math.round(lerp(a[1], b[1], t));
+    const bl = Math.round(lerp(a[2], b[2], t));
+    return `rgb(${r},${g},${bl})`;
+  }
+
+  function getCurrentStageColors() {
+    const cur = STAGES[stageIdx];
+    if (skyTransitionT >= 1) return cur;
+    const prev = STAGES[prevSkyStageIdx];
+    const t = skyTransitionT;
+    return {
+      skyTop: blendHex(prev.skyTop, cur.skyTop, t),
+      skyBot: blendHex(prev.skyBot, cur.skyBot, t),
+      hillBack: blendHex(prev.hillBack, cur.hillBack, t),
+      hillFront: blendHex(prev.hillFront, cur.hillFront, t),
+      grassTop: blendHex(prev.grassTop, cur.grassTop, t),
+      grassBot: blendHex(prev.grassBot, cur.grassBot, t)
+    };
+  }
+
+  function drawBackgroundFullBleed() {
+    const cols = getCurrentStageColors();
+    ctx.save();
+    const gradSky = ctx.createLinearGradient(0, 0, 0, viewH * 0.46);
+    gradSky.addColorStop(0, cols.skyTop);
+    gradSky.addColorStop(1, cols.skyBot);
+    ctx.fillStyle = gradSky;
+    ctx.fillRect(0, 0, viewW, viewH * 0.48);
+
+    const gradGrass = ctx.createLinearGradient(0, viewH * 0.34, 0, viewH);
+    gradGrass.addColorStop(0, cols.grassTop);
+    gradGrass.addColorStop(1, cols.grassBot);
+    ctx.fillStyle = gradGrass;
+    ctx.fillRect(0, viewH * 0.34, viewW, viewH * 0.66);
+    ctx.restore();
+  }
+
+  function drawPlazaScenery() {
+    const cols = getCurrentStageColors();
+    const isEvening = stageIdx === 2;
+    const isNight = stageIdx === 3;
+
+    // Animated Sun / Sunset / Moon arc across the sky so Morning -> Noon -> Evening -> Night is unmistakable!
+    if (isNight) {
+      STARS.forEach(star => {
+        const tw = (0.45 + 0.55 * Math.sin(elapsed * 3.1 + star.phase)) * skyTransitionT;
+        ctx.fillStyle = `rgba(255, 250, 210, ${tw})`;
+        ctx.beginPath();
+        ctx.arc(star.x, star.y, star.r, 0, Math.PI * 2);
+        ctx.fill();
+      });
+      const moonY = lerp(210, 126, skyTransitionT);
+      ctx.fillStyle = '#fff3b0';
+      ctx.beginPath();
+      ctx.arc(1055, moonY, 31, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.fillStyle = cols.skyTop;
+      ctx.beginPath();
+      ctx.arc(1067, moonY - 8, 27, 0, Math.PI * 2);
+      ctx.fill();
+    } else {
+      const sunPositions = [
+        { x: 225, y: 148 }, // Morning low east
+        { x: 640, y: 108 }, // Noon high overhead!
+        { x: 1035, y: 178 } // Evening warm west!
+      ];
+      const targetSun = sunPositions[stageIdx];
+      const fromSun = sunPositions[Math.min(2, prevSkyStageIdx)];
+      const sunX = lerp(fromSun.x, targetSun.x, skyTransitionT);
+      const sunY = lerp(fromSun.y, targetSun.y, skyTransitionT);
+      const sunCol = isEvening ? '#ff7b54' : '#ffe066';
+
+      // Extra bright sunbeams pulsing briefly when Noon or Evening begins!
+      const beamBoost = stageBannerTimer > 0 ? Math.sin((stageBannerTimer / 2.4) * Math.PI) * 18 : 0;
+      ctx.fillStyle = isEvening ? 'rgba(255, 140, 90, 0.28)' : 'rgba(255, 238, 130, 0.34)';
+      ctx.beginPath();
+      ctx.arc(sunX, sunY, 50 + beamBoost + Math.sin(elapsed * 2) * 4, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.fillStyle = sunCol;
+      ctx.beginPath();
+      ctx.arc(sunX, sunY, 33 + beamBoost * 0.25, 0, Math.PI * 2);
+      ctx.fill();
+    }
+
+    if (!isNight) {
+      SKY_CLOUDS.forEach(c => {
+        const cx = ((c.x + elapsed * c.spd) % (STAGE_W + 220)) - 110;
+        ctx.fillStyle = isEvening ? 'rgba(255, 214, 196, 0.65)' : 'rgba(255, 255, 255, 0.82)';
+        ctx.beginPath();
+        ctx.arc(cx, c.y, 24 * c.s, 0, Math.PI * 2);
+        ctx.arc(cx + 22 * c.s, c.y - 6 * c.s, 28 * c.s, 0, Math.PI * 2);
+        ctx.arc(cx + 46 * c.s, c.y, 22 * c.s, 0, Math.PI * 2);
+        ctx.fill();
+      });
+    }
+
+    ctx.fillStyle = cols.hillBack;
+    ctx.beginPath();
+    ctx.ellipse(320, 278, 460, 105, 0, Math.PI, 0);
+    ctx.ellipse(960, 278, 470, 110, 0, Math.PI, 0);
+    ctx.fill();
+
+    ctx.fillStyle = cols.hillFront;
+    ctx.beginPath();
+    ctx.ellipse(640, 304, 760, 95, 0, Math.PI, 0);
+    ctx.fill();
+
+    const gradMeadow = ctx.createLinearGradient(0, 245, 0, STAGE_H);
+    gradMeadow.addColorStop(0, cols.grassTop);
+    gradMeadow.addColorStop(1, cols.grassBot);
+    ctx.fillStyle = gradMeadow;
+    ctx.fillRect(0, 245, STAGE_W, STAGE_H - 245);
+
+    ctx.fillStyle = isNight ? 'rgba(130, 220, 190, 0.10)' : 'rgba(255, 250, 195, 0.24)';
+    ctx.beginPath();
+    ctx.ellipse(BLANKET_CX, 540, 440, 240, 0, 0, Math.PI * 2);
+    ctx.fill();
+
+    BUSHES.forEach(b => {
+      const sway = Math.sin(elapsed * 1.9 + b.phase) * 3;
+      ctx.save();
+      ctx.translate(b.x + sway, b.y);
+      ctx.scale(b.s, b.s);
+      ctx.fillStyle = isNight ? '#265c4b' : '#46a858';
+      ctx.beginPath();
+      ctx.arc(-22, 4, 22, 0, Math.PI * 2);
+      ctx.arc(0, -6, 27, 0, Math.PI * 2);
+      ctx.arc(22, 4, 22, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.fillStyle = b.berry;
+      [[-14, 0], [4, -10], [16, 3], [-2, 6]].forEach(([bx, by]) => {
+        ctx.beginPath();
+        ctx.arc(bx, by, 3.8, 0, Math.PI * 2);
+        ctx.fill();
+      });
+      ctx.restore();
+    });
+
+    TREES.forEach(tr => {
+      const sway = Math.sin(elapsed * 1.6 + tr.phase) * 4.5;
+      ctx.save();
+      ctx.translate(tr.x, tr.y);
+      ctx.scale(tr.s, tr.s);
+      ctx.fillStyle = isNight ? '#4a3528' : '#7d5333';
+      rr(-14, -10, 28, 72, 8);
+      ctx.fill();
+      const leafCol1 = isNight ? `hsl(${tr.hue + 20}, 38%, 26%)` : `hsl(${tr.hue}, 52%, 44%)`;
+      const leafCol2 = isNight ? `hsl(${tr.hue + 20}, 42%, 32%)` : `hsl(${tr.hue}, 58%, 52%)`;
+      ctx.fillStyle = leafCol1;
+      ctx.beginPath();
+      ctx.arc(-28 + sway * 0.7, -26, 32, 0, Math.PI * 2);
+      ctx.arc(28 + sway * 0.7, -26, 32, 0, Math.PI * 2);
+      ctx.arc(sway, -56, 38, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.fillStyle = leafCol2;
+      ctx.beginPath();
+      ctx.arc(-14 + sway, -36, 26, 0, Math.PI * 2);
+      ctx.arc(16 + sway, -38, 25, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.restore();
+    });
+
+    ctx.strokeStyle = isNight ? 'rgba(255, 235, 175, 0.5)' : 'rgba(110, 75, 45, 0.45)';
+    ctx.lineWidth = 2.2;
+    ctx.beginPath();
+    GARLAND_ITEMS.forEach((g, i) => {
+      if (i === 0) ctx.moveTo(g.x, g.y); else ctx.lineTo(g.x, g.y);
+    });
+    ctx.stroke();
+
+    GARLAND_ITEMS.forEach(g => {
+      const swing = Math.sin(elapsed * 2.4 + g.phase) * 0.12;
+      ctx.save();
+      ctx.translate(g.x, g.y);
+      ctx.rotate(swing);
+      if (g.isLantern) {
+        if (isEvening || isNight) {
+          const glow = ctx.createRadialGradient(0, 12, 2, 0, 12, 34);
+          glow.addColorStop(0, 'rgba(255, 230, 130, 0.65)');
+          glow.addColorStop(1, 'rgba(255, 200, 90, 0)');
+          ctx.fillStyle = glow;
+          ctx.beginPath();
+          ctx.arc(0, 12, 34, 0, Math.PI * 2);
+          ctx.fill();
+        }
+        ctx.fillStyle = (isEvening || isNight) ? '#ffe066' : g.color;
+        ctx.beginPath();
+        ctx.ellipse(0, 12, 9.5, 12, 0, 0, Math.PI * 2);
+        ctx.fill();
+      } else {
+        ctx.fillStyle = g.color;
+        ctx.beginPath();
+        ctx.moveTo(-11, 0);
+        ctx.lineTo(11, 0);
+        ctx.lineTo(0, 22);
+        ctx.closePath();
+        ctx.fill();
+      }
+      ctx.restore();
+    });
+
+    FLOWERS.forEach(f => {
+      const sway = Math.sin(elapsed * 2.5 + f.phase) * 4;
+      ctx.save();
+      ctx.translate(f.x, f.y);
+      ctx.scale(f.scale, f.scale);
+      ctx.strokeStyle = isNight ? '#2f7a58' : '#43a047';
+      ctx.lineWidth = 2.5;
+      ctx.beginPath();
+      ctx.moveTo(0, 12);
+      ctx.quadraticCurveTo(sway * 0.5, 4, sway, -4);
+      ctx.stroke();
+
+      ctx.translate(sway, -5);
+      ctx.fillStyle = f.color;
+      for (let i = 0; i < 5; i++) {
+        const a = (i * Math.PI * 2) / 5 + elapsed * 0.25;
+        ctx.beginPath();
+        ctx.arc(Math.cos(a) * 5.5, Math.sin(a) * 5.5, 4.5, 0, Math.PI * 2);
+        ctx.fill();
+      }
+      ctx.fillStyle = '#ffe066';
+      ctx.beginPath();
+      ctx.arc(0, 0, 3.6, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.restore();
+    });
+
+    MUSHROOMS.forEach(m => {
+      ctx.save();
+      ctx.translate(m.x, m.y);
+      ctx.scale(m.s, m.s);
+      ctx.fillStyle = '#fff5e4';
+      rr(-5, -2, 10, 13, 4);
+      ctx.fill();
+      ctx.fillStyle = m.cap;
+      ctx.beginPath();
+      ctx.arc(0, -1, 13, Math.PI, 0);
+      ctx.closePath();
+      ctx.fill();
+      ctx.fillStyle = '#ffffff';
+      [[-5, -6], [4, -8], [7, -4]].forEach(([dx, dy]) => {
+        ctx.beginPath();
+        ctx.arc(dx, dy, 2.2, 0, Math.PI * 2);
+        ctx.fill();
+      });
+      ctx.restore();
+    });
+
+    // COMPACT Checkered Picnic Mat (RX=188, RY=104 — less than half the area of v1, packed with 7-8 big sweets!)
+    ctx.save();
+    ctx.translate(BLANKET_CX, BLANKET_CY);
+    ctx.fillStyle = 'rgba(25, 55, 28, 0.19)';
+    ctx.beginPath();
+    ctx.ellipse(0, 7, BLANKET_RX + 7, BLANKET_RY + 6, 0, 0, Math.PI * 2);
+    ctx.fill();
+
+    ctx.fillStyle = '#fff8f0';
+    ctx.strokeStyle = '#ff8fab';
+    ctx.lineWidth = 6;
+    ctx.beginPath();
+    ctx.ellipse(0, 0, BLANKET_RX, BLANKET_RY, 0, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.stroke();
+
+    ctx.save();
+    ctx.beginPath();
+    ctx.ellipse(0, 0, BLANKET_RX - 5, BLANKET_RY - 5, 0, 0, Math.PI * 2);
+    ctx.clip();
+    ctx.fillStyle = 'rgba(255, 143, 171, 0.26)';
+    for (let gx = -200; gx <= 200; gx += 44) {
+      ctx.fillRect(gx, -110, 22, 220);
+    }
+    for (let gy = -110; gy <= 110; gy += 44) {
+      ctx.fillRect(-200, gy, 400, 22);
+    }
+    ctx.restore();
+    ctx.restore();
+
+    drawPicnicBasket(BASKET_POS.x, BASKET_POS.y);
+    drawBakeryReserveStand(BAKERY_STAND_POS.x, BAKERY_STAND_POS.y);
+
+    AMBIENT_CRITTERS.forEach(c => {
+      const x = c.cx + Math.cos(elapsed * c.spd + c.phase) * c.rx;
+      const y = c.cy + Math.sin(elapsed * c.spd * 1.4 + c.phase) * c.ry;
+      if (isEvening || isNight) {
+        const pulse = 0.4 + 0.6 * Math.sin(elapsed * 4 + c.phase);
+        ctx.fillStyle = `rgba(255, 245, 140, ${pulse})`;
+        ctx.beginPath();
+        ctx.arc(x, y, 4.2, 0, Math.PI * 2);
+        ctx.fill();
+      } else {
+        const flap = Math.abs(Math.sin(elapsed * 11 + c.phase));
+        ctx.save();
+        ctx.translate(x, y);
+        ctx.fillStyle = `hsl(${c.hue}, 90%, 72%)`;
+        ctx.beginPath();
+        ctx.ellipse(-4 * flap, 0, 5 * flap + 1, 4, -0.3, 0, Math.PI * 2);
+        ctx.ellipse(4 * flap, 0, 5 * flap + 1, 4, 0.3, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.restore();
+      }
+    });
+  }
+
+  function drawPicnicBasket(x, y) {
+    ctx.save();
+    ctx.translate(x, y);
+    ctx.fillStyle = 'rgba(25, 45, 25, 0.2)';
+    ctx.beginPath();
+    ctx.ellipse(0, 22, 42, 13, 0, 0, Math.PI * 2);
+    ctx.fill();
+
+    ctx.strokeStyle = '#a46838';
+    ctx.lineWidth = 5;
+    ctx.beginPath();
+    ctx.arc(0, -4, 24, Math.PI, 0);
+    ctx.stroke();
+
+    ctx.fillStyle = '#c98850';
+    ctx.strokeStyle = '#8f582a';
+    ctx.lineWidth = 2.5;
+    ctx.beginPath();
+    ctx.moveTo(-34, -4);
+    ctx.lineTo(34, -4);
+    ctx.lineTo(27, 22);
+    ctx.lineTo(-27, 22);
+    ctx.closePath();
+    ctx.fill();
+    ctx.stroke();
+
+    drawDessert('macaron', -12, -8, 0.48, false);
+    drawDessert('cookie', 11, -9, 0.48, false);
+
+    ctx.fillStyle = '#ff8fab';
+    rr(-37, -8, 74, 8, 4);
+    ctx.fill();
+    ctx.restore();
+  }
+
+  function drawBakeryReserveStand(x, y) {
+    ctx.save();
+    ctx.translate(x, y);
+    ctx.fillStyle = 'rgba(20, 40, 22, 0.22)';
+    ctx.beginPath();
+    ctx.ellipse(0, 28, 56, 17, 0, 0, Math.PI * 2);
+    ctx.fill();
+
+    ctx.fillStyle = '#8d5b38';
+    rr(-38, -12, 76, 38, 10);
+    ctx.fill();
+    ctx.fillStyle = '#e8c396';
+    ctx.beginPath();
+    ctx.ellipse(0, -12, 40, 14, 0, 0, Math.PI * 2);
+    ctx.fill();
+
+    ctx.fillStyle = '#ffd166';
+    ctx.beginPath();
+    ctx.ellipse(0, -18, 46, 15, 0, 0, Math.PI * 2);
+    ctx.fill();
+
+    const s = easeOutBack(clamp(reserveCakeBounce, 0.05, 1));
+    if (!(activeSnatch && activeSnatch.useReserveStand && activeSnatch.phase !== 'dash' && activeSnatch.phase !== 'windup')) {
+      drawDessert(reserveCakeType, 0, -39, 0.96 * s, true);
+    } else {
+      drawDessert(reserveCakeType, 0, -37, 0.75, true);
+    }
+    ctx.restore();
+  }
+
+  // Non-verbal Stage Transition Visual Banner (Shows Time Icon + New Animal Faces popping in!)
+  function drawStageTransitionMedallion() {
+    if (stageBannerTimer <= 0) return;
+    const progress = 1 - stageBannerTimer / 2.4;
+    const alpha = progress < 0.15 ? progress / 0.15 : (progress > 0.78 ? (1 - progress) / 0.22 : 1);
+    const pop = easeOutBack(clamp(progress * 4, 0.01, 1));
+
+    ctx.save();
+    ctx.globalAlpha = clamp(alpha, 0, 1);
+    ctx.translate(STAGE_W * 0.5, 146);
+    ctx.scale(pop, pop);
+
+    ctx.fillStyle = 'rgba(255, 252, 240, 0.95)';
+    ctx.strokeStyle = stageIdx === 1 ? '#4cc9f0' : (stageIdx === 2 ? '#ff7b54' : '#9775fa');
+    ctx.lineWidth = 4;
+    rr(-165, -36, 330, 72, 36);
+    ctx.fill();
+    ctx.stroke();
+
+    // Time-of-day emblem on left
+    const iconX = -114;
+    if (stageIdx === 1) {
+      ctx.fillStyle = '#fab005';
+      ctx.beginPath();
+      ctx.arc(iconX, 0, 20, 0, Math.PI * 2);
+      ctx.fill();
+    } else if (stageIdx === 2) {
+      ctx.fillStyle = '#ff6b35';
+      ctx.beginPath();
+      ctx.arc(iconX, 4, 20, Math.PI, 0);
+      ctx.fill();
+    } else {
+      ctx.fillStyle = '#7048e8';
+      ctx.beginPath();
+      ctx.arc(iconX, 0, 19, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.fillStyle = 'rgba(255, 252, 240, 0.95)';
+      ctx.beginPath();
+      ctx.arc(iconX + 8, -5, 15, 0, Math.PI * 2);
+      ctx.fill();
+    }
+
+    // Visual "+" icon + Newly arrived animal faces!
+    ctx.strokeStyle = '#ff6b8b';
+    ctx.lineWidth = 5;
+    ctx.lineCap = 'round';
+    ctx.beginPath();
+    ctx.moveTo(-66, 0); ctx.lineTo(-46, 0);
+    ctx.moveTo(-56, -10); ctx.lineTo(-56, 10);
+    ctx.stroke();
+
+    const newIndices = stageIdx === 1 ? [3, 4] : (stageIdx === 2 ? [5, 6] : [7]);
+    newIndices.forEach((spIdx, i) => {
+      ctx.save();
+      ctx.translate(4 + i * 74, 4);
+      drawAnimalHead(SPECIES[spIdx], 0.72, { happy: true, partyHat: stageIdx === 3, hatIdx: spIdx });
+      ctx.restore();
+    });
+
+    ctx.restore();
+  }
+
+  // =========================================================================
+  // Top HUD: SLIM Single-Row Bands (Height 58px) with LARGE Tightly-Packed Art
+  // (No Grudge Clouds in HUD — clouds live strictly over the animals' heads!)
+  // =========================================================================
+  function drawHUD() {
+    const maxSlots = STAGES[stageIdx].animalCount;
+
+    // -----------------------------------------------------------------------
+    // BAND 1 (Top-Left, Slim 58px): 配った順番の絵の帯 (Auto-sized to fit snugly, LARGE icons!)
+    // -----------------------------------------------------------------------
+    const leftBandW = 74 + maxSlots * 56;
+    ctx.save();
+    ctx.fillStyle = 'rgba(255, 250, 238, 0.93)';
+    ctx.strokeStyle = '#e9b872';
+    ctx.lineWidth = 3;
+    rr(14, 10, leftBandW, 58, 22);
+    ctx.fill();
+    ctx.stroke();
+
+    drawMiniCrown(40, 39, 1.08);
+
+    for (let i = 0; i < maxSlots; i++) {
+      const sx = 86 + i * 55;
+      const sy = 39;
+      const rec = roundOrderRecords[i];
+      const isFirstSlot = i === 0;
+      const isLastSlot = i === maxSlots - 1;
+
+      ctx.fillStyle = rec
+        ? (rec.snatched ? '#f3e5ff' : (isLastSlot ? '#e9d8fd' : (isFirstSlot ? '#fff3bf' : '#ffffff')))
+        : 'rgba(225, 210, 185, 0.42)';
+      ctx.strokeStyle = rec
+        ? (rec.snatched || isLastSlot ? '#845ec2' : (isFirstSlot ? '#f59f00' : '#90dbf4'))
+        : 'rgba(190, 170, 145, 0.55)';
+      ctx.lineWidth = 2.4;
+      ctx.beginPath();
+      ctx.arc(sx, sy, 23, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.stroke();
+
+      if (rec) {
+        ctx.save();
+        ctx.translate(sx - 2, sy + 2);
+        // LARGE animal face inside slim band!
+        drawAnimalHead(SPECIES[rec.speciesIdx], 0.56, {
+          happy: !rec.wasLast,
+          grumpy: rec.wasLast && !rec.snatched
+        });
+        ctx.restore();
+        // LARGE mini-sweet emblem beside face!
+        drawDessert(rec.treatType, sx + 15, sy + 13, 0.36, false);
+      }
+
+      if (i < maxSlots - 1) {
+        ctx.fillStyle = '#d4a373';
+        ctx.beginPath();
+        ctx.moveTo(sx + 25, sy - 3.5);
+        ctx.lineTo(sx + 31, sy);
+        ctx.lineTo(sx + 25, sy + 3.5);
+        ctx.closePath();
+        ctx.fill();
+      }
+    }
+    ctx.restore();
+
+    // -----------------------------------------------------------------------
+    // CENTER DIAL (Slim 58px): 4 Time Stages (Morning -> Noon -> Evening -> Night)
+    // -----------------------------------------------------------------------
+    ctx.save();
+    const dialPulse = stageBannerTimer > 0 ? 1 + Math.sin(elapsed * 10) * 0.05 : 1;
+    ctx.translate(640, 39);
+    ctx.scale(dialPulse, dialPulse);
+    ctx.translate(-640, -39);
+
+    ctx.fillStyle = 'rgba(255, 250, 242, 0.92)';
+    ctx.strokeStyle = '#a9def9';
+    ctx.lineWidth = 3;
+    rr(548, 10, 184, 58, 22);
+    ctx.fill();
+    ctx.stroke();
+
+    const dialIcons = [
+      { col: '#ffd166', bg: '#fff3bf' },
+      { col: '#4cc9f0', bg: '#e3fafc' },
+      { col: '#ff7b54', bg: '#ffe8cc' },
+      { col: '#7950f2', bg: '#e5dbff' }
+    ];
+    dialIcons.forEach((d, i) => {
+      const dx = 575 + i * 43;
+      const dy = 39;
+      const active = i === stageIdx;
+      ctx.fillStyle = active ? d.bg : 'rgba(220, 225, 230, 0.45)';
+      ctx.strokeStyle = active ? d.col : 'transparent';
+      ctx.lineWidth = 2.8;
+      ctx.beginPath();
+      ctx.arc(dx, dy, active ? 18 : 13.5, 0, Math.PI * 2);
+      ctx.fill();
+      if (active) ctx.stroke();
+
+      if (i === 0) {
+        ctx.fillStyle = '#ffa94d';
+        ctx.beginPath();
+        ctx.arc(dx, dy + 4, 8, Math.PI, 0);
+        ctx.fill();
+        ctx.strokeStyle = '#ffa94d';
+        ctx.lineWidth = 2;
+        ctx.beginPath();
+        ctx.moveTo(dx - 10, dy + 4);
+        ctx.lineTo(dx + 10, dy + 4);
+        ctx.stroke();
+      } else if (i === 1) {
+        ctx.fillStyle = '#fab005';
+        ctx.beginPath();
+        ctx.arc(dx, dy, 8.5, 0, Math.PI * 2);
+        ctx.fill();
+      } else if (i === 2) {
+        ctx.fillStyle = '#ff6b35';
+        ctx.beginPath();
+        ctx.arc(dx, dy + 2, 8.5, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.fillStyle = d.bg;
+        ctx.fillRect(dx - 10, dy + 4, 20, 6);
+      } else {
+        ctx.fillStyle = '#7048e8';
+        ctx.beginPath();
+        ctx.arc(dx, dy, 8, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.fillStyle = active ? d.bg : '#eef1f4';
+        ctx.beginPath();
+        ctx.arc(dx + 4, dy - 3, 6.5, 0, Math.PI * 2);
+        ctx.fill();
+      }
+    });
+    ctx.restore();
+
+    // -----------------------------------------------------------------------
+    // BAND 2 (Top-Right, Slim 58px): 横取りされた大きなケーキの絵の帯 (LARGE cakes!)
+    // -----------------------------------------------------------------------
+    const visibleCakes = stolenCakeGallery.slice(-6);
+    const cakeSlotsToShow = Math.max(3, Math.min(6, visibleCakes.length + 1));
+    const rightBandW = 74 + cakeSlotsToShow * 56;
+    const rightBandX = 1154 - rightBandW;
+
+    ctx.save();
+    ctx.fillStyle = 'rgba(248, 242, 255, 0.93)';
+    ctx.strokeStyle = '#b197fc';
+    ctx.lineWidth = 3;
+    rr(rightBandX, 10, rightBandW, 58, 22);
+    ctx.fill();
+    ctx.stroke();
+
+    // Emblem: Fork + Whole Cake icon
+    drawDessert('cake1', rightBandX + 34, 41, 0.50, false);
+
+    for (let idx = 0; idx < cakeSlotsToShow; idx++) {
+      const cx = rightBandX + 86 + idx * 55;
+      const cy = 41;
+      const sc = visibleCakes[idx];
+      if (sc) {
+        // LARGE stolen cake + culprit animal badge + interest cherries!
+        drawDessert(sc.cakeType, cx, cy + 2, 0.58, false);
+        ctx.save();
+        ctx.translate(cx - 14, cy - 12);
+        drawAnimalHead(SPECIES[sc.culpritIdx], 0.30, { happy: true });
+        ctx.restore();
+        for (let k = 0; k < Math.min(3, sc.interest); k++) {
+          ctx.fillStyle = '#ff4d6d';
+          ctx.strokeStyle = '#ffffff';
+          ctx.lineWidth = 1.2;
+          ctx.beginPath();
+          ctx.arc(cx + 16, cy + 6 - k * 9, 3.8, 0, Math.PI * 2);
+          ctx.fill();
+          ctx.stroke();
+        }
+      } else {
+        // Soft plate silhouette so band never looks broken or sprawling
+        ctx.fillStyle = 'rgba(177, 151, 252, 0.18)';
+        ctx.strokeStyle = 'rgba(177, 151, 252, 0.40)';
+        ctx.lineWidth = 1.8;
+        ctx.beginPath();
+        ctx.ellipse(cx, cy + 6, 20, 8, 0, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.stroke();
+      }
+    }
+    ctx.restore();
+
+    // -----------------------------------------------------------------------
+    // Utility Icon Buttons (Aligned cleanly to y=39)
+    // -----------------------------------------------------------------------
+    ctx.save();
+    ctx.translate(1192, 39);
+    ctx.fillStyle = 'rgba(255, 255, 255, 0.92)';
+    ctx.strokeStyle = '#74c0fc';
+    ctx.lineWidth = 2.5;
+    ctx.beginPath();
+    ctx.arc(0, 0, 21, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.stroke();
+
+    ctx.fillStyle = '#339af0';
+    ctx.beginPath();
+    ctx.moveTo(-10, -5);
+    ctx.lineTo(-4, -5);
+    ctx.lineTo(3, -11);
+    ctx.lineTo(3, 11);
+    ctx.lineTo(-4, 5);
+    ctx.lineTo(-10, 5);
+    ctx.closePath();
+    ctx.fill();
+    if (Sound.isMuted()) {
+      ctx.strokeStyle = '#fa5252';
+      ctx.lineWidth = 2.8;
+      ctx.beginPath();
+      ctx.moveTo(6, -6); ctx.lineTo(14, 6);
+      ctx.moveTo(14, -6); ctx.lineTo(6, 6);
+      ctx.stroke();
+    } else {
+      ctx.strokeStyle = '#339af0';
+      ctx.lineWidth = 2.2;
+      ctx.beginPath();
+      ctx.arc(4, 0, 6, -0.7, 0.7);
+      ctx.stroke();
+      ctx.beginPath();
+      ctx.arc(4, 0, 10, -0.7, 0.7);
+      ctx.stroke();
+    }
+    ctx.restore();
+
+    ctx.save();
+    ctx.translate(1244, 39);
+    ctx.fillStyle = 'rgba(255, 255, 255, 0.92)';
+    ctx.strokeStyle = '#ffa94d';
+    ctx.lineWidth = 2.5;
+    ctx.beginPath();
+    ctx.arc(0, 0, 21, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.stroke();
+    ctx.strokeStyle = '#f76707';
+    ctx.lineWidth = 2.8;
+    ctx.lineCap = 'round';
+    ctx.beginPath();
+    ctx.arc(0, 0, 9.5, 0.4, Math.PI * 1.85);
+    ctx.stroke();
+    ctx.fillStyle = '#f76707';
+    ctx.beginPath();
+    ctx.moveTo(6, -12);
+    ctx.lineTo(13, -7);
+    ctx.lineTo(4, -4);
+    ctx.closePath();
+    ctx.fill();
+    ctx.restore();
+  }
+
+  // =========================================================================
+  // Non-Verbal Animated Hand Guide (Before first touch)
+  // =========================================================================
+  function drawTouchGuideHand() {
+    if (hasInteracted || activeSnatch || treats.length === 0) return;
+    const t0 = treats[0];
+    const a0 = animals.find(a => a.active && !a.fedThisRound);
+    if (!t0 || !a0 || t0.scale < 0.9) return;
+
+    const cycle = (elapsed * 0.65) % 1;
+    const hx = lerp(t0.x, a0.homeX, cycle);
+    const hy = lerp(t0.y, a0.homeY, cycle) - Math.sin(cycle * Math.PI) * 55;
+    const alpha = Math.sin(cycle * Math.PI) * 0.88;
+
+    ctx.save();
+    ctx.globalAlpha = alpha;
+    ctx.strokeStyle = '#fff3b0';
+    ctx.lineWidth = 4;
+    ctx.setLineDash([8, 8]);
+    ctx.beginPath();
+    ctx.moveTo(t0.x, t0.y);
+    ctx.quadraticCurveTo((t0.x + a0.homeX) * 0.5, Math.min(t0.y, a0.homeY) - 70, a0.homeX, a0.homeY);
+    ctx.stroke();
+    ctx.setLineDash([]);
+
+    ctx.translate(hx + 8, hy + 14);
+    ctx.rotate(-0.35);
+    ctx.fillStyle = '#ffffff';
+    ctx.strokeStyle = '#ff8fab';
+    ctx.lineWidth = 2.5;
+    rr(-10, -4, 22, 24, 9);
+    ctx.fill();
+    ctx.stroke();
+    rr(-6, -20, 9, 20, 4.5);
+    ctx.fill();
+    ctx.stroke();
+    ctx.restore();
+  }
+
+  // =========================================================================
+  // Main Render Pipeline
+  // =========================================================================
+  function render() {
+    ctx.save();
+    ctx.scale(dpr, dpr);
+    drawBackgroundFullBleed();
+
+    ctx.translate(stageOffsetX, stageOffsetY);
+    ctx.scale(stageScale, stageScale);
+
+    // 1. Forest Plaza & Compact Picnic Mat
+    drawPlazaScenery();
+
+    if (spotlightAlpha > 0 && activeSnatch) {
+      ctx.save();
+      const sx = activeSnatch.snatcher.x;
+      const sy = activeSnatch.snatcher.y;
+      const grad = ctx.createRadialGradient(sx, sy, 20, sx, sy, 240);
+      grad.addColorStop(0, `rgba(255, 245, 170, ${0.38 * spotlightAlpha})`);
+      grad.addColorStop(1, 'rgba(255, 245, 170, 0)');
+      ctx.fillStyle = grad;
+      ctx.beginPath();
+      ctx.arc(sx, sy, 240, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.restore();
+    }
+
+    // 2. Back-row animals (above mat center) drawn before mat treats for natural depth
+    const activeAnimals = animals.filter(a => a.active).slice().sort((a, b) => a.y - b.y);
+    for (const a of activeAnimals) {
+      if (activeSnatch && activeSnatch.snatcher === a) continue;
+      if (a.y <= BLANKET_CY + 10) drawFullAnimal(a);
+    }
+
+    // 3. LARGE, Plentiful Treats (1.24x scale!) packed richly on the compact Picnic Mat
+    const sortedTreats = treats.slice().sort((a, b) => a.y - b.y);
+    for (const t of sortedTreats) {
+      if (t.consumed || t === dragTreat) continue;
+      if (activeSnatch && activeSnatch.treatRef === t && (activeSnatch.phase === 'grab' || activeSnatch.phase === 'return')) continue;
+      const s = easeOutBack(clamp(t.scale, 0.01, 1));
+      const baseSize = t.isBig ? 1.26 : 1.22;
+      const selPulse = selectedTreat === t ? 1.14 + Math.sin(elapsed * 9) * 0.06 : 1;
+      if (selectedTreat === t) {
+        ctx.strokeStyle = '#fff3b0';
+        ctx.lineWidth = 4;
+        ctx.beginPath();
+        ctx.ellipse(t.x, t.y + 16, 46, 20, 0, 0, Math.PI * 2);
+        ctx.stroke();
+      }
+      drawDessert(t.type, t.x, t.y, s * baseSize * selPulse, true);
+    }
+
+    // 4. Front-row animals
+    for (const a of activeAnimals) {
+      if (activeSnatch && activeSnatch.snatcher === a) continue;
+      if (a.y > BLANKET_CY + 10) drawFullAnimal(a);
+    }
+
+    // 5. Snatching animal & flying bonus interest sweets rendered prominently on top!
+    if (activeSnatch) {
+      drawFullAnimal(activeSnatch.snatcher);
+      for (const bf of bonusFlyers) {
+        if (bf.t < 0 || bf.t > 1) continue;
+        const fx = lerp(bf.sx, activeSnatch.snatcher.x, bf.t);
+        const fy = lerp(bf.sy, activeSnatch.snatcher.y - 80, bf.t) - Math.sin(bf.t * Math.PI) * 95;
+        drawDessert(bf.type, fx, fy, 0.80, false);
+      }
+    }
+
+    // 6. Currently Dragged Sweet (LARGE & lifted)
+    if (dragTreat && !dragTreat.consumed) {
+      ctx.fillStyle = 'rgba(20, 35, 20, 0.18)';
+      ctx.beginPath();
+      ctx.ellipse(dragTreat.x, dragTreat.y + 44, 38, 13, 0, 0, Math.PI * 2);
+      ctx.fill();
+      drawDessert(dragTreat.type, dragTreat.x, dragTreat.y - 8, 1.36, true);
+    }
+
+    // 7. Particles
+    for (const p of particles) {
+      const k = 1 - p.life / p.maxLife;
+      ctx.save();
+      ctx.globalAlpha = clamp(k, 0, 1);
+      ctx.translate(p.x, p.y);
+      ctx.rotate(p.rot || 0);
+      ctx.fillStyle = p.color;
+      if (p.kind === 'confetti') {
+        ctx.fillRect(-p.size * 0.6, -p.size * 0.35, p.size * 1.2, p.size * 0.7);
+      } else if (p.kind === 'puff') {
+        ctx.beginPath();
+        ctx.arc(0, 0, p.size * (1.2 - k * 0.4), 0, Math.PI * 2);
+        ctx.fill();
+      } else {
+        ctx.beginPath();
+        ctx.arc(0, 0, p.size * k, 0, Math.PI * 2);
+        ctx.fill();
+      }
+      ctx.restore();
+    }
+
+    // 8. Slim HUD Bands, Stage Arrival Medallion & Flying Badges
+    drawHUD();
+    drawStageTransitionMedallion();
+
+    for (const b of flyingBadges) {
+      const k = clamp(b.t, 0, 1);
+      const fx = lerp(b.x, b.tx, k);
+      const fy = lerp(b.y, b.ty, k) - Math.sin(k * Math.PI) * 55;
+      if (b.kind === 'order') {
+        ctx.save();
+        ctx.translate(fx, fy);
+        drawAnimalHead(SPECIES[b.speciesIdx], 0.54, { happy: true });
+        ctx.restore();
+      } else if (b.kind === 'stolen') {
+        drawDessert(b.cakeType, fx, fy, 0.62, false);
+      }
+    }
+
+    // 9. Non-verbal Helper Hand
+    drawTouchGuideHand();
+
+    ctx.restore();
+  }
+
+  function frame(now) {
+    const dt = Math.min(0.05, Math.max(0.001, (now - lastTime) / 1000));
+    lastTime = now;
+    update(dt);
+    render();
+    requestAnimationFrame(frame);
+  }
+
+  resetGame();
+  requestAnimationFrame(frame);
+})();
+</script>
+</body>
+</html>
