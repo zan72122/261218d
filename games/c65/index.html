@@ -1,0 +1,3209 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no, viewport-fit=cover">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<title>おせっかいな雨雲</title>
+<style>
+  * {
+    margin: 0;
+    padding: 0;
+    box-sizing: border-box;
+    -webkit-touch-callout: none;
+    -webkit-user-select: none;
+    user-select: none;
+  }
+  html, body {
+    width: 100%;
+    height: 100%;
+    overflow: hidden;
+    background: #1a2436;
+    touch-action: none;
+  }
+  canvas {
+    display: block;
+    width: 100vw;
+    height: 100vh;
+    touch-action: none;
+  }
+</style>
+</head>
+<body>
+<canvas id="game"></canvas>
+<script>
+(() => {
+  'use strict';
+
+  const canvas = document.getElementById('game');
+  const ctx = canvas.getContext('2d', { alpha: false });
+
+  // Logical coordinate system anchored to height = 768 for iPad landscape
+  let W = 1024;
+  let H = 768;
+  let dpr = 1;
+
+  const HORIZON_Y = 210;
+  // (1) Slimmer, bright collection strip at the bottom
+  const TRAY_HEIGHT = 50;
+  const GROUND_BOTTOM = H - TRAY_HEIGHT;
+
+  function resize() {
+    dpr = Math.min(window.devicePixelRatio || 1, 2);
+    const vw = Math.max(window.innerWidth, 320);
+    const vh = Math.max(window.innerHeight, 240);
+    H = 768;
+    W = Math.max(820, Math.round(H * (vw / vh)));
+    canvas.width = Math.round(W * dpr);
+    canvas.height = Math.round(H * dpr);
+    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+    layoutWorldOnResize();
+  }
+
+  // =========================================================
+  // Web Audio Synthesizer (Zero external assets)
+  // =========================================================
+  let audioCtx = null;
+  let noiseBuffer = null;
+  let rainGainNode = null;
+  let audioUnlocked = false;
+
+  function unlockAudio() {
+    if (audioUnlocked) return;
+    const AC = window.AudioContext || window.webkitAudioContext;
+    if (!AC) return;
+    if (!audioCtx) {
+      audioCtx = new AC();
+      const len = audioCtx.sampleRate * 2;
+      noiseBuffer = audioCtx.createBuffer(1, len, audioCtx.sampleRate);
+      const data = noiseBuffer.getChannelData(0);
+      let lastOut = 0;
+      for (let i = 0; i < len; i++) {
+        const white = Math.random() * 2 - 1;
+        data[i] = (lastOut + 0.045 * white) / 1.045;
+        lastOut = data[i];
+      }
+
+      const rainSrc = audioCtx.createBufferSource();
+      rainSrc.buffer = noiseBuffer;
+      rainSrc.loop = true;
+      const filter = audioCtx.createBiquadFilter();
+      filter.type = 'bandpass';
+      filter.frequency.value = 1150;
+      filter.Q.value = 0.65;
+      rainGainNode = audioCtx.createGain();
+      rainGainNode.gain.value = 0.0001;
+      rainSrc.connect(filter);
+      filter.connect(rainGainNode);
+      rainGainNode.connect(audioCtx.destination);
+      rainSrc.start();
+    }
+    if (audioCtx.state === 'suspended') {
+      audioCtx.resume();
+    }
+    audioUnlocked = true;
+  }
+
+  function setRainSoundLevel(level) {
+    if (!audioCtx || !rainGainNode) return;
+    const target = Math.max(0.0001, Math.min(0.24, level * 0.2));
+    rainGainNode.gain.setTargetAtTime(target, audioCtx.currentTime, 0.05);
+  }
+
+  function playDropPlink() {
+    if (!audioCtx || audioCtx.state !== 'running') return;
+    const now = audioCtx.currentTime;
+    const osc = audioCtx.createOscillator();
+    const gain = audioCtx.createGain();
+    osc.type = 'sine';
+    const base = 540 + Math.random() * 420;
+    osc.frequency.setValueAtTime(base, now);
+    osc.frequency.exponentialRampToValueAtTime(base * 1.45, now + 0.06);
+    gain.gain.setValueAtTime(0.032, now);
+    gain.gain.exponentialRampToValueAtTime(0.0001, now + 0.065);
+    osc.connect(gain);
+    gain.connect(audioCtx.destination);
+    osc.start(now);
+    osc.stop(now + 0.07);
+  }
+
+  function playUmbrellaReflectPing(chargeRatio) {
+    if (!audioCtx || audioCtx.state !== 'running') return;
+    const now = audioCtx.currentTime;
+    const osc = audioCtx.createOscillator();
+    const gain = audioCtx.createGain();
+    osc.type = 'triangle';
+    const base = 780 + chargeRatio * 650;
+    osc.frequency.setValueAtTime(base, now);
+    osc.frequency.exponentialRampToValueAtTime(base * 1.35, now + 0.09);
+    gain.gain.setValueAtTime(0.07, now);
+    gain.gain.exponentialRampToValueAtTime(0.0001, now + 0.095);
+    osc.connect(gain);
+    gain.connect(audioCtx.destination);
+    osc.start(now);
+    osc.stop(now + 0.1);
+  }
+
+  function playSlipSound() {
+    if (!audioCtx || audioCtx.state !== 'running') return;
+    const now = audioCtx.currentTime;
+    const osc = audioCtx.createOscillator();
+    const gain = audioCtx.createGain();
+    osc.type = 'triangle';
+    osc.frequency.setValueAtTime(340, now);
+    osc.frequency.exponentialRampToValueAtTime(980, now + 0.14);
+    osc.frequency.exponentialRampToValueAtTime(220, now + 0.30);
+    gain.gain.setValueAtTime(0.12, now);
+    gain.gain.exponentialRampToValueAtTime(0.001, now + 0.32);
+    osc.connect(gain);
+    gain.connect(audioCtx.destination);
+    osc.start(now);
+    osc.stop(now + 0.33);
+  }
+
+  function playFleeHappySound() {
+    if (!audioCtx || audioCtx.state !== 'running') return;
+    const now = audioCtx.currentTime;
+    const notes = [523.25, 659.25, 783.99];
+    notes.forEach((freq, idx) => {
+      const osc = audioCtx.createOscillator();
+      const gain = audioCtx.createGain();
+      osc.type = 'sine';
+      osc.frequency.setValueAtTime(freq, now + idx * 0.06);
+      gain.gain.setValueAtTime(0.08, now + idx * 0.06);
+      gain.gain.exponentialRampToValueAtTime(0.001, now + idx * 0.06 + 0.18);
+      osc.connect(gain);
+      gain.connect(audioCtx.destination);
+      osc.start(now + idx * 0.06);
+      osc.stop(now + idx * 0.06 + 0.2);
+    });
+  }
+
+  function playCroakSound() {
+    if (!audioCtx || audioCtx.state !== 'running') return;
+    const now = audioCtx.currentTime;
+    const osc = audioCtx.createOscillator();
+    const gain = audioCtx.createGain();
+    osc.type = 'sawtooth';
+    osc.frequency.setValueAtTime(140, now);
+    osc.frequency.linearRampToValueAtTime(205, now + 0.08);
+    osc.frequency.linearRampToValueAtTime(125, now + 0.15);
+    const filter = audioCtx.createBiquadFilter();
+    filter.type = 'bandpass';
+    filter.frequency.value = 540;
+    filter.Q.value = 3;
+    gain.gain.setValueAtTime(0.08, now);
+    gain.gain.exponentialRampToValueAtTime(0.001, now + 0.16);
+    osc.connect(filter);
+    filter.connect(gain);
+    gain.connect(audioCtx.destination);
+    osc.start(now);
+    osc.stop(now + 0.17);
+  }
+
+  function playThunderShrinkSound() {
+    if (!audioCtx || audioCtx.state !== 'running') return;
+    const now = audioCtx.currentTime;
+    if (noiseBuffer) {
+      const nSrc = audioCtx.createBufferSource();
+      nSrc.buffer = noiseBuffer;
+      const nGain = audioCtx.createGain();
+      nGain.gain.setValueAtTime(0.26, now);
+      nGain.gain.exponentialRampToValueAtTime(0.001, now + 0.48);
+      nSrc.connect(nGain);
+      nGain.connect(audioCtx.destination);
+      nSrc.start(now);
+      nSrc.stop(now + 0.49);
+    }
+    const osc = audioCtx.createOscillator();
+    const gain = audioCtx.createGain();
+    osc.type = 'sawtooth';
+    osc.frequency.setValueAtTime(460, now + 0.06);
+    osc.frequency.exponentialRampToValueAtTime(92, now + 0.56);
+    gain.gain.setValueAtTime(0.15, now + 0.06);
+    gain.gain.exponentialRampToValueAtTime(0.001, now + 0.57);
+    osc.connect(gain);
+    gain.connect(audioCtx.destination);
+    osc.start(now + 0.06);
+    osc.stop(now + 0.58);
+  }
+
+  function playPhaseChime(phaseIndex) {
+    if (!audioCtx || audioCtx.state !== 'running') return;
+    const chords = [
+      [523.25, 659.25],
+      [587.33, 880.0],
+      [440.0, 659.25],
+      [392.0, 587.33]
+    ];
+    const pair = chords[phaseIndex % 4];
+    const now = audioCtx.currentTime;
+    pair.forEach((f, i) => {
+      const osc = audioCtx.createOscillator();
+      const gain = audioCtx.createGain();
+      osc.type = 'sine';
+      osc.frequency.setValueAtTime(f, now + i * 0.13);
+      gain.gain.setValueAtTime(0.05, now + i * 0.13);
+      gain.gain.exponentialRampToValueAtTime(0.0008, now + i * 0.13 + 0.65);
+      osc.connect(gain);
+      gain.connect(audioCtx.destination);
+      osc.start(now + i * 0.13);
+      osc.stop(now + i * 0.13 + 0.7);
+    });
+  }
+
+  // =========================================================
+  // Math & Color Helpers
+  // =========================================================
+  function clamp(v, min, max) {
+    return v < min ? min : v > max ? max : v;
+  }
+  function lerp(a, b, t) {
+    return a + (b - a) * t;
+  }
+  function lerpColor(c1, c2, t) {
+    const r = Math.round(lerp(c1[0], c2[0], t));
+    const g = Math.round(lerp(c1[1], c2[1], t));
+    const b = Math.round(lerp(c1[2], c2[2], t));
+    return `rgb(${r},${g},${b})`;
+  }
+  function dist(x1, y1, x2, y2) {
+    return Math.hypot(x2 - x1, y2 - y1);
+  }
+
+  // =========================================================
+  // World State & Time Progression
+  // =========================================================
+  // Shortened cycle (48 seconds total -> ~12s per stage) so Morning -> Midday -> Evening -> Night Lanterns
+  // naturally arrives right inside a normal play session!
+  const DAY_DURATION = 48;
+  let worldTime = 0.05 * DAY_DURATION;
+  let currentPhase = 0;
+  let globalClock = 0;
+  let hasInteracted = false;
+
+  const bgClouds = [];
+  for (let i = 0; i < 5; i++) {
+    bgClouds.push({
+      rx: Math.random(),
+      y: 38 + (i % 3) * 36,
+      scale: 0.55 + (i % 3) * 0.22,
+      speed: 9 + i * 3.5
+    });
+  }
+
+  const stars = [];
+  for (let i = 0; i < 38; i++) {
+    stars.push({
+      rx: (i * 0.37 + 0.05) % 1,
+      y: 14 + ((i * 53) % 165),
+      r: 1.4 + (i % 3) * 0.9,
+      phase: i * 1.1
+    });
+  }
+
+  const houses = [];
+  const trees = [];     // 10 trees
+  const flowers = [];   // 36 flowers (46 plants total >= 30)
+  const lanterns = [];  // 16 lanterns glowing warmly from evening through night
+  const blankets = [];  // 3 picnic mats
+  const props = [];     // 26 food & play items (>= 20)
+
+  // Accumulations:
+  // 1. Small natural puddles that gradually spread and remain on the grass (avoiding mats)
+  const puddles = [];
+  // 2. Large animal face portraits collected in the slim bright bottom ribbon
+  const chasedTray = [];
+  const flyingBadges = [];
+
+  // Actors
+  const SPECIES = ['rabbit', 'bear', 'fox', 'squirrel', 'panda', 'dog', 'cat', 'sheep'];
+  const animals = [];
+  const frogs = [];
+
+  // Visual effects
+  const raindrops = [];
+  const splashes = [];
+  const reflectFlashes = []; // Bright bouncing light flashes & sparks off frog umbrellas!
+  const frogSummonBeams = []; // Visual indicator linking chased count -> new frog arrival!
+  const steamOrbs = [];
+  const lightnings = [];
+  const chimneySmokes = [];
+  const fireflies = [];
+
+  for (let i = 0; i < 18; i++) {
+    fireflies.push({
+      rx: Math.random(),
+      ry: Math.random(),
+      phase: Math.random() * Math.PI * 2,
+      speed: 0.45 + Math.random() * 0.5
+    });
+  }
+
+  // Rain streak curtain offsets under the cloud
+  const rainCurtainLines = [];
+  for (let i = 0; i < 18; i++) {
+    rainCurtainLines.push({
+      normX: -0.88 + (i / 17) * 1.76,
+      phase: Math.random(),
+      speed: 2.1 + (i % 4) * 0.35,
+      lenRatio: 0.22 + (i % 3) * 0.08
+    });
+  }
+
+  // Player Raincloud
+  const cloud = {
+    x: 512,
+    y: 225,
+    targetX: 512,
+    targetY: 225,
+    shadowOffsetY: 145,
+    growth: 0,
+    burstTimer: 0,
+    burstDropsLeft: 0,
+    isHoldingRain: false,
+    rainIntensity: 0, // smoothly animates visible rain curtain streaks
+    stunTimer: 0,
+    shockFlash: 0,
+    puffBounce: 0,
+    rainEmitAcc: 0,
+    eyeLookX: 0,
+    eyeLookY: 1,
+    mood: 'mischievous'
+  };
+
+  function getCloudScale() {
+    return clamp(1.0 + cloud.growth * 0.052, 0.80, 1.82);
+  }
+
+  function getShadowPos() {
+    return {
+      x: cloud.x,
+      y: clamp(cloud.y + cloud.shadowOffsetY, HORIZON_Y + 32, GROUND_BOTTOM - 22)
+    };
+  }
+
+  // =========================================================
+  // World Initialization & Layout
+  // =========================================================
+  function initStaticWorld() {
+    houses.length = 0;
+    houses.push(
+      { side: 'left',  rx: 0.045, y: 278, roofColor: '#e05a47', wallColor: '#fff5e4', doorOpen: 0, bounce: 0 },
+      { side: 'left',  rx: 0.055, y: 512, roofColor: '#4a90d9', wallColor: '#fef9ef', doorOpen: 0, bounce: 0 },
+      { side: 'right', rx: 0.955, y: 284, roofColor: '#e89838', wallColor: '#fff6ea', doorOpen: 0, bounce: 0 },
+      { side: 'right', rx: 0.945, y: 520, roofColor: '#7b68c8', wallColor: '#fcf8f2', doorOpen: 0, bounce: 0 }
+    );
+
+    trees.length = 0;
+    const treeDefs = [
+      { rx: 0.12, y: 224, type: 'round', scale: 1.05, hue: 0 },
+      { rx: 0.23, y: 218, type: 'pine',  scale: 0.96, hue: 1 },
+      { rx: 0.35, y: 215, type: 'round', scale: 1.12, hue: 2 },
+      { rx: 0.48, y: 220, type: 'round', scale: 1.02, hue: 0 },
+      { rx: 0.61, y: 216, type: 'pine',  scale: 1.08, hue: 1 },
+      { rx: 0.74, y: 220, type: 'round', scale: 1.10, hue: 2 },
+      { rx: 0.87, y: 224, type: 'round', scale: 1.03, hue: 0 },
+      { rx: 0.14, y: 392, type: 'pine',  scale: 1.05, hue: 1 },
+      { rx: 0.86, y: 398, type: 'round', scale: 1.06, hue: 2 },
+      { rx: 0.50, y: 352, type: 'round', scale: 0.94, hue: 0 }
+    ];
+    treeDefs.forEach((td, i) => {
+      trees.push({ ...td, x: td.rx * W, swayPhase: i * 0.9 });
+    });
+
+    // 16 Lanterns across trees so evening->night glows richly
+    lanterns.length = 0;
+    for (let i = 0; i < 6; i++) {
+      for (let k = 1; k <= 2; k++) {
+        lanterns.push({
+          treeA: i,
+          treeB: i + 1,
+          ratio: k / 3,
+          sag: 16 + (k === 1 ? 6 : 8),
+          colorType: (i + k) % 3,
+          phase: (i * 2 + k) * 0.7
+        });
+      }
+    }
+    lanterns.push({ treeA: 0, treeB: 7, ratio: 0.38, sag: 13, colorType: 0, phase: 1.1 });
+    lanterns.push({ treeA: 0, treeB: 7, ratio: 0.70, sag: 13, colorType: 1, phase: 1.8 });
+    lanterns.push({ treeA: 6, treeB: 8, ratio: 0.38, sag: 13, colorType: 2, phase: 2.3 });
+    lanterns.push({ treeA: 6, treeB: 8, ratio: 0.70, sag: 13, colorType: 0, phase: 2.9 });
+
+    // 36 Flowers
+    flowers.length = 0;
+    const flowerColors = ['#ff6b8b', '#ffd15c', '#ffffff', '#ff9f43', '#70c5ff', '#e082ff'];
+    for (let i = 0; i < 36; i++) {
+      const row = Math.floor(i / 9);
+      const col = i % 9;
+      const rx = clamp(0.11 + col * 0.098 + ((i * 17) % 7 - 3) * 0.011, 0.09, 0.91);
+      const y = 246 + row * 114 + ((i * 29) % 48);
+      flowers.push({
+        rx,
+        x: rx * W,
+        y: clamp(y, HORIZON_Y + 25, GROUND_BOTTOM - 22),
+        color: flowerColors[i % flowerColors.length],
+        size: 6.5 + (i % 3) * 1.5,
+        phase: i * 0.65,
+        bounce: 0
+      });
+    }
+
+    // 3 Picnic Blankets
+    blankets.length = 0;
+    blankets.push(
+      { rx: 0.28, x: 0.28 * W, y: 348, w: 122, h: 66, color1: '#ff7b7b', color2: '#fff5f5' },
+      { rx: 0.69, x: 0.69 * W, y: 368, w: 126, h: 68, color1: '#64b5f6', color2: '#f4faff' },
+      { rx: 0.47, x: 0.47 * W, y: 552, w: 130, h: 68, color1: '#ffb74d', color2: '#fffaf0' }
+    );
+
+    // 26 Food & Toy Props (>= 20)
+    props.length = 0;
+    const blanketItems = [
+      { b: 0, ox: -35, oy: -13, kind: 'basket' },
+      { b: 0, ox: 6,   oy: -10, kind: 'onigiri' },
+      { b: 0, ox: 23,  oy: -6,  kind: 'onigiri' },
+      { b: 0, ox: -16, oy: 12,  kind: 'apple' },
+      { b: 0, ox: 36,  oy: 12,  kind: 'juice' },
+      { b: 0, ox: 12,  oy: 15,  kind: 'sandwich' },
+      { b: 0, ox: -38, oy: 14,  kind: 'donut' },
+
+      { b: 1, ox: 35,  oy: -13, kind: 'basket' },
+      { b: 1, ox: -25, oy: -8,  kind: 'cake' },
+      { b: 1, ox: 2,   oy: -10, kind: 'sandwich' },
+      { b: 1, ox: -31, oy: 13,  kind: 'watermelon' },
+      { b: 1, ox: 0,   oy: 14,  kind: 'apple' },
+      { b: 1, ox: 27,  oy: 13,  kind: 'juice' },
+      { b: 1, ox: -10, oy: 4,   kind: 'banana' },
+
+      { b: 2, ox: -36, oy: -10, kind: 'onigiri' },
+      { b: 2, ox: -12, oy: -13, kind: 'cake' },
+      { b: 2, ox: 21,  oy: -11, kind: 'watermelon' },
+      { b: 2, ox: 40,  oy: 8,   kind: 'donut' },
+      { b: 2, ox: -21, oy: 13,  kind: 'banana' },
+      { b: 2, ox: 10,  oy: 14,  kind: 'apple' }
+    ];
+    blanketItems.forEach((it) => {
+      const bl = blankets[it.b];
+      props.push({
+        blanketIdx: it.b,
+        ox: it.ox,
+        oy: it.oy,
+        x: bl.x + it.ox,
+        y: bl.y + it.oy,
+        vx: 0,
+        vy: 0,
+        kind: it.kind,
+        rot: 0,
+        bounce: 0,
+        movable: false
+      });
+    });
+
+    const toyDefs = [
+      { rx: 0.39, y: 440, kind: 'ball_red',     movable: true },
+      { rx: 0.60, y: 472, kind: 'ball_blue',    movable: true },
+      { rx: 0.23, y: 492, kind: 'frisbee',      movable: true },
+      { rx: 0.78, y: 478, kind: 'blocks',       movable: false },
+      { rx: 0.34, y: 308, kind: 'balloon_pink', movable: false },
+      { rx: 0.74, y: 322, kind: 'balloon_yel',  movable: false }
+    ];
+    toyDefs.forEach((td) => {
+      props.push({
+        blanketIdx: -1,
+        rx: td.rx,
+        x: td.rx * W,
+        y: td.y,
+        vx: 0,
+        vy: 0,
+        kind: td.kind,
+        rot: 0,
+        bounce: 0,
+        movable: td.movable
+      });
+    });
+
+    layoutWorldOnResize();
+  }
+
+  function layoutWorldOnResize() {
+    houses.forEach(h => { h.x = h.rx * W; });
+    trees.forEach(t => { t.x = t.rx * W; });
+    flowers.forEach(f => { f.x = f.rx * W; });
+    blankets.forEach(b => { b.x = b.rx * W; });
+    props.forEach(p => {
+      if (p.blanketIdx >= 0) {
+        p.x = blankets[p.blanketIdx].x + p.ox;
+        p.y = blankets[p.blanketIdx].y + p.oy;
+      } else if (p.rx !== undefined && !p.movable) {
+        p.x = p.rx * W;
+      } else if (p.movable) {
+        p.x = clamp(p.x || p.rx * W, 110, W - 110);
+      }
+    });
+    cloud.x = clamp(cloud.x, 90, W - 90);
+    cloud.targetX = clamp(cloud.targetX, 90, W - 90);
+  }
+
+  // =========================================================
+  // Animals & Frogs Spawning (Chased count + Puddles -> More Frogs!)
+  // =========================================================
+  let speciesCounter = 0;
+
+  function getTargetAnimalCount(phase) {
+    if (phase === 0) return 8;   // Morning picnic
+    if (phase === 1) return 12;  // Midday bustle (animal count increases!)
+    if (phase === 2) return 8;   // Evening packing up
+    return 7;                    // Night lanterns
+  }
+
+  function spawnAnimal(initialOnField = false) {
+    const species = SPECIES[speciesCounter % SPECIES.length];
+    speciesCounter++;
+
+    const homeIdx = Math.floor(Math.random() * houses.length);
+    const home = houses[homeIdx];
+    let x, y;
+    if (initialOnField) {
+      x = 150 + Math.random() * (W - 300);
+      y = HORIZON_Y + 50 + Math.random() * (GROUND_BOTTOM - HORIZON_Y - 90);
+    } else {
+      x = home.x + (home.side === 'left' ? 36 : -36);
+      y = clamp(home.y + 18, HORIZON_Y + 45, GROUND_BOTTOM - 32);
+      home.doorOpen = 1.0;
+    }
+
+    const goal = pickActivityGoal();
+    animals.push({
+      species,
+      x,
+      y,
+      goalX: goal.x,
+      goalY: goal.y,
+      state: 'play',
+      stateTimer: 1.5 + Math.random() * 2.8,
+      actionType: goal.action,
+      facing: Math.random() < 0.5 ? 1 : -1,
+      walkPhase: Math.random() * Math.PI * 2,
+      hopY: 0,
+      wetness: 0,
+      shiverTimer: 0,
+      slipTimer: 0,
+      slipAngle: 0,
+      slipCooldown: 0,
+      homeIdx
+    });
+  }
+
+  function pickActivityGoal() {
+    if (currentPhase === 0 && blankets.length > 0 && Math.random() < 0.72) {
+      const bl = blankets[Math.floor(Math.random() * blankets.length)];
+      const ang = Math.random() * Math.PI * 2;
+      return {
+        x: clamp(bl.x + Math.cos(ang) * (bl.w * 0.56), 135, W - 135),
+        y: clamp(bl.y + Math.sin(ang) * (bl.h * 0.65), HORIZON_Y + 45, GROUND_BOTTOM - 34),
+        action: 'eat'
+      };
+    }
+    if (currentPhase === 1 && Math.random() < 0.65) {
+      const movableToys = props.filter(p => p.movable);
+      if (movableToys.length > 0 && Math.random() < 0.55) {
+        const toy = movableToys[Math.floor(Math.random() * movableToys.length)];
+        return {
+          x: clamp(toy.x + (Math.random() - 0.5) * 44, 135, W - 135),
+          y: clamp(toy.y + (Math.random() - 0.5) * 32, HORIZON_Y + 45, GROUND_BOTTOM - 34),
+          action: 'hop'
+        };
+      }
+    }
+    if (currentPhase === 2 && Math.random() < 0.7) {
+      if (Math.random() < 0.5 && blankets.length > 0) {
+        const bl = blankets[Math.floor(Math.random() * blankets.length)];
+        return {
+          x: clamp(bl.x + (Math.random() - 0.5) * 75, 135, W - 135),
+          y: clamp(bl.y + (Math.random() - 0.5) * 42, HORIZON_Y + 45, GROUND_BOTTOM - 34),
+          action: 'walk'
+        };
+      } else {
+        const h = houses[Math.floor(Math.random() * houses.length)];
+        const inward = h.side === 'left' ? 120 + Math.random() * 110 : -120 - Math.random() * 110;
+        return {
+          x: clamp(h.x + inward, 130, W - 130),
+          y: clamp(h.y + (Math.random() - 0.5) * 90, HORIZON_Y + 45, GROUND_BOTTOM - 34),
+          action: 'walk'
+        };
+      }
+    }
+    if (currentPhase === 3 && lanterns.length > 0 && Math.random() < 0.78) {
+      const ln = lanterns[Math.floor(Math.random() * lanterns.length)];
+      const pos = getLanternPos(ln);
+      return {
+        x: clamp(pos.x + (Math.random() - 0.5) * 85, 135, W - 135),
+        y: clamp(pos.y + 85 + Math.random() * 95, HORIZON_Y + 45, GROUND_BOTTOM - 34),
+        action: 'dance'
+      };
+    }
+
+    return {
+      x: 145 + Math.random() * (W - 290),
+      y: HORIZON_Y + 50 + Math.random() * (GROUND_BOTTOM - HORIZON_Y - 88),
+      action: Math.random() < 0.4 ? 'hop' : 'walk'
+    };
+  }
+
+  function getTotalPuddleArea() {
+    let area = 0;
+    for (let i = 0; i < puddles.length; i++) {
+      area += puddles[i].rx * puddles[i].ry;
+    }
+    return area;
+  }
+
+  // Missing Layer Added: Frogs visibly increase as chased animals accumulate AND as puddles spread!
+  function checkAndSpawnFrogs(fromTraySlotPos = null) {
+    const chasedCount = chasedTray.length;
+    const frogsFromChased = Math.floor(chasedCount / 2); // Every 2 chased animals adds +1 frog!
+    const frogsFromPuddles = Math.floor(getTotalPuddleArea() / 4200);
+    const desiredFrogs = clamp(1 + Math.max(frogsFromChased, frogsFromPuddles), 1, 7);
+
+    while (frogs.length < desiredFrogs) {
+      let sx = 210 + Math.random() * (W - 420);
+      let sy = HORIZON_Y + 85 + Math.random() * (GROUND_BOTTOM - HORIZON_Y - 135);
+
+      if (puddles.length > 0) {
+        // Pick a puddle that doesn't already have a frog right on top
+        const p = puddles[Math.floor(Math.random() * puddles.length)];
+        sx = clamp(p.x + (Math.random() - 0.5) * 32, 135, W - 135);
+        sy = clamp(p.y + (Math.random() - 0.5) * 18, HORIZON_Y + 55, GROUND_BOTTOM - 36);
+      }
+
+      const startX = fromTraySlotPos ? fromTraySlotPos.x : sx;
+      const startY = fromTraySlotPos ? GROUND_BOTTOM - 10 : sy;
+
+      frogs.push({
+        x: startX,
+        y: startY,
+        startX: startX,
+        startY: startY,
+        jumpTargetX: sx,
+        jumpTargetY: sy,
+        jumpT: fromTraySlotPos ? 0 : 1,
+        waitTimer: 0.7 + Math.random() * 1.3,
+        hopHeight: 0,
+        facing: Math.random() < 0.5 ? 1 : -1,
+        charge: 0,
+        reflectGlow: 0,
+        umbrellaSpin: 0,
+        popScale: 0.1,
+        arrivalFlash: 1.0
+      });
+
+      if (fromTraySlotPos) {
+        // Golden sparkle arc showing the tray accumulation spawning a new frog!
+        frogSummonBeams.push({
+          sx: fromTraySlotPos.x,
+          sy: fromTraySlotPos.y,
+          tx: sx,
+          ty: sy,
+          life: 0.75,
+          maxLife: 0.75
+        });
+      }
+      playCroakSound();
+    }
+  }
+
+  // =========================================================
+  // (2) Natural Small Puddles on Grass (Never covering Picnic Mats!)
+  // =========================================================
+  function pushOutOfBlankets(gx, gy) {
+    for (let i = 0; i < blankets.length; i++) {
+      const b = blankets[i];
+      const padX = b.w * 0.5 + 18;
+      const padY = b.h * 0.5 + 12;
+      const dx = gx - b.x;
+      const dy = gy - b.y;
+      if (Math.abs(dx) < padX && Math.abs(dy) < padY) {
+        // Push outward to nearest grass edge around the picnic mat
+        const penX = padX - Math.abs(dx);
+        const penY = padY - Math.abs(dy);
+        if (penX < penY) {
+          gx = b.x + (dx >= 0 ? padX : -padX);
+        } else {
+          gy = b.y + (dy >= 0 ? padY : -padY);
+        }
+      }
+    }
+    return {
+      x: clamp(gx, 100, W - 100),
+      y: clamp(gy, HORIZON_Y + 32, GROUND_BOTTOM - 16)
+    };
+  }
+
+  function makePuddleLobes() {
+    // Cluster of 3-4 small organic water droplets/lobes instead of a giant flat oval
+    const lobes = [];
+    const count = 3 + Math.floor(Math.random() * 2);
+    for (let i = 0; i < count; i++) {
+      const ang = (i / count) * Math.PI * 2 + Math.random() * 0.8;
+      const distRatio = i === 0 ? 0 : 0.42 + Math.random() * 0.25;
+      lobes.push({
+        ox: Math.cos(ang) * distRatio,
+        oy: Math.sin(ang) * distRatio,
+        rScale: i === 0 ? 0.78 : 0.46 + Math.random() * 0.22
+      });
+    }
+    return lobes;
+  }
+
+  function addOrGrowPuddle(rawX, rawY, amount) {
+    const pos = pushOutOfBlankets(rawX, rawY);
+    const gx = pos.x;
+    const gy = pos.y;
+
+    // Look for a close small puddle to expand gradually
+    let nearest = null;
+    let bestD = 30;
+    for (let i = 0; i < puddles.length; i++) {
+      const p = puddles[i];
+      const d = dist(gx, gy, p.x, p.y);
+      if (d < bestD + p.rx * 0.35) {
+        bestD = d;
+        nearest = p;
+      }
+    }
+
+    if (nearest) {
+      // Grow slowly and cap at a modest, natural grass-puddle size (max rx = 34, ry = 15)
+      if (nearest.rx < 34) {
+        const grow = amount * (9.5 / Math.max(10, nearest.rx));
+        nearest.rx = Math.min(34, nearest.rx + grow * 0.72);
+        nearest.ry = Math.min(15.5, nearest.ry + grow * 0.33);
+        const nudged = pushOutOfBlankets(lerp(nearest.x, gx, 0.04), lerp(nearest.y, gy, 0.04));
+        nearest.x = nudged.x;
+        nearest.y = nudged.y;
+      } else if (Math.random() < 0.35) {
+        // Once full-sized, spill over to start a neighboring little puddle!
+        const ang = Math.random() * Math.PI * 2;
+        const spill = pushOutOfBlankets(
+          nearest.x + Math.cos(ang) * (nearest.rx + 16),
+          nearest.y + Math.sin(ang) * (nearest.ry + 10)
+        );
+        spawnSingleSmallPuddle(spill.x, spill.y);
+      }
+      nearest.ripple = 1.0;
+    } else {
+      spawnSingleSmallPuddle(gx, gy);
+    }
+  }
+
+  function spawnSingleSmallPuddle(gx, gy) {
+    if (puddles.length >= 68) {
+      // Recycle tiniest puddle if over 68 small puddles
+      let minIdx = 0;
+      for (let i = 1; i < puddles.length; i++) {
+        if (puddles[i].rx < puddles[minIdx].rx) minIdx = i;
+      }
+      puddles.splice(minIdx, 1);
+    }
+    puddles.push({
+      x: gx,
+      y: gy,
+      rx: 9 + Math.random() * 2.5,
+      ry: 4.5 + Math.random() * 1.2,
+      seed: Math.random() * 10,
+      lobes: makePuddleLobes(),
+      ripple: 1.0
+    });
+  }
+
+  function emitRaindrop() {
+    const scale = getCloudScale();
+    const spreadX = 35 * scale;
+    const shadow = getShadowPos();
+    const offsetX = (Math.random() - 0.5) * 2 * spreadX;
+    const startX = cloud.x + offsetX;
+    const startY = cloud.y + 18 * scale + Math.random() * 8;
+    const targetY = clamp(shadow.y + (Math.random() - 0.5) * 24 * scale, HORIZON_Y + 28, GROUND_BOTTOM - 14);
+    const targetX = clamp(startX - 5, 85, W - 85);
+
+    raindrops.push({
+      x: startX,
+      y: startY,
+      tx: targetX,
+      ty: targetY,
+      speed: 450 + Math.random() * 140,
+      len: 17 + Math.random() * 9,
+      thick: 2.6 + Math.random() * 1.1
+    });
+
+    if (Math.random() < 0.24) {
+      playDropPlink();
+    }
+  }
+
+  function triggerTapRainBurst() {
+    if (cloud.stunTimer > 0) return;
+    // >= 48 raindrops per single tap
+    cloud.burstTimer = 0.95;
+    cloud.burstDropsLeft = Math.max(cloud.burstDropsLeft, 48);
+    cloud.puffBounce = 1.0;
+  }
+
+  // =========================================================
+  // Touch & Pointer Controls (Drag + Tap / Hold)
+  // =========================================================
+  const pointers = new Map();
+  let primaryId = null;
+  let grabOffsetX = 0;
+  let grabOffsetY = 0;
+
+  function toLogicalCoords(clientX, clientY) {
+    const rect = canvas.getBoundingClientRect();
+    return {
+      x: ((clientX - rect.left) / rect.width) * W,
+      y: ((clientY - rect.top) / rect.height) * H
+    };
+  }
+
+  canvas.addEventListener('touchstart', (e) => { e.preventDefault(); }, { passive: false });
+  canvas.addEventListener('touchmove', (e) => { e.preventDefault(); }, { passive: false });
+
+  canvas.addEventListener('pointerdown', (e) => {
+    e.preventDefault();
+    unlockAudio();
+    hasInteracted = true;
+
+    const pt = toLogicalCoords(e.clientX, e.clientY);
+    const pInfo = {
+      id: e.pointerId,
+      startX: pt.x,
+      startY: pt.y,
+      x: pt.x,
+      y: pt.y,
+      downTime: performance.now(),
+      movedDist: 0,
+      lastMoveTime: performance.now(),
+      speed: 0
+    };
+    pointers.set(e.pointerId, pInfo);
+
+    if (primaryId === null) {
+      primaryId = e.pointerId;
+      const dToCloud = dist(pt.x, pt.y, cloud.x, cloud.y);
+      if (dToCloud < 145 * getCloudScale()) {
+        grabOffsetX = cloud.x - pt.x;
+        grabOffsetY = cloud.y - pt.y;
+      } else {
+        grabOffsetX = 0;
+        grabOffsetY = pt.y > cloud.y + 80 ? -cloud.shadowOffsetY * 0.75 : 0;
+        cloud.targetX = clamp(pt.x + grabOffsetX, 85, W - 85);
+        cloud.targetY = clamp(pt.y + grabOffsetY, 85, GROUND_BOTTOM - cloud.shadowOffsetY - 15);
+      }
+    } else {
+      triggerTapRainBurst();
+    }
+  });
+
+  canvas.addEventListener('pointermove', (e) => {
+    const pInfo = pointers.get(e.pointerId);
+    if (!pInfo) return;
+    const pt = toLogicalCoords(e.clientX, e.clientY);
+    const now = performance.now();
+    const dt = Math.max(0.005, (now - pInfo.lastMoveTime) / 1000);
+    const step = dist(pInfo.x, pInfo.y, pt.x, pt.y);
+
+    pInfo.movedDist += step;
+    pInfo.speed = lerp(pInfo.speed, step / dt, 0.45);
+    pInfo.x = pt.x;
+    pInfo.y = pt.y;
+    pInfo.lastMoveTime = now;
+
+    if (e.pointerId === primaryId) {
+      cloud.targetX = clamp(pt.x + grabOffsetX, 85, W - 85);
+      cloud.targetY = clamp(pt.y + grabOffsetY, 85, GROUND_BOTTOM - cloud.shadowOffsetY - 15);
+    }
+  });
+
+  function handlePointerEnd(e) {
+    const pInfo = pointers.get(e.pointerId);
+    if (!pInfo) return;
+    const elapsed = (performance.now() - pInfo.downTime) / 1000;
+
+    if (elapsed < 0.32 && pInfo.movedDist < 28) {
+      triggerTapRainBurst();
+    }
+
+    pointers.delete(e.pointerId);
+    if (e.pointerId === primaryId) {
+      const next = pointers.keys().next();
+      if (!next.done) {
+        primaryId = next.value;
+        const np = pointers.get(primaryId);
+        grabOffsetX = cloud.x - np.x;
+        grabOffsetY = cloud.y - np.y;
+      } else {
+        primaryId = null;
+      }
+    }
+  }
+
+  canvas.addEventListener('pointerup', handlePointerEnd);
+  canvas.addEventListener('pointercancel', handlePointerEnd);
+
+  // =========================================================
+  // Simulation Update
+  // =========================================================
+  let spawnCheckTimer = 0;
+
+  function update(dt) {
+    globalClock += dt;
+
+    // 1. Advance 4-stage Time Cycle (48s full loop -> Evening & Night Lanterns arrive quickly!)
+    worldTime = (worldTime + dt) % DAY_DURATION;
+    const dayProgress = worldTime / DAY_DURATION;
+    const newPhase = Math.min(3, Math.floor(dayProgress * 4));
+    if (newPhase !== currentPhase) {
+      currentPhase = newPhase;
+      playPhaseChime(currentPhase);
+    }
+
+    bgClouds.forEach(bc => {
+      bc.rx += (bc.speed * dt) / W;
+      if (bc.rx > 1.15) bc.rx = -0.15;
+    });
+
+    spawnCheckTimer -= dt;
+    if (spawnCheckTimer <= 0) {
+      spawnCheckTimer = 0.65;
+      const activeCount = animals.filter(a => a.state !== 'flee').length;
+      const targetCount = getTargetAnimalCount(currentPhase);
+      if (activeCount < targetCount) {
+        spawnAnimal(false);
+      }
+      checkAndSpawnFrogs(null);
+    }
+
+    // 2. Cloud Movement & Rain Emission
+    let holdingStillOrSlow = false;
+    const now = performance.now();
+    if (primaryId !== null && pointers.has(primaryId)) {
+      const p = pointers.get(primaryId);
+      const heldSec = (now - p.downTime) / 1000;
+      const sinceMove = (now - p.lastMoveTime) / 1000;
+      const currentSpeed = sinceMove > 0.08 ? 0 : p.speed;
+      if (heldSec > 0.18 && currentSpeed < 215) {
+        holdingStillOrSlow = true;
+      }
+    }
+    if (pointers.size >= 2) {
+      holdingStillOrSlow = true;
+    }
+
+    if (primaryId !== null) {
+      const followRate = 1 - Math.pow(0.00035, dt);
+      cloud.x = lerp(cloud.x, cloud.targetX, followRate);
+      cloud.y = lerp(cloud.y, cloud.targetY, followRate);
+    } else {
+      cloud.y += Math.sin(globalClock * 2.1) * 8 * dt;
+      cloud.x += Math.sin(globalClock * 0.6) * 6 * dt;
+      cloud.x = clamp(cloud.x, 85, W - 85);
+      cloud.y = clamp(cloud.y, 85, GROUND_BOTTOM - cloud.shadowOffsetY - 15);
+      cloud.targetX = cloud.x;
+      cloud.targetY = cloud.y;
+    }
+
+    if (cloud.stunTimer > 0) {
+      cloud.stunTimer = Math.max(0, cloud.stunTimer - dt);
+      cloud.burstTimer = 0;
+      cloud.burstDropsLeft = 0;
+      cloud.isHoldingRain = false;
+    } else {
+      cloud.isHoldingRain = holdingStillOrSlow;
+      if (cloud.burstTimer > 0) {
+        cloud.burstTimer = Math.max(0, cloud.burstTimer - dt);
+      }
+    }
+
+    if (cloud.shockFlash > 0) cloud.shockFlash = Math.max(0, cloud.shockFlash - dt * 3);
+    if (cloud.puffBounce > 0) cloud.puffBounce = Math.max(0, cloud.puffBounce - dt * 3.2);
+
+    const scale = getCloudScale();
+    let isRainingNow = false;
+    if (cloud.stunTimer <= 0) {
+      if (cloud.burstTimer > 0 || cloud.burstDropsLeft > 0) {
+        isRainingNow = true;
+        const rate = Math.max(58, cloud.burstDropsLeft / Math.max(0.12, cloud.burstTimer + 0.05));
+        cloud.rainEmitAcc += rate * dt;
+        while (cloud.rainEmitAcc >= 1) {
+          cloud.rainEmitAcc -= 1;
+          emitRaindrop();
+          if (cloud.burstDropsLeft > 0) cloud.burstDropsLeft--;
+        }
+      } else if (cloud.isHoldingRain) {
+        isRainingNow = true;
+        const holdRate = 56 * Math.sqrt(scale);
+        cloud.rainEmitAcc += holdRate * dt;
+        while (cloud.rainEmitAcc >= 1) {
+          cloud.rainEmitAcc -= 1;
+          emitRaindrop();
+        }
+      }
+    }
+
+    // Smooth intensity for the rain streak curtain directly below the cloud
+    cloud.rainIntensity = isRainingNow
+      ? Math.min(1, cloud.rainIntensity + dt * 9)
+      : Math.max(0, cloud.rainIntensity - dt * 6);
+
+    rainCurtainLines.forEach(line => {
+      line.phase = (line.phase + line.speed * dt) % 1;
+    });
+
+    setRainSoundLevel(cloud.rainIntensity);
+
+    // Cloud expression & eye tracking
+    const shadow = getShadowPos();
+    let frogUnderneath = false;
+    let nearestTargetBelow = null;
+    let bestTargetDist = 185;
+
+    for (let i = 0; i < frogs.length; i++) {
+      const f = frogs[i];
+      if (dist(shadow.x, shadow.y, f.x, f.y) < 68 * scale) {
+        frogUnderneath = true;
+      }
+    }
+    for (let i = 0; i < animals.length; i++) {
+      const a = animals[i];
+      if (a.state === 'flee') continue;
+      const d = dist(shadow.x, shadow.y, a.x, a.y);
+      if (d < bestTargetDist) {
+        bestTargetDist = d;
+        nearestTargetBelow = a;
+      }
+    }
+
+    if (nearestTargetBelow) {
+      cloud.eyeLookX = clamp((nearestTargetBelow.x - cloud.x) / 90, -1, 1);
+      cloud.eyeLookY = clamp((nearestTargetBelow.y - cloud.y) / 160, 0.2, 1);
+    } else {
+      cloud.eyeLookX = lerp(cloud.eyeLookX, 0, dt * 3);
+      cloud.eyeLookY = lerp(cloud.eyeLookY, 0.7, dt * 3);
+    }
+
+    if (cloud.stunTimer > 0) cloud.mood = 'stunned';
+    else if (isRainingNow) cloud.mood = 'raining';
+    else if (frogUnderneath) cloud.mood = 'warn';
+    else if (cloud.puffBounce > 0.35) cloud.mood = 'happy';
+    else cloud.mood = 'mischievous';
+
+    // 3. Raindrops & Collisions (Larger Umbrella Frogs + Bouncing Light Reflection!)
+    for (let i = raindrops.length - 1; i >= 0; i--) {
+      const r = raindrops[i];
+      const dx = r.tx - r.x;
+      const dy = r.ty - r.y;
+      const d = Math.hypot(dx, dy);
+      const step = r.speed * dt;
+
+      let blockedByFrog = false;
+      for (let fIdx = 0; fIdx < frogs.length; fIdx++) {
+        const f = frogs[fIdx];
+        const umbX = f.x + f.facing * 7;
+        const umbY = f.y - f.hopHeight - 46;
+        // Larger frog umbrella canopy hit zone (width ~82px)
+        if (Math.abs(r.x - umbX) < 42 && Math.abs(r.y - umbY) < 24 && r.ty >= f.y - 36) {
+          blockedByFrog = true;
+          f.charge += 0.25;
+          f.umbrellaSpin = 1.0;
+          f.reflectGlow = 1.0;
+
+          // (3) Spawn visible bouncing light rays & golden reflection ring off the umbrella!
+          spawnUmbrellaReflection(r.x, umbY - 4, f.charge);
+          if (Math.random() < 0.45) {
+            playUmbrellaReflectPing(clamp(f.charge, 0, 1));
+          }
+
+          if (f.charge >= 1.0 && cloud.stunTimer <= 0) {
+            f.charge = 0;
+            triggerFrogLightning(f);
+          }
+          break;
+        }
+      }
+      if (blockedByFrog) {
+        raindrops.splice(i, 1);
+        continue;
+      }
+
+      if (d <= step) {
+        const hx = r.tx;
+        const hy = r.ty;
+        splashes.push({ x: hx, y: hy, r: 2, maxR: 12 + Math.random() * 5, alpha: 0.88, color: '#d4f1ff' });
+
+        // Small natural puddles grow gradually on grass (avoiding mats)
+        addOrGrowPuddle(hx, hy, 0.72);
+
+        for (let aIdx = 0; aIdx < animals.length; aIdx++) {
+          const a = animals[aIdx];
+          if (a.state === 'flee') continue;
+          if (Math.abs(hx - a.x) < 35 && Math.abs(hy - a.y) < 27) {
+            soakAnimal(a, 0.088);
+          }
+        }
+
+        for (let fl = 0; fl < flowers.length; fl++) {
+          const flw = flowers[fl];
+          if (Math.abs(hx - flw.x) < 20 && Math.abs(hy - flw.y) < 16) {
+            flw.bounce = 1.0;
+          }
+        }
+        for (let pr = 0; pr < props.length; pr++) {
+          const p = props[pr];
+          if (Math.abs(hx - p.x) < 24 && Math.abs(hy - p.y) < 20) {
+            p.bounce = 1.0;
+            if (p.movable) {
+              p.vx += (p.x - hx) * 2.6 + (Math.random() - 0.5) * 40;
+              p.vy += (p.y - hy) * 1.8;
+            }
+          }
+        }
+
+        raindrops.splice(i, 1);
+      } else {
+        r.x += (dx / d) * step;
+        r.y += (dy / d) * step;
+      }
+    }
+
+    // 4. Update Puddles, Props, Flowers, Houses
+    for (let i = 0; i < puddles.length; i++) {
+      if (puddles[i].ripple > 0) {
+        puddles[i].ripple = Math.max(0, puddles[i].ripple - dt * 1.8);
+      }
+    }
+    for (let i = 0; i < flowers.length; i++) {
+      if (flowers[i].bounce > 0) flowers[i].bounce = Math.max(0, flowers[i].bounce - dt * 3);
+    }
+    for (let i = 0; i < props.length; i++) {
+      const p = props[i];
+      if (p.bounce > 0) p.bounce = Math.max(0, p.bounce - dt * 3.5);
+      if (p.movable) {
+        p.x += p.vx * dt;
+        p.y += p.vy * dt;
+        p.rot += p.vx * dt * 0.04;
+        p.vx *= Math.pow(0.18, dt);
+        p.vy *= Math.pow(0.18, dt);
+        if (p.x < 115) { p.x = 115; p.vx = Math.abs(p.vx) * 0.6; }
+        if (p.x > W - 115) { p.x = W - 115; p.vx = -Math.abs(p.vx) * 0.6; }
+        if (p.y < HORIZON_Y + 38) { p.y = HORIZON_Y + 38; p.vy = Math.abs(p.vy) * 0.6; }
+        if (p.y > GROUND_BOTTOM - 24) { p.y = GROUND_BOTTOM - 24; p.vy = -Math.abs(p.vy) * 0.6; }
+      }
+    }
+    houses.forEach(h => {
+      if (h.doorOpen > 0) h.doorOpen = Math.max(0, h.doorOpen - dt * 1.6);
+      if (h.bounce > 0) h.bounce = Math.max(0, h.bounce - dt * 3.2);
+    });
+
+    // 5. Update Animals & Frogs
+    updateAnimals(dt);
+    updateFrogs(dt);
+
+    // 6. Update Visual Effects
+    for (let i = splashes.length - 1; i >= 0; i--) {
+      const s = splashes[i];
+      s.r += (s.maxR - s.r) * Math.min(1, dt * 11);
+      s.alpha -= dt * 2.4;
+      if (s.alpha <= 0) splashes.splice(i, 1);
+    }
+
+    for (let i = reflectFlashes.length - 1; i >= 0; i--) {
+      const rf = reflectFlashes[i];
+      rf.x += rf.vx * dt;
+      rf.y += rf.vy * dt;
+      rf.vy += 120 * dt; // subtle arc after bouncing upward toward cloud
+      rf.ringR += 68 * dt;
+      rf.life -= dt;
+      if (rf.life <= 0) reflectFlashes.splice(i, 1);
+    }
+
+    for (let i = frogSummonBeams.length - 1; i >= 0; i--) {
+      frogSummonBeams[i].life -= dt;
+      if (frogSummonBeams[i].life <= 0) frogSummonBeams.splice(i, 1);
+    }
+
+    for (let i = steamOrbs.length - 1; i >= 0; i--) {
+      const orb = steamOrbs[i];
+      orb.t += dt * 1.75;
+      const t = clamp(orb.t, 0, 1);
+      const cx = (orb.sx + cloud.x) * 0.5 + orb.curveOffset;
+      const cy = Math.min(orb.sy, cloud.y) - 60;
+      orb.x = (1 - t) * (1 - t) * orb.sx + 2 * (1 - t) * t * cx + t * t * cloud.x;
+      orb.y = (1 - t) * (1 - t) * orb.sy + 2 * (1 - t) * t * cy + t * t * cloud.y;
+      if (orb.t >= 1) {
+        cloud.growth = Math.min(16, cloud.growth + 0.34);
+        cloud.puffBounce = 1.0;
+        steamOrbs.splice(i, 1);
+      }
+    }
+
+    for (let i = flyingBadges.length - 1; i >= 0; i--) {
+      const b = flyingBadges[i];
+      b.t += dt * 1.85;
+      const t = clamp(b.t, 0, 1);
+      const dest = getTraySlotPos(b.slotIndex, chasedTray.length + flyingBadges.length);
+      b.x = lerp(b.sx, dest.x, t);
+      b.y = lerp(b.sy, dest.y, t) - Math.sin(t * Math.PI) * 105;
+      if (b.t >= 1) {
+        chasedTray.push({
+          species: b.species,
+          pop: 1.0
+        });
+        // Check if this newly collected animal triggers a new Umbrella Frog!
+        checkAndSpawnFrogs(dest);
+        flyingBadges.splice(i, 1);
+      }
+    }
+
+    for (let i = 0; i < chasedTray.length; i++) {
+      if (chasedTray[i].pop > 0) {
+        chasedTray[i].pop = Math.max(0, chasedTray[i].pop - dt * 3.2);
+      }
+    }
+
+    for (let i = lightnings.length - 1; i >= 0; i--) {
+      lightnings[i].life -= dt;
+      if (lightnings[i].life <= 0) lightnings.splice(i, 1);
+    }
+
+    for (let i = chimneySmokes.length - 1; i >= 0; i--) {
+      const sm = chimneySmokes[i];
+      sm.y -= 26 * dt;
+      sm.x += Math.sin(globalClock * 2 + sm.seed) * 10 * dt;
+      sm.r += 12 * dt;
+      sm.alpha -= 0.55 * dt;
+      if (sm.alpha <= 0) chimneySmokes.splice(i, 1);
+    }
+  }
+
+  function spawnUmbrellaReflection(hx, hy, charge) {
+    // Bouncing golden light beam shooting upward toward the cloud!
+    const angleToCloud = Math.atan2(cloud.y - hy, cloud.x - hx) + (Math.random() - 0.5) * 0.55;
+    const speed = 220 + Math.random() * 110;
+    reflectFlashes.push({
+      x: hx,
+      y: hy,
+      ox: hx,
+      oy: hy,
+      vx: Math.cos(angleToCloud) * speed,
+      vy: Math.sin(angleToCloud) * speed,
+      ringR: 6,
+      hasRing: true,
+      intensity: clamp(0.6 + charge * 0.5, 0.6, 1.2),
+      life: 0.34,
+      maxLife: 0.34
+    });
+    // Extra sparkling sub-ray
+    const subAng = -Math.PI * 0.5 + (Math.random() - 0.5) * 1.3;
+    reflectFlashes.push({
+      x: hx,
+      y: hy,
+      ox: hx,
+      oy: hy,
+      vx: Math.cos(subAng) * 150,
+      vy: Math.sin(subAng) * 160,
+      ringR: 0,
+      hasRing: false,
+      intensity: 0.85,
+      life: 0.26,
+      maxLife: 0.26
+    });
+  }
+
+  function soakAnimal(a, amount) {
+    if (a.state === 'flee') return;
+    a.wetness = clamp(a.wetness + amount, 0, 1);
+    a.shiverTimer = 0.5;
+
+    if (a.state === 'play' && a.wetness < 1) {
+      const awayX = a.x >= cloud.x ? 1 : -1;
+      a.goalX = clamp(a.x + awayX * (75 + Math.random() * 65), 125, W - 125);
+      a.goalY = clamp(a.y + (Math.random() - 0.5) * 70, HORIZON_Y + 42, GROUND_BOTTOM - 30);
+    }
+
+    if (a.wetness >= 1 && a.state !== 'slip') {
+      startAnimalFlee(a);
+    }
+  }
+
+  function startAnimalFlee(a) {
+    if (a.state === 'flee') return;
+    a.state = 'flee';
+    a.wetness = 1;
+    let bestIdx = 0;
+    let bestD = Infinity;
+    houses.forEach((h, idx) => {
+      const d = dist(a.x, a.y, h.x, h.y);
+      if (d < bestD) { bestD = d; bestIdx = idx; }
+    });
+    a.homeIdx = bestIdx;
+    playFleeHappySound();
+
+    for (let k = 0; k < 3; k++) {
+      steamOrbs.push({
+        sx: a.x + (k - 1) * 14,
+        sy: a.y - 18,
+        x: a.x,
+        y: a.y - 18,
+        t: -k * 0.12,
+        curveOffset: (k - 1) * 45
+      });
+    }
+  }
+
+  function triggerAnimalSlip(a, puddle) {
+    a.state = 'slip';
+    a.slipTimer = 0.78;
+    a.slipCooldown = 1.6;
+    puddle.ripple = 1.0;
+    playSlipSound();
+
+    splashes.push({ x: a.x, y: a.y, r: 6, maxR: 38, alpha: 1.0, color: '#ffffff' });
+    splashes.push({ x: a.x, y: a.y, r: 4, maxR: 26, alpha: 0.9, color: '#8ad4ff' });
+
+    a.wetness = clamp(a.wetness + 0.68, 0, 1);
+
+    for (let j = 0; j < animals.length; j++) {
+      const other = animals[j];
+      if (other === a || other.state === 'flee') continue;
+      if (dist(a.x, a.y, other.x, other.y) < 85) {
+        soakAnimal(other, 0.38);
+      }
+    }
+  }
+
+  function updateAnimals(dt) {
+    for (let i = animals.length - 1; i >= 0; i--) {
+      const a = animals[i];
+      if (a.shiverTimer > 0) a.shiverTimer = Math.max(0, a.shiverTimer - dt);
+      if (a.slipCooldown > 0) a.slipCooldown = Math.max(0, a.slipCooldown - dt);
+
+      if (a.state === 'slip') {
+        a.slipTimer -= dt;
+        a.slipAngle = (1 - a.slipTimer / 0.78) * Math.PI * 1.15 * a.facing;
+        a.hopY = Math.max(0, Math.sin((1 - a.slipTimer / 0.78) * Math.PI) * 26);
+        if (a.slipTimer <= 0) {
+          a.hopY = 0;
+          a.slipAngle = 0;
+          if (a.wetness >= 0.95) {
+            startAnimalFlee(a);
+          } else {
+            a.state = 'play';
+            const g = pickActivityGoal();
+            a.goalX = g.x;
+            a.goalY = g.y;
+          }
+        }
+        continue;
+      }
+
+      if (a.state === 'flee') {
+        const h = houses[a.homeIdx];
+        const doorX = h.x + (h.side === 'left' ? 18 : -18);
+        const doorY = h.y + 18;
+        const dx = doorX - a.x;
+        const dy = doorY - a.y;
+        const d = Math.hypot(dx, dy);
+        if (Math.abs(dx) > 1) a.facing = dx > 0 ? 1 : -1;
+
+        const fleeSpeed = 240;
+        a.walkPhase += dt * 22;
+        a.hopY = Math.abs(Math.sin(a.walkPhase)) * 10;
+
+        if (d < 55) h.doorOpen = 1.0;
+
+        if (d <= fleeSpeed * dt + 10) {
+          h.doorOpen = 1.0;
+          h.bounce = 1.0;
+          chimneySmokes.push({
+            x: h.x + (h.side === 'left' ? -14 : 14),
+            y: h.y - 48,
+            r: 7,
+            alpha: 0.85,
+            seed: Math.random() * 6
+          });
+          flyingBadges.push({
+            species: a.species,
+            sx: doorX,
+            sy: doorY - 12,
+            x: doorX,
+            y: doorY - 12,
+            t: 0,
+            slotIndex: chasedTray.length + flyingBadges.length
+          });
+          animals.splice(i, 1);
+        } else {
+          a.x += (dx / d) * fleeSpeed * dt;
+          a.y += (dy / d) * fleeSpeed * dt;
+        }
+        continue;
+      }
+
+      if (a.wetness > 0 && a.shiverTimer <= 0) {
+        a.wetness = Math.max(0, a.wetness - dt * 0.025);
+      }
+
+      const dx = a.goalX - a.x;
+      const dy = a.goalY - a.y;
+      const d = Math.hypot(dx, dy);
+      const speed = a.shiverTimer > 0 ? 130 : (currentPhase === 1 ? 85 : 65);
+
+      if (d > 8) {
+        if (Math.abs(dx) > 2) a.facing = dx > 0 ? 1 : -1;
+        a.x += (dx / d) * speed * dt;
+        a.y += (dy / d) * speed * dt;
+        a.walkPhase += dt * (a.shiverTimer > 0 ? 16 : 9);
+        a.hopY = Math.abs(Math.sin(a.walkPhase)) * 6;
+
+        for (let pIdx = 0; pIdx < props.length; pIdx++) {
+          const p = props[pIdx];
+          if (!p.movable) continue;
+          if (dist(a.x, a.y, p.x, p.y) < 24) {
+            p.vx = (p.x - a.x) * 6 + a.facing * 95;
+            p.vy = (p.y - a.y) * 4 + (Math.random() - 0.5) * 50;
+            p.bounce = 0.8;
+          }
+        }
+
+        // Chain reaction: stepping onto formed small puddles triggers slip!
+        if (a.slipCooldown <= 0) {
+          for (let pIdx = 0; pIdx < puddles.length; pIdx++) {
+            const p = puddles[pIdx];
+            if (p.rx < 14) continue;
+            const hitRx = p.rx + 8;
+            const hitRy = p.ry + 6;
+            const nx = (a.x - p.x) / hitRx;
+            const ny = (a.y - p.y) / hitRy;
+            if (nx * nx + ny * ny <= 1.0) {
+              triggerAnimalSlip(a, p);
+              break;
+            }
+          }
+        }
+      } else {
+        a.stateTimer -= dt;
+        if (a.actionType === 'hop') {
+          a.walkPhase += dt * 7;
+          a.hopY = Math.abs(Math.sin(a.walkPhase)) * 12;
+        } else if (a.actionType === 'dance') {
+          a.walkPhase += dt * 5.5;
+          a.hopY = Math.abs(Math.sin(a.walkPhase * 2)) * 5;
+          a.facing = Math.sin(a.walkPhase) >= 0 ? 1 : -1;
+        } else {
+          a.walkPhase += dt * 4;
+          a.hopY = 0;
+        }
+
+        if (a.stateTimer <= 0) {
+          const g = pickActivityGoal();
+          a.goalX = g.x;
+          a.goalY = g.y;
+          a.actionType = g.action;
+          a.stateTimer = 1.6 + Math.random() * 2.8;
+        }
+      }
+    }
+  }
+
+  function triggerFrogLightning(f) {
+    playThunderShrinkSound();
+    cloud.stunTimer = 1.35;
+    cloud.shockFlash = 1.0;
+    cloud.growth = Math.max(-2.2, cloud.growth - 3.0);
+    f.reflectGlow = 1.4;
+
+    const sx = f.x + f.facing * 7;
+    const sy = f.y - f.hopHeight - 65;
+    const ex = cloud.x;
+    const ey = cloud.y + 8;
+    const pts = [{ x: sx, y: sy }];
+    const segs = 8;
+    for (let s = 1; s < segs; s++) {
+      const t = s / segs;
+      pts.push({
+        x: lerp(sx, ex, t) + (Math.random() - 0.5) * 54,
+        y: lerp(sy, ey, t) + (Math.random() - 0.5) * 20
+      });
+    }
+    pts.push({ x: ex, y: ey });
+
+    lightnings.push({ pts, sx, sy, ex, ey, life: 0.48, maxLife: 0.48 });
+  }
+
+  function updateFrogs(dt) {
+    for (let i = 0; i < frogs.length; i++) {
+      const f = frogs[i];
+      if (f.popScale < 1) f.popScale = Math.min(1, f.popScale + dt * 3.2);
+      if (f.arrivalFlash > 0) f.arrivalFlash = Math.max(0, f.arrivalFlash - dt * 1.3);
+      if (f.charge > 0) f.charge = Math.max(0, f.charge - dt * 0.28);
+      if (f.reflectGlow > 0) f.reflectGlow = Math.max(0, f.reflectGlow - dt * 2.4);
+      if (f.umbrellaSpin > 0) f.umbrellaSpin = Math.max(0, f.umbrellaSpin - dt * 2.2);
+
+      if (f.jumpT < 1) {
+        f.jumpT = Math.min(1, f.jumpT + dt * 1.55);
+        f.x = lerp(f.startX, f.jumpTargetX, f.jumpT);
+        f.y = lerp(f.startY, f.jumpTargetY, f.jumpT);
+        f.hopHeight = Math.sin(f.jumpT * Math.PI) * 44;
+        if (f.jumpT >= 1) {
+          f.hopHeight = 0;
+          f.waitTimer = 1.0 + Math.random() * 1.8;
+          splashes.push({ x: f.x, y: f.y, r: 4, maxR: 22, alpha: 0.78, color: '#fff3a1' });
+        }
+      } else {
+        f.waitTimer -= dt;
+        if (f.waitTimer <= 0) {
+          f.startX = f.x;
+          f.startY = f.y;
+          if (puddles.length > 0 && Math.random() < 0.78) {
+            const p = puddles[Math.floor(Math.random() * puddles.length)];
+            const d = dist(f.x, f.y, p.x, p.y);
+            if (d < 220 && d > 15) {
+              f.jumpTargetX = clamp(p.x + (Math.random() - 0.5) * 24, 130, W - 130);
+              f.jumpTargetY = clamp(p.y + (Math.random() - 0.5) * 12, HORIZON_Y + 48, GROUND_BOTTOM - 32);
+            } else {
+              const ang = Math.atan2(p.y - f.y, p.x - f.x);
+              f.jumpTargetX = clamp(f.x + Math.cos(ang) * 120, 130, W - 130);
+              f.jumpTargetY = clamp(f.y + Math.sin(ang) * 78, HORIZON_Y + 48, GROUND_BOTTOM - 32);
+            }
+          } else {
+            f.jumpTargetX = clamp(f.x + (Math.random() - 0.5) * 165, 130, W - 130);
+            f.jumpTargetY = clamp(f.y + (Math.random() - 0.5) * 105, HORIZON_Y + 48, GROUND_BOTTOM - 32);
+          }
+          f.facing = f.jumpTargetX >= f.x ? 1 : -1;
+          f.jumpT = 0;
+          if (Math.random() < 0.35) playCroakSound();
+        }
+      }
+    }
+  }
+
+  // =========================================================
+  // Rendering Pipeline (Zero text, vibrant picture-book visuals)
+  // =========================================================
+  const SKY_TOP_KEYS = [
+    [126, 198, 255], // 0.00 Morning
+    [68,  172, 252], // 0.25 Midday
+    [228, 98,  84],  // 0.50 Vivid Sunset Evening
+    [18,  26,  66]   // 0.75 Deep Starry Night
+  ];
+  const SKY_BOT_KEYS = [
+    [255, 226, 196],
+    [184, 236, 255],
+    [255, 178, 96],
+    [44,  54,  110]
+  ];
+  const GRASS_TOP_KEYS = [
+    [126, 212, 108],
+    [110, 208, 92],
+    [168, 166, 78],
+    [44,  84,  72]
+  ];
+  const GRASS_BOT_KEYS = [
+    [88,  178, 78],
+    [76,  176, 68],
+    [118, 128, 60],
+    [28,  60,  52]
+  ];
+
+  function sampleCyclePalette(keys, dayProg) {
+    const scaled = dayProg * 4;
+    const idx = Math.floor(scaled) % 4;
+    const next = (idx + 1) % 4;
+    const localT = scaled - Math.floor(scaled);
+    const smoothT = (1 - Math.cos(localT * Math.PI)) * 0.5;
+    return lerpColor(keys[idx], keys[next], smoothT);
+  }
+
+  function getLanternGlowAmount(dayProg) {
+    // Lanterns begin lighting up warmly during Evening (0.54+) and shine brightly all Night!
+    if (dayProg >= 0.54 && dayProg < 0.72) {
+      return (dayProg - 0.54) / 0.18;
+    }
+    if (dayProg >= 0.72 && dayProg < 0.94) {
+      return 1.0;
+    }
+    if (dayProg >= 0.94) {
+      return 1.0 - (dayProg - 0.94) / 0.06;
+    }
+    return 0;
+  }
+
+  function getNightStarAmount(dayProg) {
+    if (dayProg >= 0.64 && dayProg < 0.76) {
+      return (dayProg - 0.64) / 0.12;
+    }
+    if (dayProg >= 0.76 && dayProg < 0.94) {
+      return 1.0;
+    }
+    if (dayProg >= 0.94) {
+      return 1.0 - (dayProg - 0.94) / 0.06;
+    }
+    return 0;
+  }
+
+  function getLanternPos(ln) {
+    const tA = trees[ln.treeA];
+    const tB = trees[ln.treeB];
+    const ax = tA.x;
+    const ay = tA.y - 42 * tA.scale;
+    const bx = tB.x;
+    const by = tB.y - 42 * tB.scale;
+    const x = lerp(ax, bx, ln.ratio) + Math.sin(globalClock * 2.2 + ln.phase) * 2.5;
+    const sagOffset = Math.sin(ln.ratio * Math.PI) * ln.sag;
+    const y = lerp(ay, by, ln.ratio) + sagOffset;
+    return { x, y, ax, ay, bx, by };
+  }
+
+  function drawSkyAndCelestials(dayProg, starAmt) {
+    const skyGrad = ctx.createLinearGradient(0, 0, 0, HORIZON_Y + 25);
+    skyGrad.addColorStop(0, sampleCyclePalette(SKY_TOP_KEYS, dayProg));
+    skyGrad.addColorStop(1, sampleCyclePalette(SKY_BOT_KEYS, dayProg));
+    ctx.fillStyle = skyGrad;
+    ctx.fillRect(0, 0, W, HORIZON_Y + 25);
+
+    if (starAmt > 0.05) {
+      ctx.save();
+      stars.forEach(st => {
+        const twinkle = 0.55 + 0.45 * Math.sin(globalClock * 3.2 + st.phase);
+        ctx.fillStyle = `rgba(255, 252, 220, ${starAmt * twinkle})`;
+        ctx.beginPath();
+        ctx.arc(st.rx * W, st.y, st.r, 0, Math.PI * 2);
+        ctx.fill();
+      });
+      ctx.restore();
+    }
+
+    // Sun across Morning -> Midday -> Sunset Evening
+    if (dayProg < 0.73) {
+      const sunT = dayProg / 0.71;
+      const sunX = lerp(W * 0.12, W * 0.88, sunT);
+      const sunY = HORIZON_Y - Math.sin(clamp(sunT, 0, 1) * Math.PI) * 150 + 10;
+      const isSunset = dayProg > 0.46;
+      const sunGlow = ctx.createRadialGradient(sunX, sunY, 10, sunX, sunY, 72);
+      sunGlow.addColorStop(0, isSunset ? 'rgba(255,205,115,0.95)' : 'rgba(255,250,190,0.95)');
+      sunGlow.addColorStop(0.5, isSunset ? 'rgba(255,130,75,0.45)' : 'rgba(255,240,150,0.35)');
+      sunGlow.addColorStop(1, 'rgba(255,200,100,0)');
+      ctx.fillStyle = sunGlow;
+      ctx.beginPath();
+      ctx.arc(sunX, sunY, 72, 0, Math.PI * 2);
+      ctx.fill();
+
+      ctx.fillStyle = isSunset ? '#ff8842' : '#ffe97d';
+      ctx.beginPath();
+      ctx.arc(sunX, sunY, 26, 0, Math.PI * 2);
+      ctx.fill();
+    }
+
+    // Crescent Moon in Evening -> Night
+    if (starAmt > 0.08) {
+      const moonProg = dayProg >= 0.64 ? (dayProg - 0.64) / 0.38 : 1;
+      const moonX = lerp(W * 0.18, W * 0.82, clamp(moonProg, 0, 1));
+      const moonY = HORIZON_Y - 72 - Math.sin(clamp(moonProg, 0, 1) * Math.PI) * 84;
+      ctx.save();
+      ctx.globalAlpha = starAmt;
+      const mGlow = ctx.createRadialGradient(moonX, moonY, 8, moonX, moonY, 56);
+      mGlow.addColorStop(0, 'rgba(255,248,195,0.65)');
+      mGlow.addColorStop(1, 'rgba(255,248,195,0)');
+      ctx.fillStyle = mGlow;
+      ctx.beginPath();
+      ctx.arc(moonX, moonY, 56, 0, Math.PI * 2);
+      ctx.fill();
+
+      ctx.fillStyle = '#fff4b2';
+      ctx.beginPath();
+      ctx.arc(moonX, moonY, 22, 0.25 * Math.PI, 1.45 * Math.PI, false);
+      ctx.quadraticCurveTo(moonX - 4, moonY - 2, moonX + 22 * Math.cos(0.25 * Math.PI), moonY + 22 * Math.sin(0.25 * Math.PI));
+      ctx.fill();
+      ctx.restore();
+    }
+
+    bgClouds.forEach(bc => {
+      const cx = bc.rx * W;
+      const cy = bc.y;
+      const s = bc.scale;
+      ctx.fillStyle = starAmt > 0.5
+        ? 'rgba(110, 130, 180, 0.28)'
+        : dayProg > 0.46 && dayProg < 0.74
+          ? 'rgba(255, 205, 178, 0.68)'
+          : 'rgba(255, 255, 255, 0.72)';
+      ctx.beginPath();
+      ctx.arc(cx, cy, 22 * s, 0, Math.PI * 2);
+      ctx.arc(cx + 20 * s, cy - 5 * s, 26 * s, 0, Math.PI * 2);
+      ctx.arc(cx + 42 * s, cy + 2 * s, 19 * s, 0, Math.PI * 2);
+      ctx.arc(cx - 18 * s, cy + 4 * s, 16 * s, 0, Math.PI * 2);
+      ctx.fill();
+    });
+  }
+
+  function drawParkGround(dayProg, lanternGlow, starAmt) {
+    ctx.fillStyle = starAmt > 0.5 ? '#264b43' : (dayProg > 0.48 && dayProg < 0.75 ? '#8ca050' : '#6cc267');
+    ctx.beginPath();
+    ctx.moveTo(0, HORIZON_Y + 20);
+    ctx.quadraticCurveTo(W * 0.25, HORIZON_Y - 26, W * 0.52, HORIZON_Y + 8);
+    ctx.quadraticCurveTo(W * 0.78, HORIZON_Y - 22, W, HORIZON_Y + 14);
+    ctx.lineTo(W, HORIZON_Y + 40);
+    ctx.lineTo(0, HORIZON_Y + 40);
+    ctx.closePath();
+    ctx.fill();
+
+    const lawnGrad = ctx.createLinearGradient(0, HORIZON_Y, 0, GROUND_BOTTOM);
+    lawnGrad.addColorStop(0, sampleCyclePalette(GRASS_TOP_KEYS, dayProg));
+    lawnGrad.addColorStop(1, sampleCyclePalette(GRASS_BOT_KEYS, dayProg));
+    ctx.fillStyle = lawnGrad;
+    ctx.fillRect(0, HORIZON_Y, W, GROUND_BOTTOM - HORIZON_Y);
+
+    // Sandy curved path
+    ctx.strokeStyle = starAmt > 0.5 ? 'rgba(95, 102, 92, 0.44)' : 'rgba(238, 220, 178, 0.60)';
+    ctx.lineWidth = 42;
+    ctx.lineCap = 'round';
+    ctx.beginPath();
+    ctx.moveTo(40, 295);
+    ctx.bezierCurveTo(W * 0.32, 340, W * 0.35, 498, W * 0.52, 468);
+    ctx.bezierCurveTo(W * 0.70, 438, W * 0.75, 315, W - 40, 305);
+    ctx.stroke();
+
+    // Warm lantern light pools on the grass during late evening & night
+    if (lanternGlow > 0.05) {
+      lanterns.forEach(ln => {
+        const pos = getLanternPos(ln);
+        const gx = pos.x;
+        const gy = clamp(pos.y + 92, HORIZON_Y + 20, GROUND_BOTTOM - 10);
+        const g = ctx.createRadialGradient(gx, gy, 6, gx, gy, 102);
+        g.addColorStop(0, `rgba(255, 200, 95, ${0.36 * lanternGlow})`);
+        g.addColorStop(1, 'rgba(255, 175, 65, 0)');
+        ctx.fillStyle = g;
+        ctx.beginPath();
+        ctx.ellipse(gx, gy, 102, 50, 0, 0, Math.PI * 2);
+        ctx.fill();
+      });
+    }
+  }
+
+  // (2) Draw Natural Small Grass Puddles BEFORE Blankets, and never on top of Mats!
+  function drawPuddles(lanternGlow, starAmt) {
+    puddles.forEach(p => {
+      ctx.save();
+      ctx.translate(p.x, p.y);
+
+      const waterFill = starAmt > 0.5
+        ? 'rgba(72, 138, 198, 0.56)'
+        : 'rgba(112, 198, 246, 0.54)';
+      const rimStroke = starAmt > 0.5
+        ? 'rgba(155, 210, 255, 0.35)'
+        : 'rgba(240, 252, 255, 0.55)';
+
+      // Draw multi-droplet organic puddle cluster
+      ctx.fillStyle = waterFill;
+      p.lobes.forEach(lb => {
+        ctx.beginPath();
+        ctx.ellipse(
+          lb.ox * p.rx,
+          lb.oy * p.ry,
+          p.rx * lb.rScale,
+          p.ry * lb.rScale,
+          0, 0, Math.PI * 2
+        );
+        ctx.fill();
+      });
+
+      // Soft thin rim highlight on main lobe
+      ctx.strokeStyle = rimStroke;
+      ctx.lineWidth = 1.3;
+      ctx.beginPath();
+      ctx.ellipse(0, 0, p.rx * 0.78, p.ry * 0.78, 0, 0, Math.PI * 2);
+      ctx.stroke();
+
+      // Tiny sky/lantern glint
+      ctx.fillStyle = lanternGlow > 0.4
+        ? 'rgba(255, 224, 138, 0.42)'
+        : 'rgba(255, 255, 255, 0.48)';
+      ctx.beginPath();
+      ctx.ellipse(-p.rx * 0.24, -p.ry * 0.22, p.rx * 0.26, p.ry * 0.18, -0.2, 0, Math.PI * 2);
+      ctx.fill();
+
+      // Subtle ripple ring when rain hits
+      if (p.ripple > 0) {
+        const rr = 1 - p.ripple;
+        ctx.strokeStyle = `rgba(255, 255, 255, ${p.ripple * 0.7})`;
+        ctx.lineWidth = 1.4;
+        ctx.beginPath();
+        ctx.ellipse(0, 0, p.rx * (0.28 + rr * 0.65), p.ry * (0.28 + rr * 0.65), 0, 0, Math.PI * 2);
+        ctx.stroke();
+      }
+      ctx.restore();
+    });
+  }
+
+  function drawBlankets() {
+    blankets.forEach(b => {
+      ctx.save();
+      ctx.translate(b.x, b.y);
+      ctx.fillStyle = 'rgba(0,0,0,0.14)';
+      ctx.beginPath();
+      ctx.roundRect(-b.w / 2 + 3, -b.h / 2 + 4, b.w, b.h, 8);
+      ctx.fill();
+
+      ctx.fillStyle = b.color2;
+      ctx.beginPath();
+      ctx.roundRect(-b.w / 2, -b.h / 2, b.w, b.h, 8);
+      ctx.fill();
+      ctx.clip();
+
+      ctx.fillStyle = b.color1;
+      const cellW = b.w / 6;
+      const cellH = b.h / 4;
+      for (let r = 0; r < 4; r++) {
+        for (let c = 0; c < 6; c++) {
+          if ((r + c) % 2 === 0) {
+            ctx.fillRect(-b.w / 2 + c * cellW, -b.h / 2 + r * cellH, cellW, cellH);
+          }
+        }
+      }
+      ctx.restore();
+    });
+  }
+
+  function drawCloudShadow() {
+    const shadow = getShadowPos();
+    const s = getCloudScale();
+    const hasTarget = cloud.mood === 'warn' || animals.some(a => a.state !== 'flee' && dist(shadow.x, shadow.y, a.x, a.y) < 54 * s);
+
+    ctx.save();
+    ctx.translate(shadow.x, shadow.y);
+    ctx.fillStyle = cloud.mood === 'warn'
+      ? 'rgba(135, 105, 18, 0.28)'
+      : hasTarget
+        ? 'rgba(25, 48, 78, 0.30)'
+        : 'rgba(25, 45, 70, 0.18)';
+    ctx.beginPath();
+    ctx.ellipse(0, 0, 46 * s, 20 * s, 0, 0, Math.PI * 2);
+    ctx.fill();
+
+    if (hasTarget && cloud.stunTimer <= 0) {
+      ctx.strokeStyle = cloud.mood === 'warn' ? 'rgba(255, 230, 80, 0.78)' : 'rgba(210, 242, 255, 0.62)';
+      ctx.lineWidth = 2.2;
+      ctx.setLineDash([7, 7]);
+      ctx.lineDashOffset = -globalClock * 24;
+      ctx.beginPath();
+      ctx.ellipse(0, 0, 44 * s, 19 * s, 0, 0, Math.PI * 2);
+      ctx.stroke();
+    }
+    ctx.restore();
+  }
+
+  function drawFlower(f) {
+    const sway = Math.sin(globalClock * 2.6 + f.phase) * 3.5;
+    const pop = 1 + Math.sin(f.bounce * Math.PI) * 0.35;
+    ctx.save();
+    ctx.translate(f.x, f.y);
+
+    ctx.strokeStyle = '#3d9942';
+    ctx.lineWidth = 2.2;
+    ctx.beginPath();
+    ctx.moveTo(0, 4);
+    ctx.quadraticCurveTo(sway * 0.5, -4, sway, -10);
+    ctx.stroke();
+
+    ctx.translate(sway, -11);
+    ctx.scale(pop, pop);
+    ctx.fillStyle = f.color;
+    for (let k = 0; k < 5; k++) {
+      const a = (k / 5) * Math.PI * 2 + globalClock * 0.25;
+      ctx.beginPath();
+      ctx.arc(Math.cos(a) * f.size * 0.58, Math.sin(a) * f.size * 0.58, f.size * 0.45, 0, Math.PI * 2);
+      ctx.fill();
+    }
+    ctx.fillStyle = '#ffe055';
+    ctx.beginPath();
+    ctx.arc(0, 0, f.size * 0.38, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.restore();
+  }
+
+  function drawTree(t) {
+    const sway = Math.sin(globalClock * 1.6 + t.swayPhase) * 4;
+    const s = t.scale;
+    ctx.save();
+    ctx.translate(t.x, t.y);
+
+    ctx.fillStyle = 'rgba(0,0,0,0.16)';
+    ctx.beginPath();
+    ctx.ellipse(0, 6, 32 * s, 12 * s, 0, 0, Math.PI * 2);
+    ctx.fill();
+
+    ctx.fillStyle = '#8b5a3c';
+    ctx.beginPath();
+    ctx.roundRect(-9 * s, -42 * s, 18 * s, 48 * s, 5);
+    ctx.fill();
+
+    const greens = [
+      ['#46a852', '#5ec468'],
+      ['#38945e', '#4eb076'],
+      ['#5ca844', '#76c45a']
+    ][t.hue % 3];
+
+    if (t.type === 'pine') {
+      for (let layer = 0; layer < 3; layer++) {
+        const ly = -34 * s - layer * 22 * s;
+        const lw = (38 - layer * 8) * s;
+        ctx.fillStyle = layer % 2 === 0 ? greens[0] : greens[1];
+        ctx.beginPath();
+        ctx.moveTo(sway * (0.4 + layer * 0.3), ly - 32 * s);
+        ctx.lineTo(-lw + sway * 0.3, ly);
+        ctx.lineTo(lw + sway * 0.3, ly);
+        ctx.closePath();
+        ctx.fill();
+      }
+    } else {
+      ctx.fillStyle = greens[0];
+      ctx.beginPath();
+      ctx.arc(-18 * s + sway * 0.6, -54 * s, 24 * s, 0, Math.PI * 2);
+      ctx.arc(18 * s + sway * 0.6, -54 * s, 24 * s, 0, Math.PI * 2);
+      ctx.arc(sway, -72 * s, 28 * s, 0, Math.PI * 2);
+      ctx.fill();
+
+      ctx.fillStyle = greens[1];
+      ctx.beginPath();
+      ctx.arc(-6 * s + sway * 0.8, -66 * s, 21 * s, 0, Math.PI * 2);
+      ctx.arc(12 * s + sway * 0.8, -58 * s, 17 * s, 0, Math.PI * 2);
+      ctx.fill();
+    }
+    ctx.restore();
+  }
+
+  function drawLanternGarlands(lanternGlow) {
+    const drawnPairs = new Set();
+    lanterns.forEach(ln => {
+      const key = `${ln.treeA}-${ln.treeB}`;
+      const pos = getLanternPos(ln);
+      if (!drawnPairs.has(key)) {
+        drawnPairs.add(key);
+        ctx.strokeStyle = 'rgba(70, 52, 38, 0.68)';
+        ctx.lineWidth = 1.8;
+        ctx.beginPath();
+        ctx.moveTo(pos.ax, pos.ay);
+        ctx.quadraticCurveTo((pos.ax + pos.bx) * 0.5, (pos.ay + pos.by) * 0.5 + ln.sag * 1.35, pos.bx, pos.by);
+        ctx.stroke();
+      }
+    });
+
+    const bodyColors = [
+      ['#ff5e57', '#ffb347'],
+      ['#ffd32a', '#fff6a3'],
+      ['#ff7eb3', '#ffc4d9']
+    ];
+    lanterns.forEach(ln => {
+      const pos = getLanternPos(ln);
+      const cols = bodyColors[ln.colorType % 3];
+      ctx.save();
+      ctx.translate(pos.x, pos.y);
+      ctx.rotate(Math.sin(globalClock * 2.2 + ln.phase) * 0.09);
+
+      if (lanternGlow > 0.03) {
+        const pulse = 0.88 + 0.12 * Math.sin(globalClock * 5 + ln.phase);
+        const halo = ctx.createRadialGradient(0, 11, 3, 0, 11, 52 * pulse);
+        halo.addColorStop(0, `rgba(255, 235, 140, ${0.92 * lanternGlow})`);
+        halo.addColorStop(0.5, `rgba(255, 165, 65, ${0.46 * lanternGlow})`);
+        halo.addColorStop(1, 'rgba(255, 140, 50, 0)');
+        ctx.fillStyle = halo;
+        ctx.beginPath();
+        ctx.arc(0, 11, 52 * pulse, 0, Math.PI * 2);
+        ctx.fill();
+      }
+
+      ctx.fillStyle = lanternGlow > 0.3 ? cols[1] : cols[0];
+      ctx.beginPath();
+      ctx.ellipse(0, 11, 10.5, 13.5, 0, 0, Math.PI * 2);
+      ctx.fill();
+
+      ctx.strokeStyle = cols[0];
+      ctx.lineWidth = 1.3;
+      ctx.beginPath();
+      ctx.moveTo(-9, 6.5); ctx.lineTo(9, 6.5);
+      ctx.moveTo(-9, 15.5); ctx.lineTo(9, 15.5);
+      ctx.stroke();
+
+      ctx.fillStyle = '#3d2c22';
+      ctx.fillRect(-5.5, -3, 11, 3);
+      ctx.fillRect(-4.5, 23, 9, 2.5);
+      ctx.restore();
+    });
+  }
+
+  function drawHouse(h, lanternGlow) {
+    const pop = 1 + Math.sin(h.bounce * Math.PI) * 0.09;
+    ctx.save();
+    ctx.translate(h.x, h.y);
+    ctx.scale(pop, 2 - pop);
+
+    ctx.fillStyle = 'rgba(0,0,0,0.18)';
+    ctx.beginPath();
+    ctx.ellipse(0, 30, 48, 15, 0, 0, Math.PI * 2);
+    ctx.fill();
+
+    ctx.fillStyle = '#b5654d';
+    const chimX = h.side === 'left' ? -22 : 10;
+    ctx.fillRect(chimX, -54, 13, 24);
+
+    ctx.fillStyle = h.wallColor;
+    ctx.strokeStyle = '#d8c8b4';
+    ctx.lineWidth = 2;
+    ctx.beginPath();
+    ctx.roundRect(-36, -18, 72, 48, 6);
+    ctx.fill();
+    ctx.stroke();
+
+    ctx.fillStyle = h.roofColor;
+    ctx.beginPath();
+    ctx.moveTo(-45, -15);
+    ctx.lineTo(0, -52);
+    ctx.lineTo(45, -15);
+    ctx.closePath();
+    ctx.fill();
+
+    const winX = h.side === 'left' ? -15 : 15;
+    if (lanternGlow > 0.25) {
+      const wg = ctx.createRadialGradient(winX, 2, 2, winX, 2, 22);
+      wg.addColorStop(0, `rgba(255, 225, 110, ${0.7 * lanternGlow})`);
+      wg.addColorStop(1, 'rgba(255, 200, 80, 0)');
+      ctx.fillStyle = wg;
+      ctx.beginPath();
+      ctx.arc(winX, 2, 22, 0, Math.PI * 2);
+      ctx.fill();
+    }
+    ctx.fillStyle = lanternGlow > 0.25 ? '#ffe47a' : '#9ad6f5';
+    ctx.beginPath();
+    ctx.arc(winX, 2, 9, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.strokeStyle = '#8b5e3c';
+    ctx.lineWidth = 2;
+    ctx.stroke();
+
+    const doorX = h.side === 'left' ? 12 : -26;
+    ctx.fillStyle = '#2d1e14';
+    ctx.beginPath();
+    ctx.roundRect(doorX, -2, 16, 32, [6, 6, 0, 0]);
+    ctx.fill();
+
+    const leafW = 16 * (1 - h.doorOpen * 0.72);
+    ctx.fillStyle = '#9c6239';
+    ctx.beginPath();
+    ctx.roundRect(doorX, -2, leafW, 32, [6, 6, 0, 0]);
+    ctx.fill();
+
+    ctx.restore();
+  }
+
+  function drawProp(p) {
+    const pop = 1 + Math.sin(p.bounce * Math.PI) * 0.28;
+    ctx.save();
+    ctx.translate(p.x, p.y);
+    ctx.scale(pop, pop);
+
+    ctx.fillStyle = 'rgba(0,0,0,0.15)';
+    ctx.beginPath();
+    ctx.ellipse(0, 6, 10, 4.5, 0, 0, Math.PI * 2);
+    ctx.fill();
+
+    switch (p.kind) {
+      case 'basket':
+        ctx.fillStyle = '#c98a4b';
+        ctx.beginPath();
+        ctx.roundRect(-14, -7, 28, 16, 4);
+        ctx.fill();
+        ctx.strokeStyle = '#9c632c';
+        ctx.lineWidth = 2.5;
+        ctx.beginPath();
+        ctx.arc(0, -7, 11, Math.PI, 0);
+        ctx.stroke();
+        break;
+      case 'onigiri':
+        ctx.fillStyle = '#ffffff';
+        ctx.beginPath();
+        ctx.moveTo(0, -9);
+        ctx.quadraticCurveTo(10, 5, 7, 7);
+        ctx.lineTo(-7, 7);
+        ctx.quadraticCurveTo(-10, 5, 0, -9);
+        ctx.fill();
+        ctx.fillStyle = '#263329';
+        ctx.fillRect(-4, 1, 8, 6);
+        break;
+      case 'sandwich':
+        ctx.fillStyle = '#f7e1b5';
+        ctx.beginPath();
+        ctx.moveTo(-9, 5); ctx.lineTo(0, -7); ctx.lineTo(9, 5);
+        ctx.closePath();
+        ctx.fill();
+        ctx.strokeStyle = '#ff6b6b';
+        ctx.lineWidth = 2;
+        ctx.beginPath();
+        ctx.moveTo(-6, 3); ctx.lineTo(6, 3);
+        ctx.stroke();
+        break;
+      case 'apple':
+        ctx.fillStyle = '#ff4d4d';
+        ctx.beginPath();
+        ctx.arc(0, 0, 6.5, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.fillStyle = '#56bf49';
+        ctx.beginPath();
+        ctx.ellipse(3, -7, 3.5, 2, -0.4, 0, Math.PI * 2);
+        ctx.fill();
+        break;
+      case 'banana':
+        ctx.strokeStyle = '#ffd93d';
+        ctx.lineWidth = 4.5;
+        ctx.lineCap = 'round';
+        ctx.beginPath();
+        ctx.arc(0, -4, 8, 0.25 * Math.PI, 0.85 * Math.PI);
+        ctx.stroke();
+        break;
+      case 'cake':
+        ctx.fillStyle = '#fff5e6';
+        ctx.fillRect(-7, -3, 14, 9);
+        ctx.fillStyle = '#ff8fab';
+        ctx.fillRect(-7, -5, 14, 3);
+        ctx.fillStyle = '#ff385c';
+        ctx.beginPath();
+        ctx.arc(0, -7, 3, 0, Math.PI * 2);
+        ctx.fill();
+        break;
+      case 'watermelon':
+        ctx.fillStyle = '#43a047';
+        ctx.beginPath();
+        ctx.arc(0, -2, 10, 0, Math.PI);
+        ctx.fill();
+        ctx.fillStyle = '#ff5252';
+        ctx.beginPath();
+        ctx.arc(0, -2, 7.5, 0, Math.PI);
+        ctx.fill();
+        break;
+      case 'donut':
+        ctx.strokeStyle = '#f08c99';
+        ctx.lineWidth = 4.5;
+        ctx.beginPath();
+        ctx.arc(0, 0, 5.5, 0, Math.PI * 2);
+        ctx.stroke();
+        break;
+      case 'juice':
+        ctx.fillStyle = '#ffa726';
+        ctx.fillRect(-4.5, -6, 9, 12);
+        ctx.strokeStyle = '#ff5252';
+        ctx.lineWidth = 2;
+        ctx.beginPath();
+        ctx.moveTo(1, -6); ctx.lineTo(4, -12);
+        ctx.stroke();
+        break;
+      case 'ball_red':
+      case 'ball_blue':
+        ctx.rotate(p.rot);
+        ctx.fillStyle = p.kind === 'ball_red' ? '#ff5e6c' : '#4dabf7';
+        ctx.beginPath();
+        ctx.arc(0, -4, 11, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.fillStyle = '#ffe066';
+        ctx.beginPath();
+        ctx.arc(0, -4, 11, -0.5, 0.7);
+        ctx.lineTo(0, -4);
+        ctx.fill();
+        break;
+      case 'frisbee':
+        ctx.fillStyle = '#38d9a9';
+        ctx.beginPath();
+        ctx.ellipse(0, 1, 12, 5.5, 0, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.strokeStyle = '#ffffff';
+        ctx.lineWidth = 1.5;
+        ctx.beginPath();
+        ctx.ellipse(0, 1, 7, 3, 0, 0, Math.PI * 2);
+        ctx.stroke();
+        break;
+      case 'blocks':
+        ctx.fillStyle = '#ff6b6b';
+        ctx.fillRect(-10, -4, 9, 9);
+        ctx.fillStyle = '#4dabf7';
+        ctx.fillRect(0, -4, 9, 9);
+        ctx.fillStyle = '#ffd43b';
+        ctx.beginPath();
+        ctx.moveTo(-6, -4); ctx.lineTo(0, -13); ctx.lineTo(6, -4);
+        ctx.closePath();
+        ctx.fill();
+        break;
+      case 'balloon_pink':
+      case 'balloon_yel': {
+        const bx = Math.sin(globalClock * 2.4 + p.x) * 5;
+        ctx.strokeStyle = '#dddddd';
+        ctx.lineWidth = 1.5;
+        ctx.beginPath();
+        ctx.moveTo(0, 4);
+        ctx.quadraticCurveTo(bx * 0.5, -14, bx, -28);
+        ctx.stroke();
+        ctx.fillStyle = p.kind === 'balloon_pink' ? '#ff7eb9' : '#ffd43b';
+        ctx.beginPath();
+        ctx.ellipse(bx, -36, 10, 12.5, 0, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.fillStyle = 'rgba(255,255,255,0.5)';
+        ctx.beginPath();
+        ctx.arc(bx - 3, -40, 3, 0, Math.PI * 2);
+        ctx.fill();
+        break;
+      }
+    }
+    ctx.restore();
+  }
+
+  // =========================================================
+  // Animal Rendering
+  // =========================================================
+  const SPECIES_STYLE = {
+    rabbit:   { body: '#fff6fa', dark: '#cfd8e3', ear: '#ffb8d1', nose: '#ff7597', stroke: '#e8c5d6' },
+    bear:     { body: '#b87b52', dark: '#7c4f31', ear: '#e2ab84', nose: '#3d2314', stroke: '#8c5835' },
+    fox:      { body: '#f58233', dark: '#b3571a', ear: '#fff0e0', nose: '#2d1e18', stroke: '#c7611c' },
+    squirrel: { body: '#d98841', dark: '#965822', ear: '#f7c594', nose: '#3b2314', stroke: '#a86428' },
+    panda:    { body: '#f7f9fc', dark: '#ced7e2', ear: '#2d3138', nose: '#2d3138', stroke: '#cfd6e0' },
+    dog:      { body: '#f2c672', dark: '#b58d43', ear: '#b87a3d', nose: '#36261b', stroke: '#c99e4f' },
+    cat:      { body: '#9bb3c9', dark: '#667b8f', ear: '#ffc2d1', nose: '#ff8da1', stroke: '#768ea3' },
+    sheep:    { body: '#fffdf5', dark: '#cfd4dc', ear: '#6e5a4f', nose: '#4a3b32', stroke: '#dcd6c8' }
+  };
+
+  function hexToRgbArr(hex) {
+    const n = parseInt(hex.slice(1), 16);
+    return [(n >> 16) & 255, (n >> 8) & 255, n & 255];
+  }
+
+  function drawAnimalFaceBadge(species, x, y, r, isWet = false, withOutline = false) {
+    const st = SPECIES_STYLE[species];
+    const mainCol = isWet
+      ? lerpColor(hexToRgbArr(st.body), hexToRgbArr(st.dark), 0.75)
+      : st.body;
+
+    ctx.save();
+    ctx.translate(x, y);
+
+    if (species === 'rabbit') {
+      ctx.fillStyle = mainCol;
+      ctx.beginPath();
+      ctx.ellipse(-r * 0.42, -r * 1.12, r * 0.27, r * 0.66, -0.15, 0, Math.PI * 2);
+      ctx.ellipse(r * 0.42, -r * 1.12, r * 0.27, r * 0.66, 0.15, 0, Math.PI * 2);
+      ctx.fill();
+      if (withOutline) {
+        ctx.strokeStyle = st.stroke;
+        ctx.lineWidth = 1.6;
+        ctx.stroke();
+      }
+      ctx.fillStyle = st.ear;
+      ctx.beginPath();
+      ctx.ellipse(-r * 0.42, -r * 1.10, r * 0.14, r * 0.44, -0.15, 0, Math.PI * 2);
+      ctx.ellipse(r * 0.42, -r * 1.10, r * 0.14, r * 0.44, 0.15, 0, Math.PI * 2);
+      ctx.fill();
+    } else if (species === 'bear' || species === 'panda' || species === 'squirrel') {
+      ctx.fillStyle = species === 'panda' ? st.ear : mainCol;
+      ctx.beginPath();
+      ctx.arc(-r * 0.68, -r * 0.68, r * 0.36, 0, Math.PI * 2);
+      ctx.arc(r * 0.68, -r * 0.68, r * 0.36, 0, Math.PI * 2);
+      ctx.fill();
+    } else if (species === 'fox' || species === 'cat') {
+      ctx.fillStyle = mainCol;
+      ctx.beginPath();
+      ctx.moveTo(-r * 0.85, -r * 0.25); ctx.lineTo(-r * 0.75, -r * 1.12); ctx.lineTo(-r * 0.2, -r * 0.75);
+      ctx.moveTo(r * 0.85, -r * 0.25);  ctx.lineTo(r * 0.75, -r * 1.12);  ctx.lineTo(r * 0.2, -r * 0.75);
+      ctx.fill();
+    } else if (species === 'dog') {
+      ctx.fillStyle = st.ear;
+      ctx.beginPath();
+      ctx.ellipse(-r * 0.86, -r * 0.1, r * 0.28, r * 0.56, 0.25, 0, Math.PI * 2);
+      ctx.ellipse(r * 0.86, -r * 0.1, r * 0.28, r * 0.56, -0.25, 0, Math.PI * 2);
+      ctx.fill();
+    } else if (species === 'sheep') {
+      ctx.fillStyle = st.ear;
+      ctx.beginPath();
+      ctx.ellipse(-r * 0.92, -r * 0.15, r * 0.32, r * 0.18, -0.3, 0, Math.PI * 2);
+      ctx.ellipse(r * 0.92, -r * 0.15, r * 0.32, r * 0.18, 0.3, 0, Math.PI * 2);
+      ctx.fill();
+    }
+
+    if (species === 'sheep') {
+      ctx.fillStyle = mainCol;
+      for (let k = 0; k < 7; k++) {
+        const a = (k / 7) * Math.PI * 2;
+        ctx.beginPath();
+        ctx.arc(Math.cos(a) * r * 0.65, Math.sin(a) * r * 0.62, r * 0.52, 0, Math.PI * 2);
+        ctx.fill();
+      }
+      ctx.fillStyle = '#fce5cd';
+      ctx.beginPath();
+      ctx.arc(0, r * 0.08, r * 0.68, 0, Math.PI * 2);
+      ctx.fill();
+    } else {
+      ctx.fillStyle = mainCol;
+      ctx.beginPath();
+      ctx.arc(0, 0, r, 0, Math.PI * 2);
+      ctx.fill();
+      if (withOutline) {
+        ctx.strokeStyle = st.stroke;
+        ctx.lineWidth = 1.8;
+        ctx.stroke();
+      }
+    }
+
+    if (species === 'fox') {
+      ctx.fillStyle = '#fff7ed';
+      ctx.beginPath();
+      ctx.ellipse(-r * 0.45, r * 0.32, r * 0.45, r * 0.35, 0, 0, Math.PI * 2);
+      ctx.ellipse(r * 0.45, r * 0.32, r * 0.45, r * 0.35, 0, 0, Math.PI * 2);
+      ctx.fill();
+    }
+
+    if (species === 'panda') {
+      ctx.fillStyle = '#2d3138';
+      ctx.beginPath();
+      ctx.ellipse(-r * 0.36, -r * 0.06, r * 0.25, r * 0.2, -0.2, 0, Math.PI * 2);
+      ctx.ellipse(r * 0.36, -r * 0.06, r * 0.25, r * 0.2, 0.2, 0, Math.PI * 2);
+      ctx.fill();
+    }
+
+    ctx.strokeStyle = species === 'panda' ? '#ffffff' : '#2b211b';
+    ctx.fillStyle = species === 'panda' ? '#ffffff' : '#2b211b';
+    ctx.lineWidth = Math.max(1.7, r * 0.12);
+    if (isWet) {
+      ctx.beginPath();
+      ctx.moveTo(-r * 0.48, -r * 0.16); ctx.lineTo(-r * 0.24, -r * 0.04); ctx.lineTo(-r * 0.48, r * 0.08);
+      ctx.moveTo(r * 0.48, -r * 0.16);  ctx.lineTo(r * 0.24, -r * 0.04);  ctx.lineTo(r * 0.48, r * 0.08);
+      ctx.stroke();
+    } else {
+      ctx.beginPath();
+      ctx.arc(-r * 0.35, -r * 0.06, r * 0.135, 0, Math.PI * 2);
+      ctx.arc(r * 0.35, -r * 0.06, r * 0.135, 0, Math.PI * 2);
+      ctx.fill();
+    }
+
+    ctx.fillStyle = st.nose;
+    ctx.beginPath();
+    ctx.ellipse(0, r * 0.18, r * 0.16, r * 0.12, 0, 0, Math.PI * 2);
+    ctx.fill();
+
+    ctx.fillStyle = 'rgba(255, 120, 145, 0.45)';
+    ctx.beginPath();
+    ctx.arc(-r * 0.56, r * 0.2, r * 0.17, 0, Math.PI * 2);
+    ctx.arc(r * 0.56, r * 0.2, r * 0.17, 0, Math.PI * 2);
+    ctx.fill();
+
+    ctx.restore();
+  }
+
+  function drawAnimal(a) {
+    const st = SPECIES_STYLE[a.species];
+    const bodyCol = lerpColor(hexToRgbArr(st.body), hexToRgbArr(st.dark), a.wetness * 0.8);
+    const shiverX = a.shiverTimer > 0 ? Math.sin(globalClock * 48) * 3 : 0;
+
+    ctx.save();
+    ctx.translate(a.x + shiverX, a.y);
+
+    ctx.fillStyle = 'rgba(0,0,0,0.18)';
+    ctx.beginPath();
+    ctx.ellipse(0, 6, 17, 7, 0, 0, Math.PI * 2);
+    ctx.fill();
+
+    if (a.wetness > 0.25) {
+      ctx.fillStyle = `rgba(115, 200, 255, ${a.wetness * 0.48})`;
+      ctx.beginPath();
+      ctx.ellipse(0, 7, 16 * a.wetness, 6.5 * a.wetness, 0, 0, Math.PI * 2);
+      ctx.fill();
+    }
+
+    ctx.translate(0, -a.hopY);
+    if (a.state === 'slip') {
+      ctx.translate(0, -14);
+      ctx.rotate(a.slipAngle);
+      ctx.translate(0, 14);
+    }
+
+    ctx.save();
+    ctx.scale(a.facing, 1);
+    if (a.species === 'squirrel') {
+      ctx.fillStyle = bodyCol;
+      ctx.beginPath();
+      ctx.arc(-18, -14, 11, 0, Math.PI * 2);
+      ctx.fill();
+    } else if (a.species === 'fox') {
+      ctx.fillStyle = bodyCol;
+      ctx.beginPath();
+      ctx.ellipse(-18, -10, 11, 6, 0.4, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.fillStyle = '#ffffff';
+      ctx.beginPath();
+      ctx.arc(-25, -13, 4.5, 0, Math.PI * 2);
+      ctx.fill();
+    } else if (a.species === 'cat' || a.species === 'dog') {
+      ctx.strokeStyle = bodyCol;
+      ctx.lineWidth = 4.5;
+      ctx.lineCap = 'round';
+      ctx.beginPath();
+      ctx.moveTo(-11, -8);
+      ctx.quadraticCurveTo(-22, -16 + Math.sin(globalClock * 8 + a.walkPhase) * 5, -19, -23);
+      ctx.stroke();
+    } else {
+      ctx.fillStyle = bodyCol;
+      ctx.beginPath();
+      ctx.arc(-14, -8, 5.5, 0, Math.PI * 2);
+      ctx.fill();
+    }
+    ctx.restore();
+
+    ctx.fillStyle = bodyCol;
+    ctx.beginPath();
+    ctx.ellipse(0, -10, 14, 12, 0, 0, Math.PI * 2);
+    ctx.fill();
+
+    ctx.fillStyle = st.dark;
+    const footSwing = Math.sin(a.walkPhase) * 4;
+    if (a.state === 'slip') {
+      ctx.beginPath();
+      ctx.arc(-8, 4, 4.5, 0, Math.PI * 2);
+      ctx.arc(9, 2, 4.5, 0, Math.PI * 2);
+      ctx.fill();
+    } else {
+      ctx.beginPath();
+      ctx.ellipse(-6 + footSwing, 2, 4.5, 3, 0, 0, Math.PI * 2);
+      ctx.ellipse(6 - footSwing, 2, 4.5, 3, 0, 0, Math.PI * 2);
+      ctx.fill();
+    }
+
+    const isDistressed = a.wetness > 0.45 || a.state === 'slip' || a.state === 'flee';
+    drawAnimalFaceBadge(a.species, a.facing * 2, -26, 13.5, isDistressed, false);
+
+    if (a.wetness > 0.2) {
+      ctx.fillStyle = '#7ad3ff';
+      const dropCount = a.state === 'flee' ? 4 : Math.ceil(a.wetness * 3);
+      for (let d = 0; d < dropCount; d++) {
+        const ang = globalClock * 9 + d * 2.1;
+        const dx = (d % 2 === 0 ? -1 : 1) * (15 + (ang % 1) * 9);
+        const dy = -26 + ((globalClock * 24 + d * 7) % 18);
+        ctx.beginPath();
+        ctx.moveTo(dx, dy - 3.5);
+        ctx.arc(dx, dy, 2.6, 0, Math.PI);
+        ctx.closePath();
+        ctx.fill();
+      }
+    }
+
+    if (a.state === 'slip') {
+      for (let s = 0; s < 3; s++) {
+        const ang = globalClock * 8 + (s * Math.PI * 2) / 3;
+        drawTinyStar(Math.cos(ang) * 16, -46 + Math.sin(ang) * 5, 4.5, '#ffe047');
+      }
+    }
+
+    ctx.restore();
+  }
+
+  function drawTinyStar(x, y, r, col) {
+    ctx.fillStyle = col;
+    ctx.beginPath();
+    for (let i = 0; i < 8; i++) {
+      const rad = i % 2 === 0 ? r : r * 0.42;
+      const a = (i / 8) * Math.PI * 2;
+      const px = x + Math.cos(a) * rad;
+      const py = y + Math.sin(a) * rad;
+      if (i === 0) ctx.moveTo(px, py);
+      else ctx.lineTo(px, py);
+    }
+    ctx.closePath();
+    ctx.fill();
+  }
+
+  // =========================================================
+  // (3) Large Umbrella Frog + Prominent Lightning Emblem + Bouncing Light!
+  // =========================================================
+  function drawFrog(f) {
+    ctx.save();
+    ctx.translate(f.x, f.y);
+    ctx.scale(f.popScale, f.popScale);
+
+    // Arrival golden ring when a newly accumulated frog spawns!
+    if (f.arrivalFlash > 0) {
+      ctx.strokeStyle = `rgba(255, 230, 85, ${f.arrivalFlash * 0.85})`;
+      ctx.lineWidth = 3.5;
+      ctx.beginPath();
+      ctx.ellipse(0, 4, 24 + (1 - f.arrivalFlash) * 32, 11 + (1 - f.arrivalFlash) * 14, 0, 0, Math.PI * 2);
+      ctx.stroke();
+    }
+
+    // Larger ground shadow
+    ctx.fillStyle = 'rgba(0,0,0,0.22)';
+    ctx.beginPath();
+    ctx.ellipse(0, 6, 25, 10, 0, 0, Math.PI * 2);
+    ctx.fill();
+
+    ctx.translate(0, -f.hopHeight);
+
+    // Big Frog Hind Legs
+    ctx.fillStyle = '#3da646';
+    ctx.beginPath();
+    ctx.ellipse(-16, -3, 8, 5, -0.4, 0, Math.PI * 2);
+    ctx.ellipse(16, -3, 8, 5, 0.4, 0, Math.PI * 2);
+    ctx.fill();
+
+    // Big Frog Body (~1.6x bigger than before!)
+    ctx.fillStyle = '#4ec458';
+    ctx.strokeStyle = '#2b7a32';
+    ctx.lineWidth = 2;
+    ctx.beginPath();
+    ctx.ellipse(0, -13, 21, 16.5, 0, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.stroke();
+
+    // Cream Belly
+    ctx.fillStyle = '#e4fad0';
+    ctx.beginPath();
+    ctx.ellipse(0, -10, 14, 11, 0, 0, Math.PI * 2);
+    ctx.fill();
+
+    // Big Expressive Frog Eyes
+    ctx.fillStyle = '#4ec458';
+    ctx.beginPath();
+    ctx.arc(-11, -28, 9, 0, Math.PI * 2);
+    ctx.arc(11, -28, 9, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.fillStyle = '#ffffff';
+    ctx.beginPath();
+    ctx.arc(-11, -28, 6.2, 0, Math.PI * 2);
+    ctx.arc(11, -28, 6.2, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.fillStyle = '#1b261c';
+    ctx.beginPath();
+    ctx.arc(-11 + f.facing * 1.5, -28, 3.2, 0, Math.PI * 2);
+    ctx.arc(11 + f.facing * 1.5, -28, 3.2, 0, Math.PI * 2);
+    ctx.fill();
+
+    // Smug happy frog grin
+    ctx.strokeStyle = '#215726';
+    ctx.lineWidth = 2.2;
+    ctx.beginPath();
+    ctx.arc(0, -17, 8, 0.15 * Math.PI, 0.85 * Math.PI);
+    ctx.stroke();
+
+    // Large Thunder-Reflect Umbrella
+    const tilt = Math.sin(globalClock * 4 + f.x) * 0.05;
+    ctx.save();
+    ctx.translate(f.facing * 7, -15);
+    ctx.rotate(tilt);
+
+    // Handle shaft
+    ctx.strokeStyle = '#6e4726';
+    ctx.lineWidth = 3.8;
+    ctx.lineCap = 'round';
+    ctx.beginPath();
+    ctx.moveTo(0, 5);
+    ctx.lineTo(0, -35);
+    ctx.stroke();
+
+    // Glowing Reflective Aura around Umbrella Canopy (pulses visibly & flares on rain hit!)
+    const auraAlpha = 0.20 + 0.12 * Math.sin(globalClock * 5 + f.x) + Math.min(0.65, f.reflectGlow * 0.55 + f.charge * 0.45);
+    const auraR = 46 + f.reflectGlow * 12;
+    const aura = ctx.createRadialGradient(0, -36, 10, 0, -36, auraR);
+    aura.addColorStop(0, `rgba(255, 248, 130, ${auraAlpha})`);
+    aura.addColorStop(0.65, `rgba(255, 210, 40, ${auraAlpha * 0.5})`);
+    aura.addColorStop(1, 'rgba(255, 200, 0, 0)');
+    ctx.fillStyle = aura;
+    ctx.beginPath();
+    ctx.arc(0, -36, auraR, 0, Math.PI * 2);
+    ctx.fill();
+
+    // Metallic Lightning-Rod Spike on top
+    ctx.fillStyle = '#fff380';
+    ctx.strokeStyle = '#d97706';
+    ctx.lineWidth = 1.8;
+    ctx.beginPath();
+    ctx.moveTo(-4.5, -52);
+    ctx.lineTo(0, -68);
+    ctx.lineTo(4.5, -52);
+    ctx.closePath();
+    ctx.fill();
+    ctx.stroke();
+
+    // Glowing ball at rod tip
+    ctx.fillStyle = f.charge > 0.15 || f.reflectGlow > 0.2 ? '#ffffff' : '#ffe047';
+    ctx.beginPath();
+    ctx.arc(0, -68, 3.8 + f.charge * 2.5, 0, Math.PI * 2);
+    ctx.fill();
+
+    // Wide Bright Yellow Umbrella Canopy (radius ~38px -> 76px wide!)
+    const spinWobble = 1 - Math.sin(f.umbrellaSpin * Math.PI) * 0.12;
+    const uw = 38 * spinWobble;
+    ctx.fillStyle = f.reflectGlow > 0.25 ? '#fff9a6' : (f.charge > 0.25 ? '#ffe84d' : '#ffd014');
+    ctx.strokeStyle = '#c96a04';
+    ctx.lineWidth = 2.6;
+    ctx.beginPath();
+    ctx.arc(0, -26, uw, Math.PI, 0, false);
+    ctx.quadraticCurveTo(uw * 0.5, -31, 0, -26);
+    ctx.quadraticCurveTo(-uw * 0.5, -31, -uw, -26);
+    ctx.closePath();
+    ctx.fill();
+    ctx.stroke();
+
+    // High-contrast dark badge circle behind the Lightning Mark so a 5-year-old spots it immediately!
+    ctx.fillStyle = '#2b2118';
+    ctx.beginPath();
+    ctx.arc(0, -43, 12.5, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.strokeStyle = '#fff59d';
+    ctx.lineWidth = 1.8;
+    ctx.stroke();
+
+    // Big Bold Lightning Bolt Mark on the Umbrella!
+    ctx.fillStyle = '#ffee33';
+    ctx.beginPath();
+    ctx.moveTo(3.5, -53);
+    ctx.lineTo(-7.5, -42);
+    ctx.lineTo(-0.5, -42);
+    ctx.lineTo(-4.5, -32);
+    ctx.lineTo(7.5, -44);
+    ctx.lineTo(0.8, -44);
+    ctx.closePath();
+    ctx.fill();
+
+    // Crackling electric arcs dancing across the canopy when charged or hit!
+    if (f.charge > 0.06 || f.reflectGlow > 0.1) {
+      ctx.strokeStyle = '#ffffff';
+      ctx.lineWidth = 2.4;
+      for (let k = 0; k < 5; k++) {
+        const a = globalClock * 20 + k * 1.25;
+        const sx = Math.cos(a) * 30;
+        const sy = -40 + Math.sin(a) * 11;
+        ctx.beginPath();
+        ctx.moveTo(sx, sy);
+        ctx.lineTo(sx + Math.cos(a) * 6, sy - 6);
+        ctx.lineTo(sx + Math.cos(a) * 12, sy - 3);
+        ctx.stroke();
+      }
+    }
+
+    ctx.restore();
+    ctx.restore();
+  }
+
+  // =========================================================
+  // (2) Distinct Rain Curtain Streaks + Raindrops + Bouncing Reflections
+  // =========================================================
+  function drawRainAndLightning() {
+    const scale = getCloudScale();
+    const shadow = getShadowPos();
+
+    // (2) Clear visible Rain Streak Curtain directly under the cloud while raining!
+    if (cloud.rainIntensity > 0.02) {
+      ctx.save();
+      const topY = cloud.y + 16 * scale;
+      const botY = shadow.y;
+      const halfW = 36 * scale;
+
+      // Soft translucent rain shaft glow connecting cloud to wet ground
+      const shaftGrad = ctx.createLinearGradient(0, topY, 0, botY);
+      shaftGrad.addColorStop(0, `rgba(175, 230, 255, ${0.26 * cloud.rainIntensity})`);
+      shaftGrad.addColorStop(0.85, `rgba(175, 230, 255, ${0.15 * cloud.rainIntensity})`);
+      shaftGrad.addColorStop(1, 'rgba(175, 230, 255, 0)');
+      ctx.fillStyle = shaftGrad;
+      ctx.beginPath();
+      ctx.moveTo(cloud.x - halfW * 0.92, topY);
+      ctx.lineTo(cloud.x + halfW * 0.92, topY);
+      ctx.lineTo(shadow.x + halfW * 1.05, botY);
+      ctx.lineTo(shadow.x - halfW * 1.05, botY);
+      ctx.closePath();
+      ctx.fill();
+
+      // Animated crisp rain streaks running top-to-bottom inside the rain shaft
+      const spanH = Math.max(40, botY - topY);
+      ctx.lineCap = 'round';
+      rainCurtainLines.forEach((line, idx) => {
+        const xTop = cloud.x + line.normX * halfW;
+        const xBot = shadow.x + line.normX * halfW - 6;
+
+        // Draw 2 staggered streaks per column for dense continuous shower lines
+        for (let pass = 0; pass < 2; pass++) {
+          const t0 = (line.phase + pass * 0.5) % 1;
+          const t1 = Math.min(1, t0 + line.lenRatio);
+          const sx = lerp(xTop, xBot, t0);
+          const sy = lerp(topY, botY, t0);
+          const ex = lerp(xTop, xBot, t1);
+          const ey = lerp(topY, botY, t1);
+
+          ctx.strokeStyle = idx % 2 === 0
+            ? `rgba(225, 248, 255, ${0.78 * cloud.rainIntensity})`
+            : `rgba(145, 218, 255, ${0.68 * cloud.rainIntensity})`;
+          ctx.lineWidth = idx % 3 === 0 ? 3.0 : 2.2;
+          ctx.beginPath();
+          ctx.moveTo(sx, sy);
+          ctx.lineTo(ex, ey);
+          ctx.stroke();
+        }
+      });
+      ctx.restore();
+    }
+
+    // Individual physical raindrops (thick bright streak + teardrop bead at tip)
+    for (let i = 0; i < raindrops.length; i++) {
+      const r = raindrops[i];
+      ctx.strokeStyle = 'rgba(215, 245, 255, 0.94)';
+      ctx.lineWidth = r.thick;
+      ctx.lineCap = 'round';
+      ctx.beginPath();
+      ctx.moveTo(r.x, r.y);
+      ctx.lineTo(r.x + 2.2, r.y - r.len);
+      ctx.stroke();
+
+      ctx.fillStyle = '#ffffff';
+      ctx.beginPath();
+      ctx.arc(r.x, r.y, r.thick * 0.58, 0, Math.PI * 2);
+      ctx.fill();
+    }
+
+    // Ground water splash rings
+    splashes.forEach(s => {
+      ctx.save();
+      ctx.globalAlpha = clamp(s.alpha, 0, 1);
+      ctx.strokeStyle = s.color;
+      ctx.lineWidth = 2;
+      ctx.beginPath();
+      ctx.ellipse(s.x, s.y, s.r, s.r * 0.48, 0, 0, Math.PI * 2);
+      ctx.stroke();
+      ctx.restore();
+    });
+
+    // (3) Visible Bouncing Light Rays & Golden Rings reflecting off Frog Umbrellas!
+    reflectFlashes.forEach(rf => {
+      const a = clamp(rf.life / rf.maxLife, 0, 1);
+      ctx.save();
+
+      if (rf.hasRing) {
+        ctx.strokeStyle = `rgba(255, 245, 120, ${a * 0.95})`;
+        ctx.lineWidth = 3.2;
+        ctx.beginPath();
+        ctx.arc(rf.ox, rf.oy, rf.ringR, Math.PI * 1.05, Math.PI * 1.95);
+        ctx.stroke();
+      }
+
+      // Bouncing light streak shooting upward
+      ctx.strokeStyle = `rgba(255, 240, 90, ${a})`;
+      ctx.lineWidth = 4.5;
+      ctx.lineCap = 'round';
+      ctx.beginPath();
+      ctx.moveTo(rf.x - rf.vx * 0.055, rf.y - rf.vy * 0.055);
+      ctx.lineTo(rf.x, rf.y);
+      ctx.stroke();
+
+      // Bright white-gold star spark at tip of bouncing ray
+      drawTinyStar(rf.x, rf.y, 6.5 * rf.intensity * a + 2, '#ffffff');
+      ctx.restore();
+    });
+
+    // Golden sparkle arc connecting collected animal count -> newly spawned frog!
+    frogSummonBeams.forEach(bm => {
+      const t = 1 - bm.life / bm.maxLife;
+      const a = clamp(bm.life / bm.maxLife, 0, 1);
+      ctx.save();
+      ctx.strokeStyle = `rgba(255, 230, 80, ${a * 0.85})`;
+      ctx.lineWidth = 3.5;
+      ctx.setLineDash([8, 6]);
+      ctx.beginPath();
+      ctx.moveTo(bm.sx, bm.sy);
+      ctx.quadraticCurveTo((bm.sx + bm.tx) * 0.5, Math.min(bm.sy, bm.ty) - 120, bm.tx, bm.ty);
+      ctx.stroke();
+
+      const px = (1 - t) * (1 - t) * bm.sx + 2 * (1 - t) * t * ((bm.sx + bm.tx) * 0.5) + t * t * bm.tx;
+      const py = (1 - t) * (1 - t) * bm.sy + 2 * (1 - t) * t * (Math.min(bm.sy, bm.ty) - 120) + t * t * bm.ty;
+      drawTinyStar(px, py, 9, '#ffe047');
+      ctx.restore();
+    });
+
+    // Rising moisture orbs feeding the cloud
+    steamOrbs.forEach(orb => {
+      if (orb.t < 0) return;
+      ctx.fillStyle = 'rgba(170, 235, 255, 0.85)';
+      ctx.beginPath();
+      ctx.arc(orb.x, orb.y, 7, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.fillStyle = '#ffffff';
+      ctx.beginPath();
+      ctx.arc(orb.x - 2, orb.y - 2, 2.5, 0, Math.PI * 2);
+      ctx.fill();
+    });
+
+    // Full Reflected Frog Lightning Bolt + Starbursts at Both Ends!
+    lightnings.forEach(lt => {
+      const alpha = clamp(lt.life / lt.maxLife, 0, 1);
+      ctx.save();
+      ctx.lineJoin = 'round';
+      ctx.lineCap = 'round';
+
+      // Bright burst at umbrella tip (reflection origin)
+      const gOrigin = ctx.createRadialGradient(lt.sx, lt.sy, 2, lt.sx, lt.sy, 38);
+      gOrigin.addColorStop(0, `rgba(255, 255, 255, ${alpha})`);
+      gOrigin.addColorStop(0.5, `rgba(255, 235, 65, ${alpha * 0.8})`);
+      gOrigin.addColorStop(1, 'rgba(255, 200, 0, 0)');
+      ctx.fillStyle = gOrigin;
+      ctx.beginPath();
+      ctx.arc(lt.sx, lt.sy, 38, 0, Math.PI * 2);
+      ctx.fill();
+
+      // Wide golden lightning aura
+      ctx.strokeStyle = `rgba(255, 225, 45, ${alpha * 0.9})`;
+      ctx.lineWidth = 16;
+      ctx.beginPath();
+      lt.pts.forEach((pt, idx) => {
+        if (idx === 0) ctx.moveTo(pt.x, pt.y);
+        else ctx.lineTo(pt.x, pt.y);
+      });
+      ctx.stroke();
+
+      // Crisp white lightning core
+      ctx.strokeStyle = `rgba(255, 255, 255, ${alpha})`;
+      ctx.lineWidth = 6;
+      ctx.stroke();
+
+      drawTinyStar(lt.sx, lt.sy, 16 * alpha, '#ffffff');
+      drawTinyStar(lt.ex, lt.ey, 20 * alpha, '#fff380');
+      ctx.restore();
+    });
+  }
+
+  function drawPlayerCloud() {
+    const s = getCloudScale();
+    const bounce = Math.sin(cloud.puffBounce * Math.PI) * 0.1;
+    const stunShake = cloud.stunTimer > 0 ? Math.sin(globalClock * 55) * 7 : 0;
+
+    ctx.save();
+    ctx.translate(cloud.x + stunShake, cloud.y);
+    ctx.scale(s * (1 + bounce), s * (1 - bounce * 0.5));
+
+    if (!hasInteracted) {
+      const ringT = (globalClock * 0.85) % 1;
+      ctx.strokeStyle = `rgba(255, 255, 255, ${(1 - ringT) * 0.72})`;
+      ctx.lineWidth = 3;
+      ctx.beginPath();
+      ctx.arc(0, 0, 52 + ringT * 38, 0, Math.PI * 2);
+      ctx.stroke();
+    }
+
+    const isShocked = cloud.shockFlash > 0.15 || (cloud.stunTimer > 0 && Math.floor(globalClock * 16) % 2 === 0);
+    const baseFill = isShocked
+      ? '#fff07c'
+      : cloud.mood === 'raining'
+        ? '#738fa8'
+        : '#90abc4';
+    const topFill = isShocked
+      ? '#fffbe0'
+      : cloud.mood === 'raining'
+        ? '#a2bcd4'
+        : '#c2d7eb';
+
+    ctx.fillStyle = baseFill;
+    const puffsBottom = [
+      { x: -38, y: 10, r: 24 },
+      { x: -14, y: 15, r: 27 },
+      { x: 16,  y: 15, r: 27 },
+      { x: 39,  y: 9,  r: 23 }
+    ];
+    ctx.beginPath();
+    puffsBottom.forEach(pf => {
+      const br = pf.r + Math.sin(globalClock * 3.5 + pf.x) * 1.4;
+      ctx.moveTo(pf.x + br, pf.y);
+      ctx.arc(pf.x, pf.y, br, 0, Math.PI * 2);
+    });
+    ctx.fill();
+
+    ctx.fillStyle = topFill;
+    const puffsTop = [
+      { x: -34, y: 0,   r: 25 },
+      { x: -14, y: -15, r: 30 },
+      { x: 15,  y: -14, r: 29 },
+      { x: 35,  y: 1,   r: 24 },
+      { x: 0,   y: 3,   r: 28 }
+    ];
+    ctx.beginPath();
+    puffsTop.forEach(pf => {
+      const br = pf.r + Math.cos(globalClock * 3.2 + pf.x) * 1.5;
+      ctx.moveTo(pf.x + br, pf.y);
+      ctx.arc(pf.x, pf.y, br, 0, Math.PI * 2);
+    });
+    ctx.fill();
+
+    ctx.strokeStyle = '#2c3d4f';
+    ctx.fillStyle = '#2c3d4f';
+    ctx.lineWidth = 2.6;
+    ctx.lineCap = 'round';
+
+    if (cloud.mood === 'stunned') {
+      ctx.beginPath();
+      ctx.moveTo(-21, -8); ctx.lineTo(-12, -2); ctx.lineTo(-21, 4);
+      ctx.moveTo(21, -8);  ctx.lineTo(12, -2);  ctx.lineTo(21, 4);
+      ctx.stroke();
+
+      ctx.beginPath();
+      ctx.arc(0, 12, 6, Math.PI, 0, false);
+      ctx.stroke();
+    } else if (cloud.mood === 'raining') {
+      ctx.fillStyle = 'rgba(255, 130, 155, 0.55)';
+      ctx.beginPath();
+      ctx.arc(-23, 6, 8, 0, Math.PI * 2);
+      ctx.arc(23, 6, 8, 0, Math.PI * 2);
+      ctx.fill();
+
+      ctx.beginPath();
+      ctx.arc(-15, -3, 6, Math.PI, 0, false);
+      ctx.moveTo(9, -3);
+      ctx.arc(15, -3, 6, Math.PI, 0, false);
+      ctx.stroke();
+
+      ctx.fillStyle = '#2c3d4f';
+      ctx.beginPath();
+      ctx.arc(0, 10, 4.5, 0, Math.PI * 2);
+      ctx.fill();
+    } else if (cloud.mood === 'warn') {
+      ctx.fillStyle = '#ffffff';
+      ctx.beginPath();
+      ctx.arc(-15, -2, 7.5, 0, Math.PI * 2);
+      ctx.arc(15, -2, 7.5, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.fillStyle = '#2c3d4f';
+      ctx.beginPath();
+      ctx.arc(-15, 0, 3.2, 0, Math.PI * 2);
+      ctx.arc(15, 0, 3.2, 0, Math.PI * 2);
+      ctx.fill();
+
+      ctx.beginPath();
+      ctx.moveTo(-9, 11);
+      ctx.quadraticCurveTo(-4, 7, 0, 11);
+      ctx.quadraticCurveTo(4, 15, 9, 11);
+      ctx.stroke();
+
+      ctx.fillStyle = '#6ecbff';
+      ctx.beginPath();
+      ctx.moveTo(32, -18);
+      ctx.arc(32, -11, 4.5, 0, Math.PI);
+      ctx.closePath();
+      ctx.fill();
+    } else {
+      ctx.fillStyle = '#ffffff';
+      ctx.beginPath();
+      ctx.arc(-15, -2, 7, 0, Math.PI * 2);
+      ctx.arc(15, -2, 7, 0, Math.PI * 2);
+      ctx.fill();
+
+      ctx.fillStyle = '#233242';
+      const lx = cloud.eyeLookX * 2.6;
+      const ly = cloud.eyeLookY * 2.8;
+      ctx.beginPath();
+      ctx.arc(-15 + lx, -2 + ly, 3.8, 0, Math.PI * 2);
+      ctx.arc(15 + lx, -2 + ly, 3.8, 0, Math.PI * 2);
+      ctx.fill();
+
+      ctx.beginPath();
+      ctx.moveTo(-22, -11); ctx.lineTo(-10, -7);
+      ctx.moveTo(22, -11);  ctx.lineTo(10, -7);
+      ctx.stroke();
+
+      ctx.fillStyle = 'rgba(255, 130, 155, 0.42)';
+      ctx.beginPath();
+      ctx.arc(-24, 5, 5.5, 0, Math.PI * 2);
+      ctx.arc(24, 5, 5.5, 0, Math.PI * 2);
+      ctx.fill();
+
+      ctx.beginPath();
+      ctx.arc(0, 5, 9, 0.12 * Math.PI, 0.88 * Math.PI);
+      ctx.stroke();
+    }
+
+    ctx.restore();
+  }
+
+  // =========================================================
+  // (1) Slim, Bright Collection Ribbon + Big Pop-Out Animal Faces!
+  // =========================================================
+  function getTraySlotPos(index, totalCount) {
+    const padX = 44;
+    const availW = W - padX * 2;
+    // Large portraits (face radius 22px -> ~48px tall with ears!) that pop above the slim 50px strip!
+    const idealStep = 56;
+    const count = Math.max(1, totalCount);
+    const step = count <= 1 ? idealStep : Math.min(idealStep, availW / (count - 0.2));
+    return {
+      x: padX + index * step,
+      y: H - TRAY_HEIGHT * 0.50 - 3,
+      r: 22
+    };
+  }
+
+  function drawBottomTray() {
+    // Slim, bright, cheerful cream-sky ribbon bar at the bottom (only 50px tall!)
+    const trayGrad = ctx.createLinearGradient(0, GROUND_BOTTOM, 0, H);
+    trayGrad.addColorStop(0, '#fffdf5');
+    trayGrad.addColorStop(0.35, '#eef8ff');
+    trayGrad.addColorStop(1, '#d8efff');
+    ctx.fillStyle = trayGrad;
+    ctx.fillRect(0, GROUND_BOTTOM, W, TRAY_HEIGHT);
+
+    // Bright playful sky-blue & sunshine double trim along the top edge
+    ctx.fillStyle = '#7cc8ff';
+    ctx.fillRect(0, GROUND_BOTTOM, W, 3.5);
+    ctx.fillStyle = '#ffffff';
+    ctx.fillRect(0, GROUND_BOTTOM + 3.5, W, 2);
+
+    // Soft polka-dot sheen along the ribbon so it feels light and never like an empty dark block
+    ctx.fillStyle = 'rgba(135, 200, 250, 0.18)';
+    for (let x = 28; x < W - 20; x += 48) {
+      ctx.beginPath();
+      ctx.arc(x, GROUND_BOTTOM + TRAY_HEIGHT * 0.56, 5, 0, Math.PI * 2);
+      ctx.fill();
+    }
+
+    // Draw Big Collected Animal Portraits (popping slightly above the slim ribbon!)
+    const total = chasedTray.length + flyingBadges.length;
+    for (let i = 0; i < chasedTray.length; i++) {
+      const item = chasedTray[i];
+      const pos = getTraySlotPos(i, total);
+      const popScale = 1 + Math.sin(item.pop * Math.PI) * 0.38;
+      const idleBob = Math.sin(globalClock * 2.8 + i * 0.7) * 1.8;
+
+      ctx.save();
+      ctx.translate(pos.x, pos.y + idleBob);
+      ctx.scale(popScale, popScale);
+
+      // Soft sunny medallion behind the big animal head
+      ctx.fillStyle = 'rgba(0, 45, 85, 0.12)';
+      ctx.beginPath();
+      ctx.arc(0, 3, pos.r + 3.5, 0, Math.PI * 2);
+      ctx.fill();
+
+      ctx.fillStyle = i % 2 === 0 ? '#fff6cc' : '#ffe8f0';
+      ctx.strokeStyle = '#ffffff';
+      ctx.lineWidth = 3;
+      ctx.beginPath();
+      ctx.arc(0, 0, pos.r + 3, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.stroke();
+
+      // Big vivid animal face (r = 21px!)
+      drawAnimalFaceBadge(item.species, 0, 2, pos.r * 0.94, false, true);
+      ctx.restore();
+    }
+
+    // Badges currently flying into the slim ribbon
+    flyingBadges.forEach(b => {
+      ctx.save();
+      ctx.translate(b.x, b.y);
+      ctx.fillStyle = '#fff6cc';
+      ctx.strokeStyle = '#ffffff';
+      ctx.lineWidth = 3;
+      ctx.beginPath();
+      ctx.arc(0, 0, 24, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.stroke();
+      drawAnimalFaceBadge(b.species, 0, 2, 20.5, false, true);
+      ctx.restore();
+    });
+  }
+
+  // =========================================================
+  // Main Render Loop
+  // =========================================================
+  function render() {
+    const dayProg = worldTime / DAY_DURATION;
+    const lanternGlow = getLanternGlowAmount(dayProg);
+    const starAmt = getNightStarAmount(dayProg);
+
+    // 1. Sky, Sun/Moon, Stars, Drifting Clouds
+    drawSkyAndCelestials(dayProg, starAmt);
+
+    // 2. Park Lawn, Path, Small Grass Puddles, Picnic Blankets & Cloud Target Shadow
+    drawParkGround(dayProg, lanternGlow, starAmt);
+    drawPuddles(lanternGlow, starAmt);
+    drawBlankets();
+    drawCloudShadow();
+
+    // 3. Y-sorted Ground Objects
+    const renderList = [];
+    for (let i = 0; i < trees.length; i++) renderList.push({ y: trees[i].y, kind: 'tree', obj: trees[i] });
+    for (let i = 0; i < houses.length; i++) renderList.push({ y: houses[i].y + 24, kind: 'house', obj: houses[i] });
+    for (let i = 0; i < flowers.length; i++) renderList.push({ y: flowers[i].y, kind: 'flower', obj: flowers[i] });
+    for (let i = 0; i < props.length; i++) renderList.push({ y: props[i].y, kind: 'prop', obj: props[i] });
+    for (let i = 0; i < animals.length; i++) renderList.push({ y: animals[i].y + 4, kind: 'animal', obj: animals[i] });
+    for (let i = 0; i < frogs.length; i++) renderList.push({ y: frogs[i].y + 6, kind: 'frog', obj: frogs[i] });
+
+    renderList.sort((a, b) => a.y - b.y);
+
+    for (let i = 0; i < renderList.length; i++) {
+      const it = renderList[i];
+      if (it.kind === 'tree') drawTree(it.obj);
+      else if (it.kind === 'house') drawHouse(it.obj, lanternGlow);
+      else if (it.kind === 'flower') drawFlower(it.obj);
+      else if (it.kind === 'prop') drawProp(it.obj);
+      else if (it.kind === 'animal') drawAnimal(it.obj);
+      else if (it.kind === 'frog') drawFrog(it.obj);
+    }
+
+    chimneySmokes.forEach(sm => {
+      ctx.fillStyle = `rgba(255, 255, 255, ${clamp(sm.alpha, 0, 1)})`;
+      ctx.beginPath();
+      ctx.arc(sm.x, sm.y, sm.r, 0, Math.PI * 2);
+      ctx.fill();
+    });
+
+    // 4. Lantern Garlands & Fireflies
+    drawLanternGarlands(lanternGlow);
+
+    if (lanternGlow > 0.25) {
+      fireflies.forEach(ff => {
+        const fx = ((ff.rx + Math.sin(globalClock * ff.speed + ff.phase) * 0.05 + 1) % 1) * W;
+        const fy = HORIZON_Y + 40 + ff.ry * (GROUND_BOTTOM - HORIZON_Y - 80) + Math.cos(globalClock * 1.4 + ff.phase) * 14;
+        const glow = (0.5 + 0.5 * Math.sin(globalClock * 4.5 + ff.phase)) * lanternGlow;
+        ctx.fillStyle = `rgba(235, 255, 140, ${glow})`;
+        ctx.beginPath();
+        ctx.arc(fx, fy, 3.2, 0, Math.PI * 2);
+        ctx.fill();
+      });
+    }
+
+    // 5. Rain Curtain Streaks, Raindrops, Umbrella Light Reflections, Lightning & Player Raincloud
+    drawRainAndLightning();
+    drawPlayerCloud();
+
+    // 6. Slim Bright Collection Strip with Big Animal Portraits
+    drawBottomTray();
+  }
+
+  // =========================================================
+  // Bootstrap
+  // =========================================================
+  window.addEventListener('resize', resize);
+  resize();
+  initStaticWorld();
+
+  for (let i = 0; i < 8; i++) {
+    spawnAnimal(true);
+  }
+  checkAndSpawnFrogs(null);
+
+  let lastFrameTime = performance.now();
+  function loop(now) {
+    const dt = Math.min(0.05, Math.max(0.001, (now - lastFrameTime) / 1000));
+    lastFrameTime = now;
+    update(dt);
+    render();
+    requestAnimationFrame(loop);
+  }
+  requestAnimationFrame(loop);
+})();
+</script>
+</body>
+</html>
