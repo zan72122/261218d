@@ -1,0 +1,3550 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no, viewport-fit=cover">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+<title>なんでも食べる怪獣のグルメ</title>
+<style>
+  * {
+    box-sizing: border-box;
+    margin: 0;
+    padding: 0;
+    user-select: none;
+    -webkit-user-select: none;
+    -webkit-touch-callout: none;
+    -webkit-tap-highlight-color: transparent;
+  }
+  html, body {
+    width: 100%;
+    height: 100%;
+    overflow: hidden;
+    background: #1d3567;
+    touch-action: none;
+    overscroll-behavior: none;
+  }
+  canvas {
+    display: block;
+    width: 100vw;
+    height: 100vh;
+    touch-action: none;
+  }
+</style>
+</head>
+<body>
+<canvas id="game"></canvas>
+<script>
+(() => {
+  'use strict';
+
+  const canvas = document.getElementById('game');
+  const ctx = canvas.getContext('2d', { alpha: false });
+
+  let W = window.innerWidth || 1024;
+  let H = window.innerHeight || 768;
+  let DPR = Math.min(2, window.devicePixelRatio || 1);
+
+  // Prevent iOS Safari bounce/zoom gestures
+  document.addEventListener('touchmove', (e) => { e.preventDefault(); }, { passive: false });
+  document.addEventListener('gesturestart', (e) => { e.preventDefault(); }, { passive: false });
+
+  // =========================================================
+  // Web Audio Synthesizer (No External Resources)
+  // =========================================================
+  const SoundFX = (() => {
+    let actx = null;
+    function ensure() {
+      if (!actx) {
+        const AC = window.AudioContext || window.webkitAudioContext;
+        if (AC) actx = new AC();
+      }
+      if (actx && actx.state === 'suspended') {
+        actx.resume().catch(() => {});
+      }
+      return actx;
+    }
+
+    function tone(freq, type, dur, vol = 0.14, delay = 0, slideTo = null) {
+      const c = ensure();
+      if (!c) return;
+      const t0 = c.currentTime + delay;
+      const osc = c.createOscillator();
+      const gain = c.createGain();
+      osc.type = type;
+      osc.frequency.setValueAtTime(Math.max(20, freq), t0);
+      if (slideTo !== null) {
+        osc.frequency.exponentialRampToValueAtTime(Math.max(20, slideTo), t0 + dur);
+      }
+      gain.gain.setValueAtTime(0.0001, t0);
+      gain.gain.linearRampToValueAtTime(vol, t0 + Math.min(0.025, dur * 0.25));
+      gain.gain.exponentialRampToValueAtTime(0.0001, t0 + dur);
+      osc.connect(gain);
+      gain.connect(c.destination);
+      osc.start(t0);
+      osc.stop(t0 + dur + 0.02);
+    }
+
+    return {
+      unlock: ensure,
+      pickup() {
+        tone(430, 'sine', 0.11, 0.14, 0, 680);
+      },
+      tandemLink() {
+        tone(587, 'triangle', 0.1, 0.14, 0, 880);
+        tone(880, 'sine', 0.13, 0.12, 0.06, 1174);
+      },
+      tapHop() {
+        tone(390, 'triangle', 0.14, 0.14, 0, 760);
+      },
+      munch(step = 0) {
+        const base = 155 + (step % 2) * 40;
+        tone(base, 'triangle', 0.11, 0.18, 0, base * 0.65);
+        tone(base * 2.1, 'sine', 0.06, 0.08, 0.01, base * 1.4);
+      },
+      normalGulp() {
+        tone(280, 'sine', 0.14, 0.16, 0, 165);
+        tone(523, 'triangle', 0.18, 0.13, 0.12, 659);
+      },
+      bellyGrow() {
+        tone(125, 'sine', 0.26, 0.2, 0.08, 195);
+      },
+      mouthLevelUp() {
+        const notes = [440, 554.37, 659.25, 880];
+        notes.forEach((f, i) => tone(f, 'triangle', 0.22, 0.13, i * 0.06, f * 1.05));
+      },
+      burpAndFanfare(variant = 0) {
+        tone(92, 'sawtooth', 0.34, 0.14, 0, 198);
+        tone(140, 'triangle', 0.36, 0.16, 0.02, 265);
+        const scales = [
+          [523.25, 659.25, 783.99, 1046.5],
+          [587.33, 739.99, 880.0, 1174.66],
+          [493.88, 659.25, 783.99, 987.77],
+          [523.25, 698.46, 880.0, 1046.5],
+          [659.25, 783.99, 987.77, 1318.5],
+          [440.0, 554.37, 659.25, 880.0]
+        ];
+        const notes = scales[variant % scales.length];
+        notes.forEach((n, i) => {
+          tone(n, 'triangle', 0.28, 0.13, 0.24 + i * 0.08, n * 1.02);
+          tone(n * 2, 'sine', 0.22, 0.06, 0.26 + i * 0.08);
+        });
+      },
+      noteBounce(idx = 0) {
+        const pent = [523.25, 587.33, 659.25, 783.99, 880.0, 1046.5];
+        const f = pent[idx % pent.length];
+        tone(f, 'triangle', 0.18, 0.14, 0, f * 1.15);
+      },
+      dislike() {
+        tone(260, 'sawtooth', 0.18, 0.11, 0, 185);
+        tone(185, 'sawtooth', 0.24, 0.11, 0.17, 130);
+        tone(460, 'sine', 0.12, 0.14, 0.36, 780);
+        tone(520, 'sine', 0.12, 0.14, 0.44, 860);
+      },
+      bellyBoing() {
+        tone(108, 'sine', 0.32, 0.22, 0, 180);
+        tone(180, 'triangle', 0.25, 0.12, 0.08, 105);
+      },
+      chirp() {
+        tone(1100, 'sine', 0.08, 0.09, 0, 1560);
+        tone(1350, 'sine', 0.1, 0.09, 0.09, 1780);
+      },
+      sparkle() {
+        tone(987, 'sine', 0.15, 0.09, 0, 1318);
+        tone(1318, 'triangle', 0.18, 0.08, 0.06, 1568);
+      },
+      stageChime() {
+        const arp = [392, 493.88, 587.33, 783.99, 987.77];
+        arp.forEach((f, i) => tone(f, 'sine', 0.34, 0.1, i * 0.07));
+      }
+    };
+  })();
+
+  // =========================================================
+  // Math & Drawing Utilities
+  // =========================================================
+  const TAU = Math.PI * 2;
+  const clamp = (v, lo, hi) => (v < lo ? lo : v > hi ? hi : v);
+  const lerp = (a, b, t) => a + (b - a) * t;
+
+  function hexToRgb(hex) {
+    const n = parseInt(hex.slice(1), 16);
+    return [(n >> 16) & 255, (n >> 8) & 255, n & 255];
+  }
+
+  function lerpColor(hexA, hexB, t) {
+    const c = clamp(t, 0, 1);
+    const a = hexToRgb(hexA);
+    const b = hexToRgb(hexB);
+    const r = Math.round(lerp(a[0], b[0], c));
+    const g = Math.round(lerp(a[1], b[1], c));
+    const bl = Math.round(lerp(a[2], b[2], c));
+    return `rgb(${r},${g},${bl})`;
+  }
+
+  function roundRectPath(c, x, y, w, h, r) {
+    const rr = Math.max(0, Math.min(r, Math.abs(w) * 0.5, Math.abs(h) * 0.5));
+    c.beginPath();
+    c.moveTo(x + rr, y);
+    c.arcTo(x + w, y, x + w, y + h, rr);
+    c.arcTo(x + w, y + h, x, y + h, rr);
+    c.arcTo(x, y + h, x, y, rr);
+    c.arcTo(x, y, x + w, y, rr);
+    c.closePath();
+  }
+
+  function safeEllipse(c, x, y, rx, ry, rot = 0, s = 0, e = TAU) {
+    c.ellipse(x, y, Math.max(0.2, rx), Math.max(0.2, ry), rot, s, e);
+  }
+
+  function drawStarShape(c, x, y, outerR, innerR, points = 5, rot = -Math.PI / 2) {
+    c.beginPath();
+    for (let i = 0; i < points * 2; i++) {
+      const r = i % 2 === 0 ? outerR : innerR;
+      const a = rot + (i * Math.PI) / points;
+      const px = x + Math.cos(a) * r;
+      const py = y + Math.sin(a) * r;
+      if (i === 0) c.moveTo(px, py);
+      else c.lineTo(px, py);
+    }
+    c.closePath();
+  }
+
+  function drawHeartShape(c, x, y, size) {
+    c.beginPath();
+    c.moveTo(x, y + size * 0.35);
+    c.bezierCurveTo(x - size * 0.6, y - size * 0.1, x - size * 0.55, y - size * 0.65, x, y - size * 0.28);
+    c.bezierCurveTo(x + size * 0.55, y - size * 0.65, x + size * 0.6, y - size * 0.1, x, y + size * 0.35);
+    c.closePath();
+  }
+
+  function drawMusicNoteIcon(c, x, y, size, color, doubleNote = false) {
+    c.save();
+    c.translate(x, y);
+    c.fillStyle = color;
+    c.strokeStyle = color;
+    c.lineWidth = Math.max(2, size * 0.14);
+    c.lineCap = 'round';
+    c.lineJoin = 'round';
+
+    if (!doubleNote) {
+      c.beginPath();
+      safeEllipse(c, -size * 0.16, size * 0.28, size * 0.26, size * 0.19, -0.35);
+      c.fill();
+      c.beginPath();
+      c.moveTo(size * 0.05, size * 0.24);
+      c.lineTo(size * 0.05, -size * 0.42);
+      c.quadraticCurveTo(size * 0.38, -size * 0.28, size * 0.32, 0.0);
+      c.stroke();
+    } else {
+      c.beginPath();
+      safeEllipse(c, -size * 0.32, size * 0.3, size * 0.22, size * 0.16, -0.3);
+      c.fill();
+      c.beginPath();
+      safeEllipse(c, size * 0.22, size * 0.2, size * 0.22, size * 0.16, -0.3);
+      c.fill();
+      c.beginPath();
+      c.moveTo(-size * 0.14, size * 0.26);
+      c.lineTo(-size * 0.14, -size * 0.34);
+      c.lineTo(size * 0.4, -size * 0.44);
+      c.lineTo(size * 0.4, size * 0.16);
+      c.stroke();
+    }
+    c.restore();
+  }
+
+  // =========================================================
+  // 30 Items Total!
+  // Morning starts with 12 Foods (0..11) + 12 Non-Foods (15..26) = 24 items visible on 3 thin shelves!
+  // Noon adds +1 Food (12) + 1 Non-Food (27) = 26 items
+  // Sunset adds +1 Food (13) + 1 Non-Food (28) = 28 items
+  // Night adds +1 Food (14) + 1 Non-Food (29) = 30 items (15 Foods + 15 Non-Foods!)
+  // =========================================================
+  function isFoodItem(id) {
+    return id < 15;
+  }
+
+  function getUnlockedItemIds(stageIdx) {
+    const perCat = [12, 13, 14, 15][clamp(stageIdx, 0, 3)];
+    const list = [];
+    // Organize cleanly across 3 thin shelves:
+    // Mixing food & non-food along the 3 shelves so both categories are right next to each other
+    for (let i = 0; i < perCat; i++) {
+      list.push(i);        // Food (0..14)
+      list.push(15 + i);   // Non-Food (15..29)
+    }
+    return list;
+  }
+
+  function drawItemIllustration(c, id, x, y, r, t = 0) {
+    c.save();
+    c.translate(x, y);
+
+    switch (id) {
+      // ================= FOODS (0..14) =================
+      case 0: { // ドーナツ (Donut)
+        c.fillStyle = '#d98c3f';
+        c.beginPath();
+        c.arc(0, 0, r * 0.92, 0, TAU);
+        c.arc(0, 0, r * 0.32, 0, TAU, true);
+        c.fill();
+
+        c.fillStyle = '#ff6f9c';
+        c.beginPath();
+        for (let i = 0; i < 16; i++) {
+          const a = (i / 16) * TAU;
+          const rad = r * (0.83 + Math.sin(i * 3) * 0.06);
+          const px = Math.cos(a) * rad;
+          const py = Math.sin(a) * rad;
+          if (i === 0) c.moveTo(px, py);
+          else c.lineTo(px, py);
+        }
+        c.closePath();
+        c.arc(0, 0, r * 0.36, 0, TAU, true);
+        c.fill();
+
+        const spCols = ['#fff176', '#80deea', '#ffffff', '#a5d6a7'];
+        for (let i = 0; i < 8; i++) {
+          const a = i * 0.78 + 0.3;
+          const rr = r * 0.6;
+          c.save();
+          c.translate(Math.cos(a) * rr, Math.sin(a) * rr);
+          c.rotate(a + 0.6);
+          c.fillStyle = spCols[i % spCols.length];
+          roundRectPath(c, -r * 0.11, -r * 0.04, r * 0.22, r * 0.08, r * 0.04);
+          c.fill();
+          c.restore();
+        }
+        break;
+      }
+      case 1: { // りんご (Apple)
+        c.fillStyle = '#ef3b39';
+        c.beginPath();
+        safeEllipse(c, -r * 0.24, r * 0.08, r * 0.56, r * 0.72, -0.12);
+        safeEllipse(c, r * 0.24, r * 0.08, r * 0.56, r * 0.72, 0.12);
+        c.fill();
+
+        c.strokeStyle = '#6d4c41';
+        c.lineWidth = r * 0.13;
+        c.lineCap = 'round';
+        c.beginPath();
+        c.moveTo(0, -r * 0.45);
+        c.quadraticCurveTo(r * 0.08, -r * 0.85, r * 0.2, -r * 0.9);
+        c.stroke();
+
+        c.fillStyle = '#66bb6a';
+        c.beginPath();
+        safeEllipse(c, r * 0.34, -r * 0.68, r * 0.28, r * 0.14, -0.4);
+        c.fill();
+
+        c.fillStyle = 'rgba(255,255,255,0.55)';
+        c.beginPath();
+        safeEllipse(c, -r * 0.36, -r * 0.16, r * 0.13, r * 0.25, -0.25);
+        c.fill();
+        break;
+      }
+      case 2: { // 魚 (Fish)
+        const wag = Math.sin(t * 5) * 0.12;
+        c.rotate(wag * 0.3);
+        c.fillStyle = '#29b6f6';
+        c.beginPath();
+        c.moveTo(r * 0.42, 0);
+        c.lineTo(r * 0.95, -r * 0.45 + wag * r);
+        c.lineTo(r * 0.8, 0);
+        c.lineTo(r * 0.95, r * 0.45 + wag * r);
+        c.closePath();
+        c.fill();
+
+        c.fillStyle = '#4fc3f7';
+        c.beginPath();
+        safeEllipse(c, -r * 0.1, 0, r * 0.74, r * 0.48, 0);
+        c.fill();
+
+        c.fillStyle = '#e1f5fe';
+        c.beginPath();
+        safeEllipse(c, -r * 0.12, r * 0.14, r * 0.56, r * 0.25, 0);
+        c.fill();
+
+        c.fillStyle = '#0288d1';
+        c.beginPath();
+        c.moveTo(-r * 0.2, -r * 0.45);
+        c.quadraticCurveTo(r * 0.05, -r * 0.78, r * 0.22, -r * 0.42);
+        c.closePath();
+        c.fill();
+
+        c.fillStyle = '#ffffff';
+        c.beginPath();
+        c.arc(-r * 0.46, -r * 0.1, r * 0.15, 0, TAU);
+        c.fill();
+        c.fillStyle = '#1a237e';
+        c.beginPath();
+        c.arc(-r * 0.49, -r * 0.1, r * 0.08, 0, TAU);
+        c.fill();
+        break;
+      }
+      case 3: { // バナナ (Banana)
+        c.rotate(-0.2);
+        c.fillStyle = '#fdd835';
+        c.beginPath();
+        c.moveTo(-r * 0.78, -r * 0.35);
+        c.quadraticCurveTo(-r * 0.1, r * 0.98, r * 0.84, -r * 0.22);
+        c.quadraticCurveTo(r * 0.1, r * 0.35, -r * 0.78, -r * 0.35);
+        c.closePath();
+        c.fill();
+
+        c.strokeStyle = '#fff59d';
+        c.lineWidth = r * 0.12;
+        c.lineCap = 'round';
+        c.beginPath();
+        c.moveTo(-r * 0.54, -r * 0.14);
+        c.quadraticCurveTo(-r * 0.02, r * 0.48, r * 0.58, -r * 0.06);
+        c.stroke();
+
+        c.fillStyle = '#6d4c41';
+        c.beginPath();
+        c.arc(-r * 0.78, -r * 0.36, r * 0.09, 0, TAU);
+        c.arc(r * 0.83, -r * 0.23, r * 0.07, 0, TAU);
+        c.fill();
+        break;
+      }
+      case 4: { // いちご (Strawberry)
+        c.fillStyle = '#ff2e55';
+        c.beginPath();
+        c.moveTo(0, r * 0.88);
+        c.bezierCurveTo(-r * 0.85, r * 0.35, -r * 0.82, -r * 0.55, 0, -r * 0.52);
+        c.bezierCurveTo(r * 0.82, -r * 0.55, r * 0.85, r * 0.35, 0, r * 0.88);
+        c.closePath();
+        c.fill();
+
+        c.fillStyle = '#ffd54f';
+        const seeds = [[-0.32, -0.12], [0, -0.05], [0.32, -0.12], [-0.2, 0.25], [0.2, 0.25], [0, 0.52]];
+        seeds.forEach(([sx, sy]) => {
+          c.beginPath();
+          safeEllipse(c, sx * r, sy * r, r * 0.055, r * 0.085, 0);
+          c.fill();
+        });
+
+        c.fillStyle = '#43a047';
+        drawStarShape(c, 0, -r * 0.54, r * 0.48, r * 0.2, 5, -Math.PI / 2);
+        c.fill();
+        break;
+      }
+      case 5: { // おにぎり (Onigiri)
+        c.fillStyle = '#fafafa';
+        c.strokeStyle = '#e0e0e0';
+        c.lineWidth = 2;
+        c.beginPath();
+        c.moveTo(0, -r * 0.82);
+        c.quadraticCurveTo(r * 0.96, r * 0.1, r * 0.72, r * 0.72);
+        c.quadraticCurveTo(0, r * 0.86, -r * 0.72, r * 0.72);
+        c.quadraticCurveTo(-r * 0.96, r * 0.1, 0, -r * 0.82);
+        c.closePath();
+        c.fill();
+        c.stroke();
+
+        c.fillStyle = '#1b3022';
+        roundRectPath(c, -r * 0.38, r * 0.12, r * 0.76, r * 0.66, r * 0.08);
+        c.fill();
+
+        c.fillStyle = '#fbc02d';
+        c.beginPath();
+        c.arc(-r * 0.15, -r * 0.22, r * 0.045, 0, TAU);
+        c.arc(r * 0.14, -r * 0.3, r * 0.045, 0, TAU);
+        c.arc(r * 0.03, -r * 0.1, r * 0.045, 0, TAU);
+        c.fill();
+        break;
+      }
+      case 6: { // チーズ (Cheese)
+        c.fillStyle = '#fbc02d';
+        c.beginPath();
+        c.moveTo(-r * 0.82, r * 0.05);
+        c.lineTo(r * 0.55, -r * 0.68);
+        c.lineTo(r * 0.82, r * 0.05);
+        c.closePath();
+        c.fill();
+
+        c.fillStyle = '#fdd835';
+        roundRectPath(c, -r * 0.82, r * 0.02, r * 1.64, r * 0.64, r * 0.1);
+        c.fill();
+
+        c.fillStyle = '#f57f17';
+        c.beginPath();
+        c.arc(-r * 0.35, r * 0.34, r * 0.15, 0, TAU);
+        c.arc(r * 0.26, r * 0.26, r * 0.18, 0, TAU);
+        c.arc(r * 0.15, -r * 0.22, r * 0.11, 0, TAU);
+        c.fill();
+        break;
+      }
+      case 7: { // スイカ (Watermelon)
+        c.fillStyle = '#2e7d32';
+        c.beginPath();
+        c.arc(0, -r * 0.15, r * 0.88, 0, Math.PI);
+        c.closePath();
+        c.fill();
+
+        c.fillStyle = '#a5d6a7';
+        c.beginPath();
+        c.arc(0, -r * 0.15, r * 0.76, 0, Math.PI);
+        c.closePath();
+        c.fill();
+
+        c.fillStyle = '#ff3d57';
+        c.beginPath();
+        c.arc(0, -r * 0.15, r * 0.67, 0, Math.PI);
+        c.closePath();
+        c.fill();
+
+        c.fillStyle = '#263238';
+        [[-0.32, 0.1], [0, 0.24], [0.32, 0.1], [-0.15, 0.02], [0.15, 0.02]].forEach(([sx, sy]) => {
+          c.beginPath();
+          safeEllipse(c, sx * r, sy * r, r * 0.048, r * 0.075, sx * 0.5);
+          c.fill();
+        });
+        break;
+      }
+      case 8: { // ソフトクリーム (Ice Cream)
+        c.fillStyle = '#d4944e';
+        c.beginPath();
+        c.moveTo(-r * 0.42, r * 0.08);
+        c.lineTo(r * 0.42, r * 0.08);
+        c.lineTo(0, r * 0.94);
+        c.closePath();
+        c.fill();
+
+        c.strokeStyle = '#a86b2d';
+        c.lineWidth = 1.5;
+        c.beginPath();
+        c.moveTo(-r * 0.26, r * 0.08); c.lineTo(r * 0.12, r * 0.68);
+        c.moveTo(r * 0.26, r * 0.08); c.lineTo(-r * 0.12, r * 0.68);
+        c.stroke();
+
+        c.fillStyle = '#fff8e1';
+        c.beginPath();
+        safeEllipse(c, 0, r * 0.0, r * 0.52, r * 0.22, 0);
+        c.fill();
+        c.fillStyle = '#ffe0ec';
+        c.beginPath();
+        safeEllipse(c, 0, -r * 0.28, r * 0.4, r * 0.2, 0);
+        c.fill();
+        c.fillStyle = '#fff8e1';
+        c.beginPath();
+        c.moveTo(-r * 0.26, -r * 0.4);
+        c.quadraticCurveTo(0, -r * 0.98, r * 0.08, -r * 0.78);
+        c.quadraticCurveTo(r * 0.26, -r * 0.52, r * 0.26, -r * 0.4);
+        c.closePath();
+        c.fill();
+
+        c.fillStyle = '#ff1744';
+        c.beginPath();
+        c.arc(r * 0.2, -r * 0.58, r * 0.12, 0, TAU);
+        c.fill();
+        break;
+      }
+      case 9: { // ケーキ (Shortcake)
+        c.fillStyle = '#ffe082';
+        roundRectPath(c, -r * 0.72, -r * 0.15, r * 1.44, r * 0.8, r * 0.1);
+        c.fill();
+
+        c.fillStyle = '#ff8a80';
+        c.fillRect(-r * 0.72, r * 0.2, r * 1.44, r * 0.14);
+
+        c.fillStyle = '#ffffff';
+        c.beginPath();
+        c.moveTo(-r * 0.74, -r * 0.15);
+        c.lineTo(0, -r * 0.55);
+        c.lineTo(r * 0.74, -r * 0.15);
+        c.lineTo(r * 0.74, r * 0.04);
+        for (let i = 3; i >= -3; i--) {
+          c.arc(i * r * 0.22, r * 0.04, r * 0.12, 0, Math.PI);
+        }
+        c.closePath();
+        c.fill();
+
+        c.fillStyle = '#ff1744';
+        c.beginPath();
+        safeEllipse(c, 0, -r * 0.62, r * 0.2, r * 0.24, 0);
+        c.fill();
+        break;
+      }
+      case 10: { // ピザ (Pizza)
+        c.fillStyle = '#d68938';
+        c.beginPath();
+        c.moveTo(0, r * 0.86);
+        c.arc(0, r * 0.86, r * 1.65, -Math.PI * 0.7, -Math.PI * 0.3);
+        c.closePath();
+        c.fill();
+
+        c.fillStyle = '#ffd54f';
+        c.beginPath();
+        c.moveTo(0, r * 0.82);
+        c.arc(0, r * 0.82, r * 1.42, -Math.PI * 0.69, -Math.PI * 0.31);
+        c.closePath();
+        c.fill();
+
+        c.fillStyle = '#d32f2f';
+        [[-0.24, -0.18], [0.22, -0.22], [0.0, 0.22]].forEach(([px, py]) => {
+          c.beginPath();
+          c.arc(px * r, py * r, r * 0.15, 0, TAU);
+          c.fill();
+        });
+        c.fillStyle = '#388e3c';
+        c.beginPath();
+        safeEllipse(c, -r * 0.05, -r * 0.02, r * 0.11, r * 0.06, 0.5);
+        c.fill();
+        break;
+      }
+      case 11: { // プリン (Pudding)
+        const jig = Math.sin(t * 6) * r * 0.03;
+        c.fillStyle = '#ffffff';
+        c.beginPath();
+        safeEllipse(c, 0, r * 0.62, r * 0.88, r * 0.22, 0);
+        c.fill();
+
+        c.fillStyle = '#ffd54f';
+        c.beginPath();
+        c.moveTo(-r * 0.66, r * 0.56);
+        c.lineTo(-r * 0.44 + jig, -r * 0.44);
+        c.lineTo(r * 0.44 + jig, -r * 0.44);
+        c.lineTo(r * 0.66, r * 0.56);
+        c.closePath();
+        c.fill();
+
+        c.fillStyle = '#5d2906';
+        c.beginPath();
+        c.moveTo(-r * 0.46 + jig, -r * 0.44);
+        c.quadraticCurveTo(jig, -r * 0.62, r * 0.46 + jig, -r * 0.44);
+        c.lineTo(r * 0.5, -r * 0.16);
+        c.arc(r * 0.25, -r * 0.16, r * 0.14, 0, Math.PI);
+        c.arc(0, -r * 0.14, r * 0.15, 0, Math.PI);
+        c.arc(-r * 0.26, -r * 0.16, r * 0.14, 0, Math.PI);
+        c.closePath();
+        c.fill();
+
+        c.fillStyle = '#fffde7';
+        c.beginPath();
+        c.arc(jig, -r * 0.58, r * 0.14, 0, TAU);
+        c.fill();
+        break;
+      }
+      case 12: { // ぶどう (Grapes - Noon unlock)
+        c.strokeStyle = '#6d4c41';
+        c.lineWidth = r * 0.12;
+        c.lineCap = 'round';
+        c.beginPath();
+        c.moveTo(0, -r * 0.55);
+        c.lineTo(r * 0.12, -r * 0.88);
+        c.stroke();
+
+        c.fillStyle = '#66bb6a';
+        c.beginPath();
+        safeEllipse(c, -r * 0.22, -r * 0.68, r * 0.26, r * 0.13, 0.35);
+        c.fill();
+
+        const berries = [
+          [-0.36, -0.32], [0, -0.35], [0.36, -0.32],
+          [-0.22, 0.02], [0.22, 0.02],
+          [-0.18, 0.35], [0.18, 0.35],
+          [0, 0.64]
+        ];
+        berries.forEach(([bx, by], idx) => {
+          c.fillStyle = idx % 2 === 0 ? '#8e24aa' : '#ab47bc';
+          c.beginPath();
+          c.arc(bx * r, by * r, r * 0.25, 0, TAU);
+          c.fill();
+          c.fillStyle = 'rgba(255,255,255,0.45)';
+          c.beginPath();
+          c.arc((bx - 0.07) * r, (by - 0.07) * r, r * 0.07, 0, TAU);
+          c.fill();
+        });
+        break;
+      }
+      case 13: { // とうもろこし (Corn - Sunset unlock)
+        c.rotate(0.2);
+        c.fillStyle = '#fdd835';
+        c.beginPath();
+        safeEllipse(c, 0, -r * 0.06, r * 0.44, r * 0.82, 0);
+        c.fill();
+
+        c.strokeStyle = '#f57f17';
+        c.lineWidth = 1.4;
+        for (let row = -2; row <= 2; row++) {
+          c.beginPath();
+          c.moveTo(-r * 0.36, row * r * 0.22);
+          c.lineTo(r * 0.36, row * r * 0.22);
+          c.stroke();
+        }
+
+        c.fillStyle = '#43a047';
+        c.beginPath();
+        c.moveTo(0, r * 0.86);
+        c.quadraticCurveTo(-r * 0.72, r * 0.45, -r * 0.56, -r * 0.25);
+        c.quadraticCurveTo(-r * 0.18, r * 0.32, 0, r * 0.62);
+        c.quadraticCurveTo(r * 0.18, r * 0.32, r * 0.56, -r * 0.25);
+        c.quadraticCurveTo(r * 0.72, r * 0.45, 0, r * 0.86);
+        c.closePath();
+        c.fill();
+        break;
+      }
+      case 14: { // キャンディ (Wrapped Candy - Night unlock)
+        c.rotate(-0.3);
+        c.fillStyle = '#ff4081';
+        c.beginPath();
+        c.moveTo(-r * 0.42, 0);
+        c.lineTo(-r * 0.92, -r * 0.42);
+        c.lineTo(-r * 0.82, 0);
+        c.lineTo(-r * 0.92, r * 0.42);
+        c.closePath();
+        c.fill();
+
+        c.beginPath();
+        c.moveTo(r * 0.42, 0);
+        c.lineTo(r * 0.92, -r * 0.42);
+        c.lineTo(r * 0.82, 0);
+        c.lineTo(r * 0.92, r * 0.42);
+        c.closePath();
+        c.fill();
+
+        c.fillStyle = '#ff80ab';
+        c.beginPath();
+        c.arc(0, 0, r * 0.52, 0, TAU);
+        c.fill();
+
+        c.strokeStyle = '#ffffff';
+        c.lineWidth = r * 0.14;
+        c.lineCap = 'round';
+        c.beginPath();
+        c.arc(0, 0, r * 0.28, 0, Math.PI * 1.35);
+        c.stroke();
+        break;
+      }
+
+      // ================= NON-FOODS (15..29) =================
+      case 15: { // 長靴 (Rain Boot)
+        c.fillStyle = '#fdd835';
+        roundRectPath(c, -r * 0.36, -r * 0.82, r * 0.58, r * 1.35, r * 0.14);
+        c.fill();
+        roundRectPath(c, -r * 0.68, r * 0.12, r * 0.92, r * 0.56, r * 0.26);
+        c.fill();
+
+        c.fillStyle = '#e53935';
+        roundRectPath(c, -r * 0.4, -r * 0.84, r * 0.66, r * 0.16, r * 0.08);
+        c.fill();
+        roundRectPath(c, -r * 0.7, r * 0.56, r * 0.96, r * 0.16, r * 0.07);
+        c.fill();
+
+        [[-0.08, -0.42], [0.06, -0.1], [-0.14, 0.22], [-0.44, 0.35]].forEach(([dx, dy]) => {
+          c.beginPath();
+          c.arc(dx * r, dy * r, r * 0.08, 0, TAU);
+          c.fill();
+        });
+        break;
+      }
+      case 16: { // 石 (Stone)
+        c.fillStyle = '#90a4ae';
+        c.beginPath();
+        c.moveTo(-r * 0.82, r * 0.25);
+        c.quadraticCurveTo(-r * 0.75, -r * 0.58, -r * 0.05, -r * 0.66);
+        c.quadraticCurveTo(r * 0.78, -r * 0.6, r * 0.85, r * 0.22);
+        c.quadraticCurveTo(r * 0.65, r * 0.68, -r * 0.12, r * 0.66);
+        c.quadraticCurveTo(-r * 0.85, r * 0.62, -r * 0.82, r * 0.25);
+        c.closePath();
+        c.fill();
+
+        c.fillStyle = '#607d8b';
+        c.beginPath();
+        safeEllipse(c, r * 0.12, r * 0.26, r * 0.55, r * 0.28, -0.1);
+        c.fill();
+
+        c.fillStyle = '#cfd8dc';
+        c.beginPath();
+        safeEllipse(c, -r * 0.26, -r * 0.28, r * 0.26, r * 0.14, -0.3);
+        c.fill();
+
+        c.fillStyle = '#66bb6a';
+        c.beginPath();
+        c.arc(-r * 0.42, r * 0.42, r * 0.16, 0, TAU);
+        c.arc(-r * 0.24, r * 0.48, r * 0.13, 0, TAU);
+        c.fill();
+        break;
+      }
+      case 17: { // ラッパ (Trumpet)
+        c.rotate(-0.22);
+        c.strokeStyle = '#ffb300';
+        c.fillStyle = '#ffca28';
+        c.lineWidth = r * 0.16;
+        c.lineCap = 'round';
+
+        c.beginPath();
+        c.moveTo(-r * 0.86, 0);
+        c.lineTo(r * 0.36, 0);
+        c.stroke();
+
+        roundRectPath(c, -r * 0.38, 0, r * 0.65, r * 0.32, r * 0.16);
+        c.stroke();
+
+        c.beginPath();
+        c.moveTo(r * 0.25, -r * 0.11);
+        c.quadraticCurveTo(r * 0.68, -r * 0.18, r * 0.88, -r * 0.52);
+        c.lineTo(r * 0.88, r * 0.52);
+        c.quadraticCurveTo(r * 0.68, r * 0.18, r * 0.25, r * 0.11);
+        c.closePath();
+        c.fill();
+
+        c.fillStyle = '#fff8e1';
+        [-0.22, -0.04, 0.14].forEach((vx) => {
+          c.fillRect(vx * r - r * 0.04, -r * 0.32, r * 0.08, r * 0.28);
+          c.beginPath();
+          c.arc(vx * r, -r * 0.34, r * 0.08, 0, TAU);
+          c.fill();
+        });
+        break;
+      }
+      case 18: { // 時計 (Alarm Clock)
+        const ring = Math.sin(t * 14) * 0.05;
+        c.rotate(ring);
+
+        c.strokeStyle = '#37474f';
+        c.lineWidth = r * 0.12;
+        c.lineCap = 'round';
+        c.beginPath();
+        c.moveTo(-r * 0.42, r * 0.55); c.lineTo(-r * 0.56, r * 0.82);
+        c.moveTo(r * 0.42, r * 0.55); c.lineTo(r * 0.56, r * 0.82);
+        c.moveTo(0, -r * 0.68); c.lineTo(0, -r * 0.9);
+        c.stroke();
+
+        c.fillStyle = '#ffb300';
+        c.beginPath();
+        c.arc(-r * 0.52, -r * 0.56, r * 0.26, Math.PI * 0.8, Math.PI * 1.9);
+        c.fill();
+        c.beginPath();
+        c.arc(r * 0.52, -r * 0.56, r * 0.26, Math.PI * 1.1, Math.PI * 2.2);
+        c.fill();
+
+        c.fillStyle = '#00acc1';
+        c.beginPath();
+        c.arc(0, r * 0.06, r * 0.68, 0, TAU);
+        c.fill();
+
+        c.fillStyle = '#ffffff';
+        c.beginPath();
+        c.arc(0, r * 0.06, r * 0.52, 0, TAU);
+        c.fill();
+
+        c.strokeStyle = '#263238';
+        c.lineWidth = r * 0.09;
+        c.beginPath();
+        c.moveTo(0, r * 0.06);
+        c.lineTo(Math.cos(t * 1.5) * r * 0.34, r * 0.06 + Math.sin(t * 1.5) * r * 0.34);
+        c.moveTo(0, r * 0.06);
+        c.lineTo(r * 0.22, -r * 0.14);
+        c.stroke();
+        break;
+      }
+      case 19: { // 風船 (Balloon)
+        c.strokeStyle = '#e0e0e0';
+        c.lineWidth = 2;
+        c.beginPath();
+        c.moveTo(0, r * 0.45);
+        c.quadraticCurveTo(r * 0.22, r * 0.72, -r * 0.08, r * 0.96);
+        c.stroke();
+
+        c.fillStyle = '#ab47bc';
+        c.beginPath();
+        c.moveTo(-r * 0.14, r * 0.5);
+        c.lineTo(r * 0.14, r * 0.5);
+        c.lineTo(0, r * 0.34);
+        c.closePath();
+        c.fill();
+
+        c.beginPath();
+        safeEllipse(c, 0, -r * 0.18, r * 0.62, r * 0.72, 0);
+        c.fill();
+
+        c.fillStyle = 'rgba(255,255,255,0.5)';
+        c.beginPath();
+        safeEllipse(c, -r * 0.24, -r * 0.38, r * 0.14, r * 0.26, -0.35);
+        c.fill();
+        break;
+      }
+      case 20: { // 傘 (Umbrella)
+        c.strokeStyle = '#8d6e63';
+        c.lineWidth = r * 0.12;
+        c.lineCap = 'round';
+        c.beginPath();
+        c.moveTo(0, -r * 0.88);
+        c.lineTo(0, r * 0.68);
+        c.arc(-r * 0.18, r * 0.68, r * 0.18, 0, Math.PI);
+        c.stroke();
+
+        c.fillStyle = '#ff5252';
+        c.beginPath();
+        c.arc(0, -r * 0.04, r * 0.84, Math.PI, TAU);
+        c.closePath();
+        c.fill();
+
+        c.fillStyle = '#ffffff';
+        c.beginPath();
+        c.moveTo(0, -r * 0.88);
+        c.lineTo(-r * 0.34, -r * 0.04);
+        c.lineTo(r * 0.34, -r * 0.04);
+        c.closePath();
+        c.fill();
+        break;
+      }
+      case 21: { // 王冠 (Crown)
+        c.fillStyle = '#ffca28';
+        c.beginPath();
+        c.moveTo(-r * 0.76, r * 0.52);
+        c.lineTo(-r * 0.84, -r * 0.36);
+        c.lineTo(-r * 0.36, r * 0.06);
+        c.lineTo(0, -r * 0.58);
+        c.lineTo(r * 0.36, r * 0.06);
+        c.lineTo(r * 0.84, -r * 0.36);
+        c.lineTo(r * 0.76, r * 0.52);
+        c.closePath();
+        c.fill();
+
+        c.fillStyle = '#ffa000';
+        roundRectPath(c, -r * 0.78, r * 0.34, r * 1.56, r * 0.26, r * 0.08);
+        c.fill();
+
+        const gems = [[-0.84, -0.4, '#e53935'], [0, -0.62, '#1e88e5'], [0.84, -0.4, '#43a047'], [0, 0.47, '#e53935']];
+        gems.forEach(([gx, gy, col]) => {
+          c.fillStyle = col;
+          c.beginPath();
+          c.arc(gx * r, gy * r, r * 0.13, 0, TAU);
+          c.fill();
+        });
+        break;
+      }
+      case 22: { // 鍵 (Key)
+        c.rotate(0.45);
+        c.strokeStyle = '#ffb300';
+        c.lineWidth = r * 0.18;
+        c.lineCap = 'round';
+
+        c.beginPath();
+        c.arc(0, -r * 0.48, r * 0.34, 0, TAU);
+        c.stroke();
+
+        c.beginPath();
+        c.moveTo(0, -r * 0.14);
+        c.lineTo(0, r * 0.82);
+        c.moveTo(0, r * 0.48);
+        c.lineTo(r * 0.34, r * 0.48);
+        c.moveTo(0, r * 0.76);
+        c.lineTo(r * 0.26, r * 0.76);
+        c.stroke();
+        break;
+      }
+      case 23: { // 電球 (Lightbulb)
+        const pulse = 0.22 + Math.sin(t * 5) * 0.1;
+        c.fillStyle = `rgba(255, 241, 118, ${pulse})`;
+        c.beginPath();
+        c.arc(0, -r * 0.16, r * 0.94, 0, TAU);
+        c.fill();
+
+        c.fillStyle = '#90a4ae';
+        roundRectPath(c, -r * 0.26, r * 0.38, r * 0.52, r * 0.44, r * 0.1);
+        c.fill();
+
+        c.fillStyle = '#ffee58';
+        c.beginPath();
+        c.arc(0, -r * 0.2, r * 0.58, 0, TAU);
+        c.fill();
+        c.fillRect(-r * 0.26, r * 0.14, r * 0.52, r * 0.28);
+
+        c.strokeStyle = '#f57f17';
+        c.lineWidth = 2.2;
+        c.beginPath();
+        c.moveTo(-r * 0.16, r * 0.34);
+        c.lineTo(-r * 0.16, -r * 0.12);
+        c.lineTo(0, -r * 0.26);
+        c.lineTo(r * 0.16, -r * 0.12);
+        c.lineTo(r * 0.16, r * 0.34);
+        c.stroke();
+        break;
+      }
+      case 24: { // 本 (Book)
+        c.rotate(-0.1);
+        c.fillStyle = '#3949ab';
+        roundRectPath(c, -r * 0.66, -r * 0.76, r * 1.32, r * 1.52, r * 0.14);
+        c.fill();
+
+        c.fillStyle = '#ffffff';
+        roundRectPath(c, -r * 0.52, r * 0.48, r * 1.14, r * 0.2, r * 0.08);
+        c.fill();
+
+        c.fillStyle = '#283593';
+        c.fillRect(-r * 0.66, -r * 0.76, r * 0.22, r * 1.52);
+
+        c.fillStyle = '#ffd54f';
+        drawStarShape(c, r * 0.08, -r * 0.12, r * 0.32, r * 0.15, 5);
+        c.fill();
+        break;
+      }
+      case 25: { // じょうろ (Watering Can)
+        c.strokeStyle = '#26a69a';
+        c.lineWidth = r * 0.13;
+        c.beginPath();
+        c.arc(r * 0.36, -r * 0.1, r * 0.38, -Math.PI * 0.7, Math.PI * 0.6);
+        c.stroke();
+
+        c.beginPath();
+        c.moveTo(-r * 0.25, r * 0.2);
+        c.lineTo(-r * 0.78, -r * 0.32);
+        c.stroke();
+
+        c.fillStyle = '#80cbc4';
+        c.beginPath();
+        safeEllipse(c, -r * 0.82, -r * 0.38, r * 0.12, r * 0.22, -0.7);
+        c.fill();
+
+        c.fillStyle = '#4db6ac';
+        roundRectPath(c, -r * 0.38, -r * 0.35, r * 0.82, r * 0.94, r * 0.14);
+        c.fill();
+        break;
+      }
+      case 26: { // 磁石 (Magnet)
+        c.rotate(0.25);
+        c.lineWidth = r * 0.34;
+        c.lineCap = 'butt';
+        c.strokeStyle = '#e53935';
+        c.beginPath();
+        c.arc(0, -r * 0.12, r * 0.52, Math.PI, TAU);
+        c.lineTo(r * 0.52, r * 0.42);
+        c.moveTo(-r * 0.52, -r * 0.12);
+        c.lineTo(-r * 0.52, r * 0.42);
+        c.stroke();
+
+        c.fillStyle = '#eceff1';
+        c.fillRect(-r * 0.69, r * 0.38, r * 0.34, r * 0.28);
+        c.fillRect(r * 0.35, r * 0.38, r * 0.34, r * 0.28);
+        break;
+      }
+      case 27: { // ロケットおもちゃ (Toy Rocket - Noon unlock)
+        c.rotate(0.22);
+        c.fillStyle = '#ff7043';
+        c.beginPath();
+        c.moveTo(-r * 0.42, r * 0.28);
+        c.lineTo(-r * 0.82, r * 0.72);
+        c.lineTo(-r * 0.32, r * 0.64);
+        c.closePath();
+        c.fill();
+
+        c.beginPath();
+        c.moveTo(r * 0.42, r * 0.28);
+        c.lineTo(r * 0.82, r * 0.72);
+        c.lineTo(r * 0.32, r * 0.64);
+        c.closePath();
+        c.fill();
+
+        c.fillStyle = '#eceff1';
+        c.beginPath();
+        safeEllipse(c, 0, 0, r * 0.48, r * 0.78, 0);
+        c.fill();
+
+        c.fillStyle = '#e53935';
+        c.beginPath();
+        c.moveTo(-r * 0.39, -r * 0.42);
+        c.quadraticCurveTo(0, -r * 1.12, r * 0.39, -r * 0.42);
+        c.closePath();
+        c.fill();
+
+        c.fillStyle = '#29b6f6';
+        c.strokeStyle = '#90a4ae';
+        c.lineWidth = 2;
+        c.beginPath();
+        c.arc(0, -r * 0.04, r * 0.22, 0, TAU);
+        c.fill();
+        c.stroke();
+        break;
+      }
+      case 28: { // アヒルのおもちゃ (Rubber Duck - Sunset unlock)
+        c.fillStyle = '#ffee58';
+        c.beginPath();
+        safeEllipse(c, r * 0.08, r * 0.28, r * 0.68, r * 0.46, 0);
+        c.fill();
+
+        c.beginPath();
+        c.moveTo(r * 0.56, r * 0.16);
+        c.lineTo(r * 0.84, -r * 0.14);
+        c.lineTo(r * 0.65, r * 0.38);
+        c.closePath();
+        c.fill();
+
+        c.beginPath();
+        c.arc(-r * 0.26, -r * 0.24, r * 0.42, 0, TAU);
+        c.fill();
+
+        c.fillStyle = '#ff7043';
+        c.beginPath();
+        safeEllipse(c, -r * 0.68, -r * 0.2, r * 0.24, r * 0.12, 0);
+        c.fill();
+
+        c.fillStyle = '#263238';
+        c.beginPath();
+        c.arc(-r * 0.36, -r * 0.3, r * 0.08, 0, TAU);
+        c.fill();
+        break;
+      }
+      case 29: { // 太鼓 (Toy Drum - Night unlock)
+        c.fillStyle = '#e53935';
+        roundRectPath(c, -r * 0.76, -r * 0.42, r * 1.52, r * 0.94, r * 0.14);
+        c.fill();
+
+        c.fillStyle = '#fff8e1';
+        c.beginPath();
+        safeEllipse(c, 0, -r * 0.42, r * 0.76, r * 0.22, 0);
+        c.fill();
+
+        c.strokeStyle = '#ffd54f';
+        c.lineWidth = 2.5;
+        c.beginPath();
+        c.moveTo(-r * 0.72, -r * 0.34);
+        c.lineTo(-r * 0.38, r * 0.48);
+        c.lineTo(0, -r * 0.24);
+        c.lineTo(r * 0.38, r * 0.48);
+        c.lineTo(r * 0.72, -r * 0.34);
+        c.stroke();
+
+        c.strokeStyle = '#8d6e63';
+        c.lineWidth = r * 0.11;
+        c.lineCap = 'round';
+        c.beginPath();
+        c.moveTo(-r * 0.56, -r * 0.82); c.lineTo(r * 0.08, -r * 0.42);
+        c.moveTo(r * 0.56, -r * 0.82); c.lineTo(-r * 0.08, -r * 0.42);
+        c.stroke();
+        break;
+      }
+    }
+
+    c.restore();
+  }
+
+  // =========================================================
+  // Combination Evaluation (Core Absurd Gourmet Discovery)
+  // =========================================================
+  let totalHits = 0;
+
+  function evaluatePair(idA, idB) {
+    const lo = Math.min(idA, idB);
+    const hi = Math.max(idA, idB);
+    const foodA = isFoodItem(idA);
+    const foodB = isFoodItem(idB);
+
+    if (lo === hi) {
+      return foodA ? { result: 'normal', key: `${lo}-${hi}` } : { result: 'dislike', key: `${lo}-${hi}` };
+    }
+
+    // Food + Non-Food: Core absurd gourmet discovery!
+    if (foodA !== foodB) {
+      if (totalHits === 0) {
+        return { result: 'hit', variant: (lo + hi) % 6, key: `${lo}-${hi}` };
+      }
+      const h = (lo * 7 + hi * 13) % 10;
+      if (h < 7) {
+        return { result: 'hit', variant: (lo * 3 + hi * 5) % 6, key: `${lo}-${hi}` };
+      }
+      return { result: 'dislike', key: `${lo}-${hi}` };
+    }
+
+    // Non-Food + Non-Food
+    if (!foodA && !foodB) {
+      const h = (lo * 11 + hi * 5) % 10;
+      if (h < 4) {
+        return { result: 'hit', variant: (lo + hi) % 6, key: `${lo}-${hi}` };
+      }
+      return { result: 'dislike', key: `${lo}-${hi}` };
+    }
+
+    // Food + Food
+    const h = (lo * 5 + hi * 9) % 10;
+    if (h < 4) {
+      return { result: 'hit', variant: (lo + hi) % 6, key: `${lo}-${hi}` };
+    }
+    if (h === 9) {
+      return { result: 'dislike', key: `${lo}-${hi}` };
+    }
+    return { result: 'normal', key: `${lo}-${hi}` };
+  }
+
+  // =========================================================
+  // 4 Time Stages (Reachable within normal ~1 minute play session!)
+  // =========================================================
+  // Stage advances every 16 seconds OR faster as the monster eats meals!
+  const STAGES = [
+    { // 0: 朝の野原 (Morning Meadow)
+      skyTop: '#64b5f6', skyMid: '#b3e5fc', skyBot: '#fff9c4',
+      hillBack: '#81c784', hillMid: '#66bb6a', hillFront: '#4caf50',
+      plankTop: '#e6a85c', plankSide: '#b87632', postCol: '#8d5524'
+    },
+    { // 1: 昼の市場 (Noon Market)
+      skyTop: '#29b6f6', skyMid: '#81d4fa', skyBot: '#e1f5fe',
+      hillBack: '#66bb6a', hillMid: '#43a047', hillFront: '#388e3c',
+      plankTop: '#f09d51', plankSide: '#c46929', postCol: '#a3481c'
+    },
+    { // 2: 夕方の丘 (Sunset Hill)
+      skyTop: '#5c6bc0', skyMid: '#ff8a65', skyBot: '#ffd54f',
+      hillBack: '#8d6e63', hillMid: '#7cb342', hillFront: '#558b2f',
+      plankTop: '#d4824e', plankSide: '#964e2a', postCol: '#6d361d'
+    },
+    { // 3: 夜の星空 (Starry Night)
+      skyTop: '#0d1b3e', skyMid: '#1d3567', skyBot: '#314e89',
+      hillBack: '#1f4052', hillMid: '#1b4d4a', hillFront: '#163d35',
+      plankTop: '#6272b8', plankSide: '#3f4c8a', postCol: '#293266'
+    }
+  ];
+
+  let currentStage = 0;
+  let prevStage = 0;
+  let stageBlend = 0;
+  let isTransitioningStage = false;
+  let stageProgress = 0;         // 0..1 progress within current stage
+  const STAGE_DURATION = 16.0;   // 16s base (plus meal boosts -> reaches Night smoothly in ~35-45s of play!)
+
+  function advanceStage() {
+    prevStage = currentStage;
+    currentStage = (currentStage + 1) % 4;
+    stageBlend = 0;
+    isTransitioningStage = true;
+    stageProgress = 0;
+    SoundFX.stageChime();
+    layoutShelves(true);
+  }
+
+  function addStageMealBoost(amount) {
+    if (isTransitioningStage) return;
+    stageProgress += amount;
+    if (stageProgress >= 1.0 && currentStage < 3) {
+      advanceStage();
+    } else if (stageProgress >= 1.0 && currentStage === 3) {
+      stageProgress = 0;
+      advanceStage();
+    }
+  }
+
+  function getBlendedPalette() {
+    if (!isTransitioningStage) return STAGES[currentStage];
+    const A = STAGES[prevStage];
+    const B = STAGES[currentStage];
+    const t = stageBlend;
+    return {
+      skyTop: lerpColor(A.skyTop, B.skyTop, t),
+      skyMid: lerpColor(A.skyMid, B.skyMid, t),
+      skyBot: lerpColor(A.skyBot, B.skyBot, t),
+      hillBack: lerpColor(A.hillBack, B.hillBack, t),
+      hillMid: lerpColor(A.hillMid, B.hillMid, t),
+      hillFront: lerpColor(A.hillFront, B.hillFront, t),
+      plankTop: lerpColor(A.plankTop, B.plankTop, t),
+      plankSide: lerpColor(A.plankSide, B.plankSide, t),
+      postCol: lerpColor(A.postCol, B.postCol, t)
+    };
+  }
+
+  // Scenery Decorations (60+ animated elements visible through open shelves!)
+  const clouds = Array.from({ length: 5 }, (_, i) => ({
+    nx: i * 0.23 + 0.05,
+    ny: 0.08 + (i % 3) * 0.055,
+    scale: 0.75 + (i % 3) * 0.22,
+    speed: 0.012 + (i % 2) * 0.006
+  }));
+
+  const birds = Array.from({ length: 5 }, (_, i) => ({
+    nx: i * 0.22 + 0.1,
+    ny: 0.11 + (i % 3) * 0.06,
+    speed: (i % 2 === 0 ? 1 : -1) * (0.045 + i * 0.008),
+    phase: i * 1.4,
+    loopTimer: 0,
+    color: ['#ff7043', '#29b6f6', '#ffee58', '#ab47bc', '#66bb6a'][i]
+  }));
+
+  const trees = [
+    { nx: 0.05, layer: 0, type: 'round', scale: 0.9 },
+    { nx: 0.18, layer: 0, type: 'pine', scale: 0.86 },
+    { nx: 0.34, layer: 1, type: 'round', scale: 0.88 },
+    { nx: 0.46, layer: 0, type: 'round', scale: 1.0 },
+    { nx: 0.56, layer: 1, type: 'pine', scale: 0.95 },
+    { nx: 0.88, layer: 0, type: 'round', scale: 0.92 },
+    { nx: 0.95, layer: 1, type: 'pine', scale: 1.08 },
+    { nx: 0.49, layer: 2, type: 'round', scale: 0.82 }
+  ];
+
+  const flowers = Array.from({ length: 24 }, (_, i) => ({
+    nx: 0.025 + (i / 23) * 0.95,
+    nyOffset: (i % 4) * 0.018,
+    color: ['#ff80ab', '#ffd54f', '#ffffff', '#ea80fc', '#ff6e40', '#80d8ff'][i % 6],
+    phase: i * 0.9,
+    bounce: 0,
+    size: 0.82 + (i % 3) * 0.22
+  }));
+
+  const butterflies = Array.from({ length: 6 }, (_, i) => ({
+    nx: 0.12 + i * 0.14,
+    ny: 0.42 + (i % 3) * 0.12,
+    phase: i * 1.7,
+    color: ['#fff176', '#f48fb1', '#81d4fa'][i % 3]
+  }));
+
+  const fireflies = Array.from({ length: 14 }, (_, i) => ({
+    nx: 0.06 + (i * 0.07) % 0.9,
+    ny: 0.25 + (i * 0.13) % 0.55,
+    phase: i * 1.3
+  }));
+
+  const bgStars = Array.from({ length: 36 }, (_, i) => ({
+    nx: ((i * 73) % 97) / 97,
+    ny: ((i * 41) % 48) / 100 + 0.02,
+    r: 1.2 + (i % 3) * 0.9,
+    phase: i * 0.8
+  }));
+
+  // =========================================================
+  // Accumulations (溜まるもの 2種以上)
+  // (1) Bottom ribbon of large Hit combo illustrations (with tiny thin empty markers)
+  // (2) Visibly swelling belly + widening mouth (1 -> 2 simultaneous capacity) + sky stars
+  // =========================================================
+  const collectedCombos = [];
+  const accumulatedStars = [];
+  const flyingMedals = [];
+
+  function repositionAccumulatedStars() {
+    const count = accumulatedStars.length;
+    for (let i = 0; i < count; i++) {
+      const st = accumulatedStars[i];
+      const row = Math.floor(i / 14);
+      const col = i % 14;
+      const colsInRow = Math.min(14, count - row * 14);
+      const spanStart = W * 0.20;
+      const spanW = W * 0.74;
+      st.tx = spanStart + ((col + 0.5) / Math.max(1, colsInRow)) * spanW;
+      st.ty = H * (0.055 + row * 0.046) + Math.sin(col * 0.9) * 7;
+      if (!st.flying) {
+        st.x = st.tx;
+        st.y = st.ty;
+      }
+    }
+  }
+
+  // =========================================================
+  // Fix (1): 3 Thin Open Wooden Shelves (Background fully visible, compact width, 24..30 items)
+  // =========================================================
+  const shelfSlots = [];
+  const shelfPlanks = []; // 3 thin plank coordinates
+  const bouncingEnchantedItems = [];
+  const flyingNotes = [];
+  const spitBubbles = [];
+  const particles = [];
+
+  function layoutShelves(announceNew = false) {
+    const unlocked = getUnlockedItemIds(currentStage);
+    const count = unlocked.length; // 24 -> 26 -> 28 -> 30
+    const rows = 3;                // Strictly 3 thin shelves!
+    const cols = Math.ceil(count / rows); // 8 -> 9 -> 10
+
+    // Compact shelf zone (~36% width on left, open backdrop!)
+    const areaX = W * 0.022;
+    const areaW = W * 0.365;
+    const topY = H * 0.24;
+    const rowGap = H * 0.195;
+
+    const cellW = areaW / cols;
+    const itemR = clamp(Math.min(cellW * 0.44, rowGap * 0.30), 14, 24);
+
+    shelfPlanks.length = 0;
+    for (let r = 0; r < rows; r++) {
+      const plankY = topY + r * rowGap + itemR * 0.92;
+      shelfPlanks.push({
+        x: areaX - 6,
+        y: plankY,
+        w: areaW + 12,
+        h: 9
+      });
+    }
+
+    const oldIds = new Set(shelfSlots.map((s) => s.itemId));
+
+    while (shelfSlots.length < count) {
+      shelfSlots.push({
+        index: shelfSlots.length,
+        itemId: unlocked[shelfSlots.length],
+        x: 0,
+        y: 0,
+        r: itemR,
+        present: true,
+        respawnTimer: 0,
+        popScale: 0.05,
+        newGlow: 0,
+        phase: shelfSlots.length * 0.65
+      });
+    }
+    shelfSlots.length = count;
+
+    for (let i = 0; i < count; i++) {
+      const rIdx = i % rows;
+      const cIdx = Math.floor(i / rows);
+      const rowsItemsInThisRow = Math.ceil((count - rIdx) / rows);
+      const rowCellW = areaW / Math.max(1, rowsItemsInThisRow);
+
+      const slot = shelfSlots[i];
+      const id = unlocked[i];
+      const isNewlyAdded = announceNew && !oldIds.has(id);
+
+      slot.index = i;
+      slot.itemId = id;
+      slot.x = areaX + (cIdx + 0.5) * rowCellW;
+      slot.y = topY + rIdx * rowGap;
+      slot.r = itemR;
+      slot.row = rIdx;
+      if (isNewlyAdded) {
+        slot.present = true;
+        slot.popScale = 0.05;
+        slot.newGlow = 2.2;
+        spawnParticles(slot.x, slot.y, 'sparkle', 8);
+      }
+    }
+  }
+
+  // =========================================================
+  // Fix (2) & Layer Addition:
+  // Monster with Giant Mouth centered on its FACE + Glowing Drop-Target Ring
+  // + Visibly growing belly EVERY meal + Dual-item mouth unlock as belly swells!
+  // =========================================================
+  const DUAL_MOUTH_THRESHOLD = 2.0; // Unlocks dual-item wide gulp quickly during play!
+
+  const monster = {
+    mealsEaten: 0,
+    bellyPoints: 0,        // Grows EVERY time the monster eats! (Normal/Dislike +0.55, Hit +1.25)
+    bellyDisplay: 0,       // Smoothly animated belly size
+    bellyJiggle: 0,
+    dualUnlocked: false,
+    dualCelebrateTimer: 0, // Visual burst when mouth upgrades to 2-at-once!
+    state: 'idle',         // 'idle' | 'holding1' | 'chewing' | 'burping' | 'disliking' | 'gulping'
+    stateTimer: 0,
+    holdTimer: 0,
+    heldItems: [],
+    surpriseVariant: 0,
+    blinkTimer: 2.5,
+    blinkDur: 0,
+    breathPhase: 0,
+    lookX: 0,
+    lookY: 0,
+    mouthOpenAnim: 0.35,
+    munchTick: 0,
+    idleGestureTimer: 7
+  };
+
+  function isDualMouthActive() {
+    return monster.bellyPoints >= DUAL_MOUTH_THRESHOLD;
+  }
+
+  function getMonsterGeometry() {
+    // Belly visibly expands from 0 up to 12 points!
+    const bellyNorm = clamp(monster.bellyDisplay / 9.5, 0, 1.15);
+    const jiggle = Math.sin(globalTime * 18) * monster.bellyJiggle;
+    const sc = Math.min(W / 1024, H / 768);
+
+    const cx = W * 0.725;
+    const footY = H * 0.815;
+
+    // Head sits clearly above the round expandable belly so face & belly are distinct!
+    const headR = (128 + bellyNorm * 22) * sc;
+    const headCX = cx - 8 * sc;
+    const headCY = footY - (345 + bellyNorm * 28) * sc;
+
+    // Belly sits below head and swells dramatically outward & rounder every meal!
+    const bellyW = (138 + bellyNorm * 135) * sc * (1 + jiggle * 0.09);
+    const bellyH = (126 + bellyNorm * 88) * sc * (1 - jiggle * 0.07);
+    const bellyCX = cx - (6 + bellyNorm * 24) * sc;
+    const bellyCY = footY - bellyH * 0.88;
+
+    // Mouth is RIGHT IN THE CENTER OF THE FACE!
+    // And widens substantially as belly swells so 2 items fit side-by-side!
+    const mouthX = headCX - 4 * sc;
+    const mouthY = headCY + 22 * sc;
+    const mouthGrow = 1 + bellyNorm * 0.82;
+    const mouthRX = 56 * sc * mouthGrow;
+    const mouthRY = 44 * sc * (1 + bellyNorm * 0.55);
+
+    // Glowing drop-target ring around the face mouth
+    const targetRingR = Math.max(mouthRX, mouthRY) * 1.24 + 10 * sc;
+
+    return {
+      cx,
+      footY,
+      sc,
+      bellyNorm,
+      headCX,
+      headCY,
+      headR,
+      bellyCX,
+      bellyCY,
+      bellyW,
+      bellyH,
+      mouthX,
+      mouthY,
+      mouthRX,
+      mouthRY,
+      targetRingR
+    };
+  }
+
+  function growMonsterBelly(delta) {
+    const wasDual = isDualMouthActive();
+    monster.mealsEaten++;
+    monster.bellyPoints = Math.min(12, monster.bellyPoints + delta);
+    monster.bellyJiggle = 1.05;
+    SoundFX.bellyGrow();
+
+    const g = getMonsterGeometry();
+    // Visual belly growth sparkles around tummy
+    spawnParticles(g.bellyCX, g.bellyCY, 'bellyRing', 1);
+
+    if (!wasDual && isDualMouthActive()) {
+      monster.dualUnlocked = true;
+      monster.dualCelebrateTimer = 2.4;
+      SoundFX.mouthLevelUp();
+      spawnParticles(g.mouthX, g.mouthY, 'sparkle', 16);
+    }
+  }
+
+  function feedItemsToMonster(itemIds) {
+    if (!itemIds || itemIds.length === 0) return;
+
+    for (const id of itemIds) {
+      if (monster.heldItems.length < 2) {
+        monster.heldItems.push(id);
+      }
+    }
+
+    SoundFX.munch(monster.heldItems.length);
+    monster.bellyJiggle = Math.max(monster.bellyJiggle, 0.42);
+
+    if (monster.heldItems.length >= 2) {
+      monster.state = 'chewing';
+      monster.stateTimer = 0.86;
+      monster.munchTick = 0;
+    } else {
+      monster.state = 'holding1';
+      monster.holdTimer = 5.4; // Plenty of time to feed a 2nd item!
+    }
+  }
+
+  function resolveMonsterMeal() {
+    const g = getMonsterGeometry();
+
+    if (monster.heldItems.length === 1) {
+      // Single item -> Tasty gulp + visible belly growth + time stage boost!
+      monster.state = 'gulping';
+      monster.stateTimer = 0.78;
+      monster.heldItems = [];
+      SoundFX.normalGulp();
+      growMonsterBelly(0.65);
+      addStageMealBoost(0.24);
+      spawnParticles(g.mouthX, g.mouthY - 28, 'heart', 3);
+      return;
+    }
+
+    const [idA, idB] = monster.heldItems;
+    const outcome = evaluatePair(idA, idB);
+
+    if (outcome.result === 'hit') {
+      totalHits++;
+      monster.state = 'burping';
+      monster.stateTimer = 1.65;
+      monster.surpriseVariant = outcome.variant;
+      SoundFX.burpAndFanfare(outcome.variant);
+
+      // Big visible belly expansion + stage progression!
+      growMonsterBelly(1.25);
+      addStageMealBoost(0.38);
+
+      spawnParticles(g.mouthX, g.mouthY, 'burpWave', 2);
+      spawnParticles(g.mouthX, g.mouthY, 'sparkle', 16);
+
+      // (1) Fly large combo illustration down to bottom collection ribbon!
+      const slotIdx = collectedCombos.length;
+      const badgePos = getComboBadgePosition(slotIdx, slotIdx + 1);
+      flyingMedals.push({
+        idA,
+        idB,
+        key: outcome.key,
+        sx: g.mouthX,
+        sy: g.mouthY,
+        tx: badgePos.x,
+        ty: badgePos.y,
+        t: 0
+      });
+
+      // (2) Launch 3 stars up into the sky garland!
+      for (let s = 0; s < 3; s++) {
+        accumulatedStars.push({
+          x: g.mouthX,
+          y: g.mouthY,
+          sx: g.mouthX + (Math.random() - 0.5) * 40,
+          sy: g.mouthY + (Math.random() - 0.5) * 30,
+          tx: W * 0.5,
+          ty: H * 0.08,
+          flying: true,
+          t: -s * 0.12,
+          r: clamp(Math.min(W, H) * 0.022, 12, 20),
+          rot: Math.random() * TAU,
+          phase: Math.random() * TAU,
+          hue: [48, 330, 190, 85][(totalHits + s) % 4],
+          chime: 0
+        });
+      }
+      repositionAccumulatedStars();
+
+      // (3) Chain reaction: Launch musical notes to bounce shelf items toward the face mouth!
+      launchChainNotes(g.mouthX, g.mouthY);
+
+      monster.heldItems = [];
+    } else if (outcome.result === 'dislike') {
+      monster.state = 'disliking';
+      monster.stateTimer = 1.4;
+      monster.bellyJiggle = 0.55;
+      SoundFX.dislike();
+      addStageMealBoost(0.2);
+
+      [idA, idB].forEach((itemId, idx) => {
+        spitBubbles.push({
+          itemId,
+          x: g.mouthX - 24,
+          y: g.mouthY + (idx === 0 ? -16 : 18),
+          vx: -125 - idx * 45,
+          vy: -45 + idx * 45,
+          r: clamp(g.sc * 29, 21, 33),
+          life: 2.1,
+          maxLife: 2.1
+        });
+      });
+      monster.heldItems = [];
+    } else {
+      // Normal pair -> Tasty gulp + visible belly growth!
+      monster.state = 'gulping';
+      monster.stateTimer = 0.85;
+      monster.heldItems = [];
+      SoundFX.normalGulp();
+      growMonsterBelly(0.85);
+      addStageMealBoost(0.28);
+      spawnParticles(g.mouthX, g.mouthY - 32, 'heart', 5);
+    }
+  }
+
+  function launchChainNotes(startX, startY) {
+    const candidates = shelfSlots.filter((s) => s.present);
+    if (candidates.length === 0) return;
+
+    const firstSlot = candidates[Math.floor(Math.random() * candidates.length)];
+    let secondSlot = null;
+    const hitPartners = candidates.filter(
+      (s) => s !== firstSlot && evaluatePair(firstSlot.itemId, s.itemId).result === 'hit'
+    );
+    if (hitPartners.length > 0) {
+      secondSlot = hitPartners[Math.floor(Math.random() * hitPartners.length)];
+    } else if (candidates.length > 1) {
+      const others = candidates.filter((s) => s !== firstSlot);
+      secondSlot = others[Math.floor(Math.random() * others.length)];
+    }
+
+    const targets = [firstSlot, secondSlot].filter(Boolean);
+    targets.forEach((slot, idx) => {
+      flyingNotes.push({
+        sx: startX,
+        sy: startY,
+        tx: slot.x,
+        ty: slot.y,
+        slotIndex: slot.index,
+        autoEnterMouth: idx === 0 && bouncingEnchantedItems.length < 2,
+        doubleNote: idx === 1,
+        color: idx === 0 ? '#ff4081' : '#00e5ff',
+        t: -idx * 0.18,
+        dur: 0.72
+      });
+    });
+  }
+
+  function spawnEnchantedBounce(slot, autoEnter, color, doubleNote) {
+    if (!slot || !slot.present) return;
+    slot.present = false;
+    slot.respawnTimer = 1.35;
+
+    const g = getMonsterGeometry();
+    const hoverX = g.mouthX - g.targetRingR * 1.3 - bouncingEnchantedItems.length * 46;
+    const hoverY = g.mouthY + (bouncingEnchantedItems.length % 2 === 0 ? -22 : 28);
+
+    bouncingEnchantedItems.push({
+      itemId: slot.itemId,
+      sx: slot.x,
+      sy: slot.y,
+      x: slot.x,
+      y: slot.y,
+      tx: autoEnter ? g.mouthX : hoverX,
+      ty: autoEnter ? g.mouthY : hoverY,
+      r: clamp(slot.r * 1.25, 20, 30),
+      t: 0,
+      hopDur: 1.4,
+      hops: 3,
+      lastHopIdx: -1,
+      autoEnter,
+      hoverLife: 8.0,
+      color,
+      doubleNote,
+      phase: Math.random() * TAU
+    });
+  }
+
+  function spawnParticles(x, y, type, count) {
+    for (let i = 0; i < count; i++) {
+      const a = (i / Math.max(1, count)) * TAU + Math.random() * 0.5;
+      const spd = type === 'burpWave' || type === 'bellyRing' ? 0 : 70 + Math.random() * 140;
+      particles.push({
+        x,
+        y,
+        vx: Math.cos(a) * spd,
+        vy: Math.sin(a) * spd - (type === 'heart' ? 65 : 20),
+        type,
+        life: type === 'burpWave' || type === 'bellyRing' ? 0.75 + i * 0.18 : 0.7 + Math.random() * 0.5,
+        maxLife: type === 'burpWave' || type === 'bellyRing' ? 0.75 + i * 0.18 : 1.1,
+        size: type === 'bellyRing' ? 50 : type === 'burpWave' ? 22 : 7 + Math.random() * 8,
+        color: ['#ffd54f', '#ff80ab', '#80d8ff', '#b9f6ca', '#ea80fc'][i % 5]
+      });
+    }
+  }
+
+  // =========================================================
+  // Fix (3): Bottom Collection Strip Layout
+  // Large collected combo badges + tiny thin empty dot markers!
+  // =========================================================
+  function getComboBadgePosition(idx, total) {
+    const stripX = W * 0.03;
+    const stripW = W * 0.94;
+    const stripH = H * 0.145;
+    const stripY = H - stripH * 0.54;
+
+    const badgeSpacing = 84;
+    const maxFit = Math.max(8, Math.floor((stripW - 40) / badgeSpacing));
+    const cols = Math.max(maxFit, total);
+    const step = Math.min(badgeSpacing, (stripW - 56) / Math.max(1, cols));
+
+    return {
+      x: stripX + 46 + idx * step,
+      y: stripY
+    };
+  }
+
+  // =========================================================
+  // Multi-Touch Drag & Tap Input (Supports 2-finger simultaneous drag + Big-Mouth 2-item scoop!)
+  // =========================================================
+  const activeDrags = new Map();
+  const tapFlyingItems = [];
+
+  function screenPoint(e) {
+    const rect = canvas.getBoundingClientRect();
+    return {
+      x: (e.clientX - rect.left) * (W / rect.width),
+      y: (e.clientY - rect.top) * (H / rect.height)
+    };
+  }
+
+  canvas.addEventListener('pointerdown', (e) => {
+    e.preventDefault();
+    SoundFX.unlock();
+    try { canvas.setPointerCapture(e.pointerId); } catch (_) {}
+
+    const pt = screenPoint(e);
+
+    // 1. Check musical-note bouncing items first
+    for (let i = bouncingEnchantedItems.length - 1; i >= 0; i--) {
+      const bi = bouncingEnchantedItems[i];
+      if (Math.hypot(pt.x - bi.x, pt.y - bi.y) <= bi.r * 1.6) {
+        bouncingEnchantedItems.splice(i, 1);
+        SoundFX.pickup();
+        activeDrags.set(e.pointerId, {
+          itemId: bi.itemId,
+          x: pt.x,
+          y: pt.y,
+          startX: pt.x,
+          startY: pt.y,
+          r: clamp(bi.r, 22, 30),
+          moved: false,
+          tandemItemId: null,
+          tandemX: pt.x,
+          tandemY: pt.y
+        });
+        return;
+      }
+    }
+
+    // 2. Check items on the 3 thin shelves
+    let bestSlot = null;
+    let bestDist = Infinity;
+    for (const slot of shelfSlots) {
+      if (!slot.present) continue;
+      const d = Math.hypot(pt.x - slot.x, pt.y - slot.y);
+      if (d <= slot.r * 1.55 && d < bestDist) {
+        bestDist = d;
+        bestSlot = slot;
+      }
+    }
+    if (bestSlot) {
+      bestSlot.present = false;
+      bestSlot.respawnTimer = 1.05;
+      SoundFX.pickup();
+      activeDrags.set(e.pointerId, {
+        itemId: bestSlot.itemId,
+        x: pt.x,
+        y: pt.y,
+        startX: pt.x,
+        startY: pt.y,
+        r: clamp(bestSlot.r * 1.32, 22, 30),
+        moved: false,
+        tandemItemId: null,
+        tandemX: pt.x,
+        tandemY: pt.y
+      });
+      return;
+    }
+
+    // 3. Check Sun / Moon stage orb (top-left)
+    const orbX = W * 0.075;
+    const orbY = H * 0.095;
+    if (Math.hypot(pt.x - orbX, pt.y - orbY) <= Math.min(W, H) * 0.07) {
+      advanceStage();
+      spawnParticles(orbX, orbY, 'sparkle', 10);
+      return;
+    }
+
+    // 4. Check accumulated sky stars
+    for (const st of accumulatedStars) {
+      if (!st.flying && Math.hypot(pt.x - st.x, pt.y - st.y) <= st.r * 1.7) {
+        st.chime = 1.0;
+        SoundFX.sparkle();
+        spawnParticles(st.x, st.y, 'sparkle', 6);
+        return;
+      }
+    }
+
+    // 5. Check bottom large collected combo badges
+    for (let i = 0; i < collectedCombos.length; i++) {
+      const pos = getComboBadgePosition(i, collectedCombos.length);
+      if (Math.hypot(pt.x - pos.x, pt.y - pos.y) <= 42) {
+        collectedCombos[i].bounce = 1.0;
+        SoundFX.noteBounce(i);
+        spawnParticles(pos.x, pos.y - 14, 'sparkle', 6);
+        return;
+      }
+    }
+
+    // 6. Check flying birds
+    for (const b of birds) {
+      const bx = b.nx * W;
+      const by = b.ny * H;
+      if (Math.hypot(pt.x - bx, pt.y - by) <= 38) {
+        b.loopTimer = 0.9;
+        SoundFX.chirp();
+        spawnParticles(bx, by, 'sparkle', 5);
+        return;
+      }
+    }
+
+    // 7. Check monster belly or head tap
+    const g = getMonsterGeometry();
+    const inBelly = Math.hypot((pt.x - g.bellyCX) / g.bellyW, (pt.y - g.bellyCY) / g.bellyH) <= 1.05;
+    const inHead = Math.hypot(pt.x - g.headCX, pt.y - g.headCY) <= g.headR * 1.05;
+    if (inBelly || inHead) {
+      monster.bellyJiggle = 1.1;
+      SoundFX.bellyBoing();
+      spawnParticles(pt.x, pt.y, 'heart', 4);
+      return;
+    }
+
+    // 8. Check flowers
+    for (const fl of flowers) {
+      const fx = fl.nx * W;
+      const fy = H * 0.815 + fl.nyOffset * H;
+      if (Math.hypot(pt.x - fx, pt.y - fy) <= 26) {
+        fl.bounce = 1.0;
+        SoundFX.noteBounce(Math.floor(fl.nx * 10));
+        spawnParticles(fx, fy - 12, 'sparkle', 4);
+        return;
+      }
+    }
+  });
+
+  canvas.addEventListener('pointermove', (e) => {
+    const drag = activeDrags.get(e.pointerId);
+    if (!drag) return;
+    const pt = screenPoint(e);
+    drag.x = pt.x;
+    drag.y = pt.y;
+    if (Math.hypot(pt.x - drag.startX, pt.y - drag.startY) > 12) {
+      drag.moved = true;
+    }
+
+    // Layer Mechanic: Once belly has swollen enough to widen the mouth (isDualMouthActive()),
+    // dragging an item across a second item links them into a glowing 2-item pair that goes into the mouth together!
+    if (
+      drag.moved &&
+      drag.tandemItemId === null &&
+      isDualMouthActive() &&
+      monster.heldItems.length === 0 &&
+      activeDrags.size === 1
+    ) {
+      for (const slot of shelfSlots) {
+        if (!slot.present) continue;
+        if (Math.hypot(pt.x - slot.x, pt.y - slot.y) <= slot.r * 1.2) {
+          slot.present = false;
+          slot.respawnTimer = 1.1;
+          drag.tandemItemId = slot.itemId;
+          drag.tandemX = slot.x;
+          drag.tandemY = slot.y;
+          SoundFX.tandemLink();
+          spawnParticles(slot.x, slot.y, 'sparkle', 7);
+          break;
+        }
+      }
+    }
+  });
+
+  function finishDrag(e) {
+    const drag = activeDrags.get(e.pointerId);
+    if (!drag) return;
+    activeDrags.delete(e.pointerId);
+
+    const g = getMonsterGeometry();
+    const distToMouth = Math.hypot(drag.x - g.mouthX, drag.y - g.mouthY);
+    const acceptRadius = g.targetRingR * 1.38 + 28;
+
+    // Quick tap on shelf item -> hop straight into the glowing mouth!
+    if (!drag.moved) {
+      SoundFX.tapHop();
+      tapFlyingItems.push({
+        itemId: drag.itemId,
+        sx: drag.x,
+        sy: drag.y,
+        r: drag.r,
+        t: 0,
+        dur: 0.48
+      });
+      return;
+    }
+
+    const onHead = Math.hypot(drag.x - g.headCX, drag.y - g.headCY) <= g.headR * 1.2;
+
+    if (distToMouth <= acceptRadius || onHead) {
+      const itemsToFeed = [drag.itemId];
+      if (drag.tandemItemId !== null) itemsToFeed.push(drag.tandemItemId);
+
+      if (monster.state === 'idle' || monster.state === 'holding1') {
+        feedItemsToMonster(itemsToFeed);
+      } else if (monster.state === 'chewing' && monster.heldItems.length === 1) {
+        feedItemsToMonster([itemsToFeed[0]]);
+      } else {
+        itemsToFeed.forEach((id, idx) => {
+          tapFlyingItems.push({
+            itemId: id,
+            sx: drag.x + idx * 26,
+            sy: drag.y,
+            r: drag.r,
+            t: -0.32 - idx * 0.12,
+            dur: 0.5
+          });
+        });
+      }
+    } else {
+      spawnParticles(drag.x, drag.y, 'sparkle', 5);
+      if (drag.tandemItemId !== null) {
+        spawnParticles(drag.tandemX, drag.tandemY, 'sparkle', 4);
+      }
+    }
+  }
+
+  canvas.addEventListener('pointerup', finishDrag);
+  canvas.addEventListener('pointercancel', finishDrag);
+
+  function resize() {
+    W = Math.max(320, window.innerWidth);
+    H = Math.max(240, window.innerHeight);
+    DPR = Math.min(2, window.devicePixelRatio || 1);
+    canvas.width = Math.floor(W * DPR);
+    canvas.height = Math.floor(H * DPR);
+    ctx.setTransform(DPR, 0, 0, DPR, 0, 0);
+    layoutShelves(false);
+    repositionAccumulatedStars();
+  }
+  window.addEventListener('resize', resize);
+
+  // =========================================================
+  // Update Loop
+  // =========================================================
+  let globalTime = 0;
+  let lastTS = performance.now();
+
+  function update(dt) {
+    globalTime += dt;
+
+    // 4-Stage Time Progression (Morning -> Noon -> Sunset -> Night within normal play session!)
+    if (isTransitioningStage) {
+      stageBlend += dt * 0.65;
+      if (stageBlend >= 1) {
+        stageBlend = 1;
+        isTransitioningStage = false;
+      }
+    } else {
+      // Advances automatically over 16s per stage (48s to Night even without boosts, ~30s with meals!)
+      const rate = currentStage < 3 ? 1 / STAGE_DURATION : 1 / (STAGE_DURATION * 1.8);
+      stageProgress += dt * rate;
+      if (stageProgress >= 1.0) {
+        advanceStage();
+      }
+    }
+
+    if (monster.dualCelebrateTimer > 0) {
+      monster.dualCelebrateTimer = Math.max(0, monster.dualCelebrateTimer - dt);
+    }
+
+    // Clouds & Birds
+    for (const cl of clouds) {
+      cl.nx += cl.speed * dt;
+      if (cl.nx > 1.18) cl.nx = -0.18;
+    }
+    for (const b of birds) {
+      b.nx += b.speed * dt;
+      if (b.speed > 0 && b.nx > 1.12) b.nx = -0.12;
+      if (b.speed < 0 && b.nx < -0.12) b.nx = 1.12;
+      if (b.loopTimer > 0) b.loopTimer = Math.max(0, b.loopTimer - dt);
+    }
+
+    // Flowers & Collected Combo bounces
+    for (const fl of flowers) {
+      if (fl.bounce > 0) fl.bounce = Math.max(0, fl.bounce - dt * 2.4);
+    }
+    for (const cb of collectedCombos) {
+      if (cb.bounce > 0) cb.bounce = Math.max(0, cb.bounce - dt * 2.5);
+    }
+
+    // Shelf replenishment & new-item highlight
+    for (const slot of shelfSlots) {
+      if (!slot.present) {
+        slot.respawnTimer -= dt;
+        if (slot.respawnTimer <= 0) {
+          slot.present = true;
+          slot.popScale = 0.1;
+        }
+      } else if (slot.popScale < 1) {
+        slot.popScale = Math.min(1, slot.popScale + dt * 4.5);
+      }
+      if (slot.newGlow > 0) {
+        slot.newGlow = Math.max(0, slot.newGlow - dt);
+      }
+    }
+
+    // Active drag tandem follow + Big-Mouth vacuum pull when hovering right over glowing ring!
+    const g = getMonsterGeometry();
+    for (const drag of activeDrags.values()) {
+      if (drag.tandemItemId !== null) {
+        drag.tandemX = lerp(drag.tandemX, drag.x + drag.r * 1.45, clamp(dt * 15, 0, 1));
+        drag.tandemY = lerp(drag.tandemY, drag.y + drag.r * 0.15, clamp(dt * 15, 0, 1));
+      }
+    }
+
+    // Tap-to-hop flying items
+    for (let i = tapFlyingItems.length - 1; i >= 0; i--) {
+      const tf = tapFlyingItems[i];
+      tf.t += dt;
+      if (tf.t < 0) continue;
+      const p = clamp(tf.t / tf.dur, 0, 1);
+      tf.x = lerp(tf.sx, g.mouthX, p);
+      tf.y = lerp(tf.sy, g.mouthY, p) - Math.sin(p * Math.PI) * 105;
+      if (p >= 1) {
+        if (monster.state === 'idle' || monster.state === 'holding1') {
+          feedItemsToMonster([tf.itemId]);
+          tapFlyingItems.splice(i, 1);
+        } else if (monster.state === 'chewing' && monster.heldItems.length === 1) {
+          feedItemsToMonster([tf.itemId]);
+          tapFlyingItems.splice(i, 1);
+        } else {
+          tf.t = tf.dur - 0.08;
+        }
+      }
+    }
+
+    // Flying musical notes -> enchant shelf items
+    for (let i = flyingNotes.length - 1; i >= 0; i--) {
+      const fn = flyingNotes[i];
+      fn.t += dt;
+      if (fn.t < 0) continue;
+      const slot = shelfSlots[fn.slotIndex];
+      if (slot) {
+        fn.tx = slot.x;
+        fn.ty = slot.y;
+      }
+      const p = clamp(fn.t / fn.dur, 0, 1);
+      fn.x = lerp(fn.sx, fn.tx, p);
+      fn.y = lerp(fn.sy, fn.ty, p) - Math.sin(p * Math.PI) * 95;
+      if (p >= 1) {
+        SoundFX.noteBounce(fn.slotIndex);
+        if (slot && slot.present) {
+          spawnParticles(slot.x, slot.y, 'sparkle', 7);
+          spawnEnchantedBounce(slot, fn.autoEnterMouth, fn.color, fn.doubleNote);
+        }
+        flyingNotes.splice(i, 1);
+      }
+    }
+
+    // Bouncing Note-Enchanted Items (Chain mechanic!)
+    for (let i = bouncingEnchantedItems.length - 1; i >= 0; i--) {
+      const bi = bouncingEnchantedItems[i];
+      bi.t += dt;
+      if (bi.t <= bi.hopDur) {
+        const p = clamp(bi.t / bi.hopDur, 0, 1);
+        const targetX = bi.autoEnter ? g.mouthX : bi.tx;
+        const targetY = bi.autoEnter ? g.mouthY : bi.ty;
+        const hopWave = Math.abs(Math.sin(p * Math.PI * bi.hops));
+        const hopIdx = Math.floor(p * bi.hops);
+        if (hopIdx > bi.lastHopIdx && hopIdx < bi.hops) {
+          bi.lastHopIdx = hopIdx;
+          SoundFX.noteBounce(hopIdx + 2);
+          spawnParticles(bi.x, bi.y + bi.r * 0.6, 'sparkle', 3);
+        }
+        bi.x = lerp(bi.sx, targetX, p);
+        bi.y = lerp(bi.sy, targetY, p) - hopWave * (95 * (1 - p * 0.35));
+
+        if (p >= 1 && bi.autoEnter) {
+          if (monster.state === 'idle' || monster.state === 'holding1') {
+            feedItemsToMonster([bi.itemId]);
+            bouncingEnchantedItems.splice(i, 1);
+            continue;
+          } else {
+            bi.autoEnter = false;
+            bi.tx = g.mouthX - g.targetRingR * 1.25;
+            bi.ty = g.mouthY;
+          }
+        }
+      } else {
+        bi.hoverLife -= dt;
+        bi.x = lerp(bi.x, g.mouthX - g.targetRingR * 1.22 - i * 44, clamp(dt * 3.2, 0, 1));
+        bi.y = g.mouthY + (i % 2 === 0 ? -20 : 24) + Math.sin(globalTime * 6 + bi.phase) * 13;
+        // When mouth is wide enough for 2 items and holding 1 item, inhale pulls hovering note item right in!
+        if (isDualMouthActive() && monster.state === 'holding1' && monster.holdTimer < 4.5) {
+          feedItemsToMonster([bi.itemId]);
+          bouncingEnchantedItems.splice(i, 1);
+          continue;
+        }
+        if (bi.hoverLife <= 0) {
+          spawnParticles(bi.x, bi.y, 'sparkle', 5);
+          bouncingEnchantedItems.splice(i, 1);
+        }
+      }
+    }
+
+    // Flying combo medals -> bottom ribbon
+    for (let i = flyingMedals.length - 1; i >= 0; i--) {
+      const fm = flyingMedals[i];
+      fm.t += dt * 1.4;
+      const p = clamp(fm.t, 0, 1);
+      const pos = getComboBadgePosition(collectedCombos.length, collectedCombos.length + 1);
+      fm.x = lerp(fm.sx, pos.x, p);
+      fm.y = lerp(fm.sy, pos.y, p) - Math.sin(p * Math.PI) * 80;
+      if (p >= 1) {
+        collectedCombos.push({
+          idA: fm.idA,
+          idB: fm.idB,
+          key: fm.key,
+          bounce: 1.0
+        });
+        SoundFX.sparkle();
+        flyingMedals.splice(i, 1);
+      }
+    }
+
+    // Accumulated sky stars
+    for (const st of accumulatedStars) {
+      if (st.flying) {
+        st.t += dt * 1.15;
+        if (st.t >= 0) {
+          const p = clamp(st.t, 0, 1);
+          const ease = 1 - Math.pow(1 - p, 3);
+          st.x = lerp(st.sx, st.tx, ease);
+          st.y = lerp(st.sy, st.ty, ease) - Math.sin(p * Math.PI) * 55;
+          if (p >= 1) {
+            st.flying = false;
+            st.chime = 0.8;
+          }
+        }
+      } else {
+        st.x = lerp(st.x, st.tx, clamp(dt * 6, 0, 1));
+        st.y = lerp(st.y, st.ty, clamp(dt * 6, 0, 1));
+      }
+      if (st.chime > 0) st.chime = Math.max(0, st.chime - dt * 2.2);
+    }
+
+    // Spit soap bubbles
+    for (let i = spitBubbles.length - 1; i >= 0; i--) {
+      const sb = spitBubbles[i];
+      sb.life -= dt;
+      sb.x += sb.vx * dt;
+      sb.y += sb.vy * dt + Math.sin(globalTime * 5 + i) * 18 * dt;
+      sb.vx *= Math.pow(0.25, dt);
+      sb.vy *= Math.pow(0.35, dt);
+      if (sb.life <= 0) {
+        spawnParticles(sb.x, sb.y, 'sparkle', 6);
+        spitBubbles.splice(i, 1);
+      }
+    }
+
+    // Particles
+    for (let i = particles.length - 1; i >= 0; i--) {
+      const pt = particles[i];
+      pt.life -= dt;
+      pt.x += pt.vx * dt;
+      pt.y += pt.vy * dt;
+      if (pt.type === 'burpWave' || pt.type === 'bellyRing') {
+        pt.size += dt * 175;
+      }
+      if (pt.life <= 0) particles.splice(i, 1);
+    }
+
+    // Monster animations & state timers
+    monster.breathPhase += dt * 2.1;
+    monster.bellyDisplay = lerp(monster.bellyDisplay, monster.bellyPoints, clamp(dt * 4.8, 0, 1));
+    monster.bellyJiggle = Math.max(0, monster.bellyJiggle - dt * 1.9);
+
+    monster.blinkTimer -= dt;
+    if (monster.blinkTimer <= 0) {
+      monster.blinkDur = 0.16;
+      monster.blinkTimer = 2.6 + Math.random() * 3.2;
+    }
+    if (monster.blinkDur > 0) monster.blinkDur = Math.max(0, monster.blinkDur - dt);
+
+    // Eye gaze tracking
+    let targetLookX = g.mouthX - 140;
+    let targetLookY = g.mouthY;
+    if (activeDrags.size > 0) {
+      const firstDrag = activeDrags.values().next().value;
+      targetLookX = firstDrag.x;
+      targetLookY = firstDrag.y;
+    } else if (tapFlyingItems.length > 0 && tapFlyingItems[0].x !== undefined) {
+      targetLookX = tapFlyingItems[0].x;
+      targetLookY = tapFlyingItems[0].y;
+    } else if (bouncingEnchantedItems.length > 0) {
+      targetLookX = bouncingEnchantedItems[0].x;
+      targetLookY = bouncingEnchantedItems[0].y;
+    } else {
+      const bird = birds[Math.floor(globalTime * 0.25) % birds.length];
+      targetLookX = bird.nx * W;
+      targetLookY = bird.ny * H;
+    }
+    const dxLook = clamp((targetLookX - g.headCX) / (W * 0.4), -1, 1);
+    const dyLook = clamp((targetLookY - (g.headCY - g.headR * 0.35)) / (H * 0.4), -1, 1);
+    monster.lookX = lerp(monster.lookX, dxLook, clamp(dt * 7, 0, 1));
+    monster.lookY = lerp(monster.lookY, dyLook, clamp(dt * 7, 0, 1));
+
+    // Face Mouth Openness (Always clearly visible in the middle of the face, opens huge when dragging!)
+    const someoneApproaching =
+      activeDrags.size > 0 ||
+      tapFlyingItems.length > 0 ||
+      bouncingEnchantedItems.length > 0;
+
+    let wantMouthOpen = 0.44 + Math.sin(monster.breathPhase) * 0.06;
+    if (someoneApproaching && (monster.state === 'idle' || monster.state === 'holding1')) {
+      wantMouthOpen = 1.08;
+    } else if (monster.state === 'holding1') {
+      wantMouthOpen = 0.78; // Stays wide open so child sees 1st item inside & space for 2nd!
+    } else if (monster.state === 'burping') {
+      wantMouthOpen = 1.18;
+    } else if (monster.state === 'chewing') {
+      wantMouthOpen = 0.16 + Math.abs(Math.sin(globalTime * 16)) * 0.3;
+    } else if (monster.state === 'disliking') {
+      wantMouthOpen = monster.stateTimer < 0.85 ? 0.65 : 0.1;
+    } else {
+      monster.idleGestureTimer -= dt;
+      if (monster.idleGestureTimer < 0) {
+        wantMouthOpen = 0.86;
+        if (monster.idleGestureTimer < -1.1) monster.idleGestureTimer = 6 + Math.random() * 5;
+      }
+    }
+    monster.mouthOpenAnim = lerp(monster.mouthOpenAnim, wantMouthOpen, clamp(dt * 11, 0, 1));
+
+    if (monster.state === 'holding1') {
+      monster.holdTimer -= dt;
+      if (monster.holdTimer <= 0) {
+        resolveMonsterMeal();
+      }
+    } else if (monster.state === 'chewing') {
+      monster.stateTimer -= dt;
+      monster.munchTick += dt;
+      if (monster.munchTick >= 0.24) {
+        monster.munchTick = 0;
+        SoundFX.munch(Math.floor(monster.stateTimer * 10));
+      }
+      if (monster.stateTimer <= 0) {
+        resolveMonsterMeal();
+      }
+    } else if (
+      monster.state === 'burping' ||
+      monster.state === 'disliking' ||
+      monster.state === 'gulping'
+    ) {
+      monster.stateTimer -= dt;
+      if (monster.stateTimer <= 0) {
+        monster.state = 'idle';
+      }
+    }
+  }
+
+  // =========================================================
+  // Rendering: Sky, Scenery, Open 3-Tier Shelves, Monster, Bottom Strip
+  // =========================================================
+  function getNightAmount() {
+    if (!isTransitioningStage) return currentStage === 3 ? 1 : 0;
+    if (currentStage === 3) return stageBlend;
+    if (prevStage === 3) return 1 - stageBlend;
+    return 0;
+  }
+
+  function getStageWeight(idx) {
+    if (!isTransitioningStage) return currentStage === idx ? 1 : 0;
+    if (currentStage === idx) return stageBlend;
+    if (prevStage === idx) return 1 - stageBlend;
+    return 0;
+  }
+
+  function drawSkyAndScenery(pal) {
+    const grad = ctx.createLinearGradient(0, 0, 0, H * 0.84);
+    grad.addColorStop(0, pal.skyTop);
+    grad.addColorStop(0.55, pal.skyMid);
+    grad.addColorStop(1, pal.skyBot);
+    ctx.fillStyle = grad;
+    ctx.fillRect(0, 0, W, H);
+
+    const nightAmt = getNightAmount();
+    const sunsetAmt = getStageWeight(2);
+    const noonAmt = getStageWeight(1);
+
+    // Night Twinkling Stars
+    if (nightAmt > 0.02) {
+      ctx.save();
+      for (const s of bgStars) {
+        const tw = 0.45 + Math.sin(globalTime * 3.5 + s.phase) * 0.45;
+        ctx.fillStyle = `rgba(255, 250, 210, ${nightAmt * tw})`;
+        ctx.beginPath();
+        ctx.arc(s.nx * W, s.ny * H, s.r, 0, TAU);
+        ctx.fill();
+      }
+      const shootPhase = (globalTime * 0.2) % 1;
+      if (shootPhase < 0.16) {
+        const sp = shootPhase / 0.16;
+        const sx = W * (0.76 - sp * 0.35);
+        const sy = H * (0.05 + sp * 0.18);
+        ctx.strokeStyle = `rgba(255,255,220,${nightAmt * (1 - sp)})`;
+        ctx.lineWidth = 2.5;
+        ctx.beginPath();
+        ctx.moveTo(sx, sy);
+        ctx.lineTo(sx + 48, sy - 24);
+        ctx.stroke();
+      }
+      ctx.restore();
+    }
+
+    // Sun / Moon Interactive Stage Orb + Visual 4-Stage Cycle Arc (No text/numbers!)
+    const orbX = W * 0.075;
+    const orbY = H * 0.095;
+    const orbR = clamp(Math.min(W, H) * 0.038, 22, 34);
+
+    ctx.save();
+    ctx.translate(orbX, orbY);
+
+    // Visual progress ring around the Sun/Moon showing time flowing through the 4 stages!
+    ctx.strokeStyle = 'rgba(255,255,255,0.28)';
+    ctx.lineWidth = 4;
+    ctx.beginPath();
+    ctx.arc(0, 0, orbR * 1.48, 0, TAU);
+    ctx.stroke();
+
+    ctx.strokeStyle = nightAmt > 0.5 ? '#80d8ff' : '#fff59d';
+    ctx.lineWidth = 4.5;
+    ctx.lineCap = 'round';
+    ctx.beginPath();
+    ctx.arc(0, 0, orbR * 1.48, -Math.PI / 2, -Math.PI / 2 + clamp(stageProgress, 0.03, 1) * TAU);
+    ctx.stroke();
+
+    // 4 tiny stage pips around the ring (Morning, Noon, Sunset, Night)
+    const pipCols = ['#fff176', '#29b6f6', '#ff8a65', '#b388ff'];
+    for (let s = 0; s < 4; s++) {
+      const pa = -Math.PI / 2 + (s * TAU) / 4;
+      const px = Math.cos(pa) * orbR * 1.48;
+      const py = Math.sin(pa) * orbR * 1.48;
+      ctx.fillStyle = s <= currentStage ? pipCols[s] : 'rgba(255,255,255,0.35)';
+      ctx.beginPath();
+      ctx.arc(px, py, s === currentStage ? 5.5 : 3.8, 0, TAU);
+      ctx.fill();
+    }
+
+    if (nightAmt < 0.6) {
+      const sunCol = sunsetAmt > 0.5 ? '#ff7043' : '#ffd54f';
+      ctx.strokeStyle = sunCol;
+      ctx.lineWidth = 3;
+      ctx.lineCap = 'round';
+      for (let i = 0; i < 8; i++) {
+        const a = globalTime * 0.35 + (i * TAU) / 8;
+        ctx.beginPath();
+        ctx.moveTo(Math.cos(a) * orbR * 1.08, Math.sin(a) * orbR * 1.08);
+        ctx.lineTo(Math.cos(a) * orbR * 1.28, Math.sin(a) * orbR * 1.28);
+        ctx.stroke();
+      }
+      ctx.fillStyle = sunCol;
+      ctx.beginPath();
+      ctx.arc(0, 0, orbR * 0.92, 0, TAU);
+      ctx.fill();
+    } else {
+      ctx.fillStyle = '#fff59d';
+      ctx.beginPath();
+      ctx.arc(0, 0, orbR * 0.92, 0, TAU);
+      ctx.fill();
+      ctx.fillStyle = pal.skyTop;
+      ctx.beginPath();
+      ctx.arc(orbR * 0.34, -orbR * 0.14, orbR * 0.78, 0, TAU);
+      ctx.fill();
+    }
+    ctx.restore();
+
+    // Clouds
+    for (const cl of clouds) {
+      const cx = cl.nx * W;
+      const cy = cl.ny * H;
+      const cr = 25 * cl.scale;
+      ctx.fillStyle = nightAmt > 0.5
+        ? 'rgba(140, 165, 220, 0.25)'
+        : sunsetAmt > 0.4
+          ? 'rgba(255, 218, 185, 0.78)'
+          : 'rgba(255, 255, 255, 0.85)';
+      ctx.beginPath();
+      ctx.arc(cx, cy, cr, 0, TAU);
+      ctx.arc(cx + cr * 0.85, cy + cr * 0.1, cr * 0.78, 0, TAU);
+      ctx.arc(cx - cr * 0.82, cy + cr * 0.15, cr * 0.72, 0, TAU);
+      ctx.fill();
+    }
+
+    // Flying Birds / Night Owls
+    for (const b of birds) {
+      const bx = b.nx * W;
+      const by = b.ny * H + Math.sin(globalTime * 3.2 + b.phase) * 10;
+      const dir = b.speed >= 0 ? 1 : -1;
+      ctx.save();
+      ctx.translate(bx, by);
+      if (b.loopTimer > 0) {
+        ctx.rotate((1 - b.loopTimer / 0.9) * TAU * dir);
+      }
+      ctx.scale(dir, 1);
+      const flap = Math.sin(globalTime * 11 + b.phase);
+
+      if (nightAmt > 0.55) {
+        ctx.fillStyle = '#8d6e63';
+        ctx.beginPath();
+        safeEllipse(ctx, 0, 0, 15, 12, 0);
+        ctx.fill();
+        ctx.strokeStyle = '#6d4c41';
+        ctx.lineWidth = 4;
+        ctx.lineCap = 'round';
+        ctx.beginPath();
+        ctx.moveTo(-2, -2);
+        ctx.quadraticCurveTo(-8, -16 * flap, -18, -8 * flap);
+        ctx.stroke();
+        ctx.fillStyle = '#fff59d';
+        ctx.beginPath();
+        ctx.arc(7, -3, 4.2, 0, TAU);
+        ctx.fill();
+        ctx.fillStyle = '#1a237e';
+        ctx.beginPath();
+        ctx.arc(8, -3, 2, 0, TAU);
+        ctx.fill();
+      } else {
+        ctx.fillStyle = sunsetAmt > 0.5 ? '#4e342e' : b.color;
+        ctx.beginPath();
+        safeEllipse(ctx, 0, 0, 13, 8.5, 0);
+        ctx.fill();
+        ctx.beginPath();
+        ctx.moveTo(-10, 0);
+        ctx.lineTo(-19, -5);
+        ctx.lineTo(-18, 5);
+        ctx.closePath();
+        ctx.fill();
+
+        ctx.fillStyle = '#ffb300';
+        ctx.beginPath();
+        ctx.moveTo(12, -2);
+        ctx.lineTo(19, 1);
+        ctx.lineTo(12, 4);
+        ctx.closePath();
+        ctx.fill();
+
+        ctx.strokeStyle = sunsetAmt > 0.5 ? '#3e2723' : '#ffffff';
+        ctx.lineWidth = 3;
+        ctx.lineCap = 'round';
+        ctx.beginPath();
+        ctx.moveTo(-1, -1);
+        ctx.quadraticCurveTo(-5, -15 * flap, -12, -10 * flap);
+        ctx.stroke();
+
+        ctx.fillStyle = '#263238';
+        ctx.beginPath();
+        ctx.arc(7, -2, 2, 0, TAU);
+        ctx.fill();
+      }
+      ctx.restore();
+    }
+
+    // Back Hill + Trees (Now clearly visible right behind the open 3-tier shelves!)
+    ctx.fillStyle = pal.hillBack;
+    ctx.beginPath();
+    ctx.moveTo(0, H);
+    ctx.lineTo(0, H * 0.63);
+    ctx.quadraticCurveTo(W * 0.25, H * 0.51, W * 0.55, H * 0.62);
+    ctx.quadraticCurveTo(W * 0.82, H * 0.71, W, H * 0.56);
+    ctx.lineTo(W, H);
+    ctx.closePath();
+    ctx.fill();
+
+    drawLayerTrees(0, H * 0.59, nightAmt);
+
+    // Sunset Windmill
+    if (sunsetAmt > 0.05 || nightAmt > 0.05) {
+      const wmAlpha = Math.max(sunsetAmt, nightAmt * 0.75);
+      const wx = W * 0.485;
+      const wy = H * 0.605;
+      ctx.save();
+      ctx.globalAlpha = wmAlpha;
+      ctx.fillStyle = nightAmt > 0.5 ? '#263238' : '#8d6e63';
+      ctx.beginPath();
+      ctx.moveTo(wx - 20, wy + 24);
+      ctx.lineTo(wx - 12, wy - 50);
+      ctx.lineTo(wx + 12, wy - 50);
+      ctx.lineTo(wx + 20, wy + 24);
+      ctx.closePath();
+      ctx.fill();
+
+      ctx.fillStyle = '#ffe082';
+      ctx.fillRect(wx - 5, wy - 24, 10, 13);
+
+      ctx.translate(wx, wy - 46);
+      ctx.rotate(globalTime * 0.75);
+      ctx.strokeStyle = nightAmt > 0.5 ? '#90a4ae' : '#ffe0b2';
+      ctx.lineWidth = 3.2;
+      for (let k = 0; k < 4; k++) {
+        ctx.rotate(Math.PI / 2);
+        ctx.beginPath();
+        ctx.moveTo(0, 0);
+        ctx.lineTo(0, -42);
+        ctx.stroke();
+        ctx.fillStyle = 'rgba(255, 243, 224, 0.65)';
+        ctx.fillRect(2, -40, 10, 26);
+      }
+      ctx.restore();
+    }
+
+    // Mid Hill + Trees
+    ctx.fillStyle = pal.hillMid;
+    ctx.beginPath();
+    ctx.moveTo(0, H);
+    ctx.lineTo(0, H * 0.72);
+    ctx.quadraticCurveTo(W * 0.36, H * 0.63, W * 0.68, H * 0.73);
+    ctx.quadraticCurveTo(W * 0.88, H * 0.78, W, H * 0.69);
+    ctx.lineTo(W, H);
+    ctx.closePath();
+    ctx.fill();
+
+    drawLayerTrees(1, H * 0.70, nightAmt);
+
+    // Noon Market Bunting Flags
+    if (noonAmt > 0.05) {
+      ctx.save();
+      ctx.globalAlpha = noonAmt;
+      ctx.strokeStyle = '#795548';
+      ctx.lineWidth = 2;
+      ctx.beginPath();
+      ctx.moveTo(W * 0.40, H * 0.13);
+      ctx.quadraticCurveTo(W * 0.69, H * 0.23, W * 0.98, H * 0.11);
+      ctx.stroke();
+      const flagCols = ['#ef5350', '#ffca28', '#29b6f6', '#66bb6a', '#ab47bc'];
+      for (let f = 0; f < 11; f++) {
+        const t = (f + 0.5) / 11;
+        const fx = lerp(W * 0.40, W * 0.98, t);
+        const fy = (1 - t) * (1 - t) * (H * 0.13) + 2 * (1 - t) * t * (H * 0.23) + t * t * (H * 0.11);
+        const sway = Math.sin(globalTime * 3 + f) * 4;
+        ctx.fillStyle = flagCols[f % flagCols.length];
+        ctx.beginPath();
+        ctx.moveTo(fx - 10, fy);
+        ctx.lineTo(fx + 10, fy);
+        ctx.lineTo(fx + sway, fy + 21);
+        ctx.closePath();
+        ctx.fill();
+      }
+      ctx.restore();
+    }
+
+    // Night Hanging Lanterns
+    if (nightAmt > 0.05) {
+      ctx.save();
+      ctx.globalAlpha = nightAmt;
+      for (let l = 0; l < 6; l++) {
+        const lx = W * (0.45 + l * 0.098);
+        const ly = H * 0.14 + Math.sin(l * 0.7) * 14;
+        const swing = Math.sin(globalTime * 2.2 + l) * 6;
+        ctx.strokeStyle = 'rgba(255,255,255,0.35)';
+        ctx.lineWidth = 1.5;
+        ctx.beginPath();
+        ctx.moveTo(lx, 0);
+        ctx.lineTo(lx + swing, ly);
+        ctx.stroke();
+
+        ctx.fillStyle = 'rgba(255, 213, 79, 0.24)';
+        ctx.beginPath();
+        ctx.arc(lx + swing, ly + 12, 24, 0, TAU);
+        ctx.fill();
+
+        ctx.fillStyle = l % 2 === 0 ? '#ffb74d' : '#ff8a65';
+        roundRectPath(ctx, lx + swing - 9, ly, 18, 22, 7);
+        ctx.fill();
+      }
+      ctx.restore();
+    }
+
+    // Front Meadow Ground
+    ctx.fillStyle = pal.hillFront;
+    ctx.beginPath();
+    ctx.moveTo(0, H);
+    ctx.lineTo(0, H * 0.785);
+    ctx.quadraticCurveTo(W * 0.5, H * 0.74, W, H * 0.795);
+    ctx.lineTo(W, H);
+    ctx.closePath();
+    ctx.fill();
+
+    drawLayerTrees(2, H * 0.775, nightAmt);
+
+    // 24 Interactive Swaying Flowers
+    for (const fl of flowers) {
+      const fx = fl.nx * W;
+      const fy = H * 0.815 + fl.nyOffset * H;
+      const sway = Math.sin(globalTime * 2.6 + fl.phase) * 5;
+      const pop = 1 + fl.bounce * 0.45;
+      const r = 7.8 * fl.size * pop;
+
+      ctx.strokeStyle = nightAmt > 0.5 ? '#2e7d32' : '#43a047';
+      ctx.lineWidth = 2.4;
+      ctx.beginPath();
+      ctx.moveTo(fx, fy + 13);
+      ctx.quadraticCurveTo(fx + sway * 0.5, fy + 4, fx + sway, fy - 6);
+      ctx.stroke();
+
+      ctx.save();
+      ctx.translate(fx + sway, fy - 6);
+      ctx.fillStyle = fl.color;
+      for (let p = 0; p < 5; p++) {
+        const a = (p * TAU) / 5 + globalTime * 0.3;
+        ctx.beginPath();
+        ctx.arc(Math.cos(a) * r * 0.68, Math.sin(a) * r * 0.68, r * 0.52, 0, TAU);
+        ctx.fill();
+      }
+      ctx.fillStyle = '#ffee58';
+      ctx.beginPath();
+      ctx.arc(0, 0, r * 0.42, 0, TAU);
+      ctx.fill();
+      ctx.restore();
+    }
+
+    // Butterflies / Fireflies
+    if (nightAmt < 0.65) {
+      for (const bf of butterflies) {
+        const bx = (bf.nx + Math.sin(globalTime * 0.7 + bf.phase) * 0.06) * W;
+        const by = (bf.ny + Math.cos(globalTime * 1.1 + bf.phase) * 0.05) * H;
+        const wing = Math.abs(Math.sin(globalTime * 12 + bf.phase));
+        ctx.save();
+        ctx.translate(bx, by);
+        ctx.fillStyle = bf.color;
+        ctx.beginPath();
+        safeEllipse(ctx, -5 * wing, -2, 6 * wing, 8, -0.3);
+        safeEllipse(ctx, 5 * wing, -2, 6 * wing, 8, 0.3);
+        ctx.fill();
+        ctx.restore();
+      }
+    }
+    if (nightAmt > 0.25) {
+      for (const ff of fireflies) {
+        const fx = (ff.nx + Math.sin(globalTime * 0.5 + ff.phase) * 0.04) * W;
+        const fy = (ff.ny + Math.cos(globalTime * 0.8 + ff.phase) * 0.04) * H;
+        const glow = (0.4 + Math.sin(globalTime * 4 + ff.phase) * 0.4) * nightAmt;
+        ctx.fillStyle = `rgba(210, 255, 110, ${glow * 0.35})`;
+        ctx.beginPath();
+        ctx.arc(fx, fy, 11, 0, TAU);
+        ctx.fill();
+        ctx.fillStyle = `rgba(240, 255, 160, ${glow})`;
+        ctx.beginPath();
+        ctx.arc(fx, fy, 3.2, 0, TAU);
+        ctx.fill();
+      }
+    }
+  }
+
+  function drawLayerTrees(layerIdx, baseY, nightAmt) {
+    for (const tr of trees) {
+      if (tr.layer !== layerIdx) continue;
+      const tx = tr.nx * W;
+      const ty = baseY;
+      const sc = tr.scale * clamp(Math.min(W, H) / 800, 0.75, 1.25);
+      const sway = Math.sin(globalTime * 1.8 + tr.nx * 10) * 4 * sc;
+
+      ctx.fillStyle = nightAmt > 0.5 ? '#3e2723' : '#6d4c41';
+      roundRectPath(ctx, tx - 7 * sc, ty - 34 * sc, 14 * sc, 42 * sc, 4);
+      ctx.fill();
+
+      if (tr.type === 'round') {
+        ctx.fillStyle = nightAmt > 0.5 ? '#1e5648' : '#43a047';
+        ctx.beginPath();
+        ctx.arc(tx + sway, ty - 48 * sc, 28 * sc, 0, TAU);
+        ctx.arc(tx - 18 * sc + sway, ty - 36 * sc, 20 * sc, 0, TAU);
+        ctx.arc(tx + 18 * sc + sway, ty - 36 * sc, 20 * sc, 0, TAU);
+        ctx.fill();
+      } else {
+        ctx.fillStyle = nightAmt > 0.5 ? '#17443c' : '#2e7d32';
+        for (let k = 0; k < 3; k++) {
+          ctx.beginPath();
+          ctx.moveTo(tx + sway * (1 + k * 0.2), ty - (78 - k * 16) * sc);
+          ctx.lineTo(tx - (28 - k * 3) * sc, ty - (32 - k * 12) * sc);
+          ctx.lineTo(tx + (28 - k * 3) * sc, ty - (32 - k * 12) * sc);
+          ctx.closePath();
+          ctx.fill();
+        }
+      }
+    }
+  }
+
+  function drawAccumulatedStars() {
+    for (const st of accumulatedStars) {
+      if (st.flying && st.t < 0) continue;
+      const sc = 1 + Math.sin(globalTime * 3.5 + st.phase) * 0.09 + st.chime * 0.45;
+      ctx.save();
+      ctx.translate(st.x, st.y);
+      ctx.rotate(st.rot + Math.sin(globalTime * 1.6 + st.phase) * 0.16);
+      ctx.scale(sc, sc);
+
+      ctx.fillStyle = `hsla(${st.hue}, 100%, 75%, 0.32)`;
+      ctx.beginPath();
+      ctx.arc(0, 0, st.r * 1.4, 0, TAU);
+      ctx.fill();
+
+      ctx.fillStyle = `hsl(${st.hue}, 98%, 64%)`;
+      ctx.strokeStyle = '#ffffff';
+      ctx.lineWidth = 1.8;
+      drawStarShape(ctx, 0, 0, st.r, st.r * 0.48, 5);
+      ctx.fill();
+      ctx.stroke();
+      ctx.restore();
+    }
+  }
+
+  // Fix (1) Renderer: 3 Thin Open Wooden Planks with Slender Posts (NO bulky solid backboard!)
+  function drawThinOpenShelves(pal) {
+    if (shelfPlanks.length === 0) return;
+
+    ctx.save();
+    const firstP = shelfPlanks[0];
+    const lastP = shelfPlanks[shelfPlanks.length - 1];
+
+    // Two slender wooden support posts on the far left & right of the 3 thin planks
+    const postW = 7;
+    const postTop = firstP.y - 26;
+    const postBot = H * 0.805;
+    ctx.fillStyle = pal.postCol;
+    roundRectPath(ctx, firstP.x + 8, postTop, postW, postBot - postTop, 3.5);
+    ctx.fill();
+    roundRectPath(ctx, firstP.x + firstP.w - 15, postTop, postW, postBot - postTop, 3.5);
+    ctx.fill();
+
+    // Small festive market awning strip only over the very top thin post tips during Noon stage
+    const noonAmt = getStageWeight(1);
+    if (noonAmt > 0.05) {
+      ctx.save();
+      ctx.globalAlpha = noonAmt;
+      const stripes = 8;
+      const sw = firstP.w / stripes;
+      for (let s = 0; s < stripes; s++) {
+        ctx.fillStyle = s % 2 === 0 ? '#ef5350' : '#ffffff';
+        roundRectPath(ctx, firstP.x + s * sw, postTop - 10, sw + 1, 15, 6);
+        ctx.fill();
+      }
+      ctx.restore();
+    }
+
+    // 3 Thin Wooden Shelf Planks (Sky, hills, trees & birds shine right through between them!)
+    for (const pl of shelfPlanks) {
+      // Soft drop shadow beneath plank
+      ctx.fillStyle = 'rgba(0, 0, 0, 0.16)';
+      roundRectPath(ctx, pl.x + 2, pl.y + 4, pl.w, pl.h, 4.5);
+      ctx.fill();
+
+      // Plank lower edge
+      ctx.fillStyle = pal.plankSide;
+      roundRectPath(ctx, pl.x, pl.y + 2, pl.w, pl.h, 4.5);
+      ctx.fill();
+
+      // Plank bright upper surface
+      ctx.fillStyle = pal.plankTop;
+      roundRectPath(ctx, pl.x, pl.y, pl.w, pl.h * 0.62, 4);
+      ctx.fill();
+    }
+
+    // All 24..30 Items perched cleanly on the 3 thin planks!
+    for (const slot of shelfSlots) {
+      if (!slot.present) continue;
+      const bob = Math.sin(globalTime * 2.4 + slot.phase) * 2.0;
+      const tilt = Math.sin(globalTime * 1.9 + slot.phase) * 0.06;
+
+      ctx.save();
+      ctx.translate(slot.x, slot.y + bob);
+      ctx.rotate(tilt);
+      ctx.scale(slot.popScale, slot.popScale);
+
+      // Golden halo when a brand-new stage item unlocks!
+      if (slot.newGlow > 0) {
+        ctx.fillStyle = `rgba(255, 241, 118, ${clamp(slot.newGlow, 0, 1) * 0.55})`;
+        ctx.beginPath();
+        ctx.arc(0, 0, slot.r * 1.5, 0, TAU);
+        ctx.fill();
+      }
+
+      // Contact shadow on the thin plank
+      ctx.fillStyle = 'rgba(0, 0, 0, 0.18)';
+      ctx.beginPath();
+      safeEllipse(ctx, 0, slot.r * 0.88 - bob, slot.r * 0.72, slot.r * 0.19, 0);
+      ctx.fill();
+
+      drawItemIllustration(ctx, slot.itemId, 0, 0, slot.r, globalTime + slot.phase);
+      ctx.restore();
+    }
+
+    ctx.restore();
+  }
+
+  // =========================================================
+  // Fix (2) & Belly/Mouth Layer Renderer:
+  // Monster with Distinct Face (Mouth right in the middle of the face + Glowing Target Ring)
+  // and Distinct Round Swelling Belly below!
+  // =========================================================
+  function drawMonster() {
+    const g = getMonsterGeometry();
+    const breath = Math.sin(monster.breathPhase);
+    const sc = g.sc;
+
+    ctx.save();
+
+    // Ground Shadow (widens as belly expands!)
+    ctx.fillStyle = 'rgba(0, 0, 0, 0.19)';
+    ctx.beginPath();
+    safeEllipse(ctx, g.bellyCX + 6 * sc, g.footY + 10 * sc, g.bellyW * 1.04, 22 * sc, 0);
+    ctx.fill();
+
+    // Wagging Dorsal Tail
+    const wag = Math.sin(globalTime * (monster.state === 'burping' ? 14 : 3.2)) * 16 * sc;
+    ctx.fillStyle = '#26a69a';
+    ctx.beginPath();
+    ctx.moveTo(g.bellyCX + g.bellyW * 0.55, g.footY - 46 * sc);
+    ctx.quadraticCurveTo(g.bellyCX + g.bellyW * 1.18, g.footY - 22 * sc + wag, g.bellyCX + g.bellyW * 1.25, g.footY - 82 * sc + wag);
+    ctx.quadraticCurveTo(g.bellyCX + g.bellyW * 0.92, g.footY - 92 * sc + wag * 0.5, g.bellyCX + g.bellyW * 0.62, g.footY - 92 * sc);
+    ctx.closePath();
+    ctx.fill();
+
+    // Cute Stubby Feet
+    ctx.fillStyle = '#26a69a';
+    [-0.52, 0.48].forEach((fx) => {
+      const footX = g.bellyCX + Math.max(120 * sc, g.bellyW * 0.85) * fx;
+      ctx.beginPath();
+      safeEllipse(ctx, footX, g.footY, 44 * sc, 23 * sc, 0);
+      ctx.fill();
+      ctx.fillStyle = '#fff59d';
+      [-14, 0, 14].forEach((claw) => {
+        ctx.beginPath();
+        ctx.arc(footX + claw * sc - 3 * sc, g.footY + 8 * sc, 6.2 * sc, 0, TAU);
+        ctx.fill();
+      });
+      ctx.fillStyle = '#26a69a';
+    });
+
+    const bodyTilt = monster.state === 'burping' ? -0.04 : 0;
+    ctx.save();
+    ctx.translate(g.cx, g.footY);
+    ctx.rotate(bodyTilt);
+    ctx.translate(-g.cx, -g.footY);
+
+    const bodyColor =
+      monster.state === 'burping' && monster.surpriseVariant === 2
+        ? '#4dd0e1'
+        : monster.state === 'disliking'
+          ? '#64b5b0'
+          : '#38bfb2';
+
+    // 1. LOWER EXPANDABLE BELLY (Clearly below the face, swells visibly every meal!)
+    ctx.fillStyle = bodyColor;
+    ctx.beginPath();
+    safeEllipse(
+      ctx,
+      g.bellyCX,
+      g.bellyCY + breath * 3 * sc,
+      g.bellyW,
+      g.bellyH,
+      0
+    );
+    ctx.fill();
+
+    // Smooth torso bridge connecting head to belly
+    ctx.beginPath();
+    ctx.moveTo(g.headCX - g.headR * 0.88, g.headCY + g.headR * 0.35);
+    ctx.quadraticCurveTo(g.bellyCX - g.bellyW * 0.95, g.bellyCY - g.bellyH * 0.35, g.bellyCX - g.bellyW * 0.92, g.bellyCY);
+    ctx.lineTo(g.bellyCX + g.bellyW * 0.92, g.bellyCY);
+    ctx.quadraticCurveTo(g.bellyCX + g.bellyW * 0.95, g.bellyCY - g.bellyH * 0.35, g.headCX + g.headR * 0.88, g.headCY + g.headR * 0.35);
+    ctx.closePath();
+    ctx.fill();
+
+    // Soft Cream-Yellow Belly Patch (expands roundly with every bite!)
+    const patchRX = g.bellyW * 0.78;
+    const patchRY = g.bellyH * 0.76;
+    ctx.fillStyle = '#fff5c0';
+    ctx.beginPath();
+    safeEllipse(ctx, g.bellyCX - 6 * sc, g.bellyCY + 6 * sc + breath * 3 * sc, patchRX, patchRY, 0);
+    ctx.fill();
+
+    // Cute Belly Button & Glowing Growth Stripes/Spots on the Belly!
+    const litSpots = Math.floor(monster.bellyPoints * 1.2);
+    for (let sp = 0; sp < 8; sp++) {
+      const row = Math.floor(sp / 4);
+      const col = sp % 4;
+      const sx = g.bellyCX - patchRX * 0.48 + col * (patchRX * 0.31);
+      const sy = g.bellyCY - patchRY * 0.25 + row * (patchRY * 0.44) + Math.sin(col * 1.2) * 5 * sc;
+      const isLit = sp < litSpots;
+      ctx.fillStyle = isLit ? ['#ffd54f', '#ff80ab', '#40c4ff', '#b9f6ca'][sp % 4] : 'rgba(56, 191, 178, 0.20)';
+      ctx.beginPath();
+      safeEllipse(ctx, sx, sy, (10 + g.bellyNorm * 6) * sc, (7 + g.bellyNorm * 4.5) * sc, 0.15);
+      ctx.fill();
+    }
+
+    // Cute round belly-button that pops outward slightly as tummy gets huge!
+    ctx.strokeStyle = '#d4b46a';
+    ctx.lineWidth = 2.8 * sc;
+    ctx.lineCap = 'round';
+    ctx.beginPath();
+    ctx.arc(g.bellyCX - 10 * sc, g.bellyCY + patchRY * 0.38, (6 + g.bellyNorm * 5) * sc, 0.2, Math.PI * 1.3);
+    ctx.stroke();
+
+    // 2. DISTINCT UPPER HEAD & FACE (Ears, Horns, Eyes, Rosy Cheeks, and Giant Center-Face Mouth!)
+    const headY = g.headCY + breath * 3.5 * sc;
+    const earWiggle = Math.sin(globalTime * (monster.state === 'burping' ? 16 : 2.5)) * 0.14;
+    const earDroop = monster.state === 'disliking' ? 0.45 : 0;
+
+    // Floppy Ears
+    [-1, 1].forEach((side) => {
+      ctx.save();
+      ctx.translate(g.headCX + side * g.headR * 0.86, headY - g.headR * 0.22);
+      ctx.rotate(side * (0.32 + earWiggle + earDroop));
+      ctx.fillStyle = '#26a69a';
+      ctx.beginPath();
+      safeEllipse(ctx, side * 26 * sc, 0, 32 * sc, 16 * sc, 0);
+      ctx.fill();
+      ctx.fillStyle = '#ffab91';
+      ctx.beginPath();
+      safeEllipse(ctx, side * 24 * sc, 0, 20 * sc, 9 * sc, 0);
+      ctx.fill();
+      ctx.restore();
+    });
+
+    // Rounded Horns
+    const hornGlow = monster.state === 'burping' && (monster.surpriseVariant === 1 || monster.surpriseVariant === 3);
+    [-1, 1].forEach((side) => {
+      ctx.save();
+      ctx.translate(g.headCX + side * g.headR * 0.52, headY - g.headR * 0.78);
+      ctx.rotate(side * 0.28);
+      ctx.fillStyle = hornGlow ? '#ffee58' : '#ff8a65';
+      ctx.beginPath();
+      ctx.moveTo(-17 * sc, 16 * sc);
+      ctx.quadraticCurveTo(0, -44 * sc, 17 * sc, 16 * sc);
+      ctx.closePath();
+      ctx.fill();
+      if (hornGlow) {
+        ctx.fillStyle = 'rgba(255, 238, 88, 0.38)';
+        ctx.beginPath();
+        ctx.arc(0, -18 * sc, 28 * sc, 0, TAU);
+        ctx.fill();
+      }
+      ctx.restore();
+    });
+
+    // Main Round Head Dome
+    ctx.fillStyle = bodyColor;
+    ctx.beginPath();
+    safeEllipse(ctx, g.headCX, headY, g.headR * 1.06, g.headR * 0.94, 0);
+    ctx.fill();
+
+    // Rosy Face Cheeks flanking the central mouth!
+    ctx.fillStyle = monster.state === 'burping' ? 'rgba(255, 105, 150, 0.62)' : 'rgba(255, 138, 128, 0.46)';
+    ctx.beginPath();
+    safeEllipse(ctx, g.headCX - g.headR * 0.72, g.mouthY + 4 * sc, 21 * sc, 13 * sc, 0);
+    safeEllipse(ctx, g.headCX + g.headR * 0.72, g.mouthY + 4 * sc, 21 * sc, 13 * sc, 0);
+    ctx.fill();
+
+    // Tiny nostrils right above the mouth
+    ctx.fillStyle = '#1e7e75';
+    ctx.beginPath();
+    ctx.arc(g.mouthX - 10 * sc, headY - g.headR * 0.14, 3 * sc, 0, TAU);
+    ctx.arc(g.mouthX + 10 * sc, headY - g.headR * 0.14, 3 * sc, 0, TAU);
+    ctx.fill();
+
+    // Eyes positioned on upper face above the central mouth
+    const eyeY = headY - g.headR * 0.42;
+    const leftEyeX = g.headCX - g.headR * 0.40;
+    const rightEyeX = g.headCX + g.headR * 0.40;
+    drawMonsterEyes(leftEyeX, rightEyeX, eyeY, sc);
+
+    // GIANT MOUTH IN THE MIDDLE OF THE FACE + GLOWING DROP-TARGET RING!
+    drawFaceMouthAndTargetRing(g, sc);
+
+    // Cute Stubby Arms flanking the swelling belly!
+    const armWave =
+      activeDrags.size > 0
+        ? Math.sin(globalTime * 12) * 0.45 - 0.55
+        : monster.state === 'burping'
+          ? -0.85 + Math.sin(globalTime * 16) * 0.3
+          : Math.sin(monster.breathPhase) * 0.12;
+
+    // Left Arm
+    ctx.save();
+    ctx.translate(g.bellyCX - g.bellyW * 0.86, g.bellyCY - g.bellyH * 0.25);
+    ctx.rotate(0.35 + armWave);
+    ctx.fillStyle = '#26a69a';
+    ctx.beginPath();
+    safeEllipse(ctx, -20 * sc, 10 * sc, 34 * sc, 18 * sc, -0.3);
+    ctx.fill();
+    ctx.restore();
+
+    // Right Arm (pats the expanding round belly!)
+    ctx.save();
+    ctx.translate(g.bellyCX + g.bellyW * 0.84, g.bellyCY - g.bellyH * 0.22);
+    ctx.rotate(-0.35 - armWave);
+    ctx.fillStyle = '#26a69a';
+    ctx.beginPath();
+    safeEllipse(ctx, 20 * sc, 10 * sc, 34 * sc, 18 * sc, 0.3);
+    ctx.fill();
+    ctx.restore();
+
+    ctx.restore();
+    ctx.restore();
+  }
+
+  function drawMonsterEyes(lx, rx, ey, sc) {
+    const eyes = [lx, rx];
+
+    if (monster.state === 'disliking') {
+      ctx.strokeStyle = '#1d3557';
+      ctx.lineWidth = 6 * sc;
+      ctx.lineCap = 'round';
+      ctx.lineJoin = 'round';
+      ctx.beginPath();
+      ctx.moveTo(lx - 15 * sc, ey - 11 * sc);
+      ctx.lineTo(lx + 11 * sc, ey);
+      ctx.lineTo(lx - 15 * sc, ey + 11 * sc);
+      ctx.stroke();
+
+      ctx.beginPath();
+      ctx.moveTo(rx + 15 * sc, ey - 11 * sc);
+      ctx.lineTo(rx - 11 * sc, ey);
+      ctx.lineTo(rx + 15 * sc, ey + 11 * sc);
+      ctx.stroke();
+      return;
+    }
+
+    if (monster.state === 'gulping') {
+      ctx.strokeStyle = '#1d3557';
+      ctx.lineWidth = 6 * sc;
+      ctx.lineCap = 'round';
+      eyes.forEach((ex) => {
+        ctx.beginPath();
+        ctx.arc(ex, ey + 6 * sc, 15 * sc, Math.PI * 1.15, Math.PI * 1.85);
+        ctx.stroke();
+      });
+      return;
+    }
+
+    if (monster.state === 'burping') {
+      const v = monster.surpriseVariant;
+      if (v === 4) {
+        ctx.strokeStyle = '#1d3557';
+        ctx.lineWidth = 6 * sc;
+        ctx.lineCap = 'round';
+        eyes.forEach((ex) => {
+          ctx.beginPath();
+          ctx.arc(ex, ey + 4 * sc, 17 * sc, Math.PI * 1.1, Math.PI * 1.9);
+          ctx.stroke();
+        });
+        return;
+      }
+
+      eyes.forEach((ex, idx) => {
+        ctx.fillStyle = v === 5 ? '#1a237e' : '#ffffff';
+        ctx.beginPath();
+        ctx.arc(ex, ey, 24 * sc, 0, TAU);
+        ctx.fill();
+
+        if (v === 0 || v === 5) {
+          ctx.fillStyle = '#ffd54f';
+          drawStarShape(ctx, ex, ey, 15 * sc, 6.5 * sc, 5, globalTime * 6 + idx);
+          ctx.fill();
+        } else if (v === 1) {
+          ctx.strokeStyle = '#ff4081';
+          ctx.lineWidth = 3.3 * sc;
+          ctx.beginPath();
+          for (let a = 0; a < TAU * 2; a += 0.3) {
+            const sr = (a / (TAU * 2)) * 17 * sc;
+            const px = ex + Math.cos(a + globalTime * 8) * sr;
+            const py = ey + Math.sin(a + globalTime * 8) * sr;
+            if (a === 0) ctx.moveTo(px, py);
+            else ctx.lineTo(px, py);
+          }
+          ctx.stroke();
+        } else if (v === 2) {
+          const beat = 1 + Math.sin(globalTime * 16) * 0.2;
+          ctx.fillStyle = '#ff1744';
+          drawHeartShape(ctx, ex, ey + 2 * sc, 22 * sc * beat);
+          ctx.fill();
+        } else {
+          ctx.fillStyle = '#1d3557';
+          ctx.beginPath();
+          ctx.arc(ex, ey, 7 * sc, 0, TAU);
+          ctx.fill();
+          ctx.fillStyle = '#ffffff';
+          ctx.beginPath();
+          ctx.arc(ex - 3 * sc, ey - 3 * sc, 3 * sc, 0, TAU);
+          ctx.fill();
+        }
+      });
+      return;
+    }
+
+    if (monster.blinkDur > 0) {
+      ctx.strokeStyle = '#1d3557';
+      ctx.lineWidth = 5 * sc;
+      ctx.lineCap = 'round';
+      eyes.forEach((ex) => {
+        ctx.beginPath();
+        ctx.moveTo(ex - 17 * sc, ey);
+        ctx.lineTo(ex + 17 * sc, ey);
+        ctx.stroke();
+      });
+      return;
+    }
+
+    const dilate = activeDrags.size > 0 ? 1.18 : 1.0;
+    eyes.forEach((ex) => {
+      ctx.fillStyle = '#ffffff';
+      ctx.beginPath();
+      ctx.arc(ex, ey, 22 * sc, 0, TAU);
+      ctx.fill();
+
+      const px = ex + monster.lookX * 8.5 * sc;
+      const py = ey + monster.lookY * 7.5 * sc;
+      ctx.fillStyle = '#1d3557';
+      ctx.beginPath();
+      ctx.arc(px, py, 11 * sc * dilate, 0, TAU);
+      ctx.fill();
+
+      ctx.fillStyle = '#ffffff';
+      ctx.beginPath();
+      ctx.arc(px - 3.8 * sc, py - 3.8 * sc, 4 * sc, 0, TAU);
+      ctx.fill();
+    });
+  }
+
+  function drawFaceMouthAndTargetRing(g, sc) {
+    const mx = g.mouthX;
+    const my = g.mouthY;
+    const dualMode = isDualMouthActive();
+
+    // Sour wavy closed mouth during initial dislike reaction
+    if (monster.state === 'disliking' && monster.stateTimer > 0.75) {
+      ctx.strokeStyle = '#1d3557';
+      ctx.lineWidth = 5.5 * sc;
+      ctx.lineCap = 'round';
+      ctx.beginPath();
+      ctx.moveTo(mx - 36 * sc, my);
+      ctx.quadraticCurveTo(mx - 18 * sc, my - 16 * sc, mx, my);
+      ctx.quadraticCurveTo(mx + 18 * sc, my + 16 * sc, mx + 36 * sc, my);
+      ctx.stroke();
+      return;
+    }
+
+    const openAmt = clamp(monster.mouthOpenAnim, 0.12, 1.2);
+    const rx = g.mouthRX * (0.9 + openAmt * 0.22);
+    const ry = Math.max(8 * sc, g.mouthRY * openAmt);
+
+    // 1. Mouth Interior Cavity (Centered right on the monster's face!)
+    ctx.save();
+    ctx.fillStyle = '#7d1636';
+    ctx.beginPath();
+    safeEllipse(ctx, mx, my, rx, ry, 0);
+    ctx.fill();
+    ctx.clip();
+
+    // Soft Pink Tongue
+    ctx.fillStyle = '#ff80ab';
+    ctx.beginPath();
+    safeEllipse(ctx, mx, my + ry * 0.65, rx * 0.74, ry * 0.58, 0);
+    ctx.fill();
+
+    // If holding 1 item, visibly show the 1st item sitting on the left side of the open mouth,
+    // waiting for a 2nd item right next to it!
+    if (monster.state === 'holding1' && monster.heldItems.length === 1) {
+      const heldX = mx - rx * 0.36;
+      const heldY = my + ry * 0.08 + Math.sin(globalTime * 6) * 3 * sc;
+      drawItemIllustration(ctx, monster.heldItems[0], heldX, heldY, Math.min(22 * sc, ry * 0.68), globalTime);
+    }
+
+    // Cute Rounded Baby Fangs
+    ctx.fillStyle = '#ffffff';
+    [-0.46, 0.46].forEach((tx) => {
+      ctx.beginPath();
+      ctx.arc(mx + rx * tx, my - ry * 0.92, Math.max(6 * sc, g.mouthRY * 0.23), 0, TAU);
+      ctx.fill();
+    });
+    [-0.36, 0.36].forEach((tx) => {
+      ctx.beginPath();
+      ctx.arc(mx + rx * tx, my + ry * 0.98, Math.max(5 * sc, g.mouthRY * 0.17), 0, TAU);
+      ctx.fill();
+    });
+
+    ctx.restore();
+
+    // Lip Border
+    ctx.strokeStyle = '#1b7a71';
+    ctx.lineWidth = 4 * sc;
+    ctx.beginPath();
+    safeEllipse(ctx, mx, my, rx, ry, 0);
+    ctx.stroke();
+
+    // 2. GLOWING DROP-TARGET RING around the mouth!
+    // Always gently glowing when ready to eat, and flares brightly when dragging an item!
+    const isReadyForFood = monster.state === 'idle' || monster.state === 'holding1';
+    if (isReadyForFood) {
+      const isDragging = activeDrags.size > 0;
+      let nearMouth = false;
+      for (const d of activeDrags.values()) {
+        if (Math.hypot(d.x - mx, d.y - my) < g.targetRingR * 1.65) {
+          nearMouth = true;
+          break;
+        }
+      }
+
+      const pulse = 1 + Math.sin(globalTime * (isDragging ? 8 : 3.5)) * 0.06;
+      const ringRX = (rx + 14 * sc) * pulse;
+      const ringRY = (Math.max(ry, g.mouthRY * 0.62) + 14 * sc) * pulse;
+      const baseAlpha = nearMouth ? 0.95 : isDragging ? 0.78 : 0.45;
+
+      ctx.save();
+      // Outer soft golden/cyan halo
+      ctx.strokeStyle = dualMode
+        ? `rgba(100, 255, 218, ${baseAlpha * 0.42})`
+        : `rgba(255, 238, 88, ${baseAlpha * 0.42})`;
+      ctx.lineWidth = (nearMouth ? 14 : 9) * sc;
+      ctx.beginPath();
+      safeEllipse(ctx, mx, my, ringRX, ringRY, 0);
+      ctx.stroke();
+
+      // Crisp animated glowing ring
+      ctx.strokeStyle = nearMouth
+        ? '#ffffff'
+        : dualMode
+          ? `rgba(167, 255, 235, ${baseAlpha})`
+          : `rgba(255, 245, 157, ${baseAlpha})`;
+      ctx.lineWidth = (nearMouth ? 4.5 : 3.2) * sc;
+      ctx.setLineDash([12 * sc, 8 * sc]);
+      ctx.lineDashOffset = -globalTime * 42;
+      ctx.beginPath();
+      safeEllipse(ctx, mx, my, ringRX, ringRY, 0);
+      ctx.stroke();
+      ctx.setLineDash([]);
+
+      // Visual Dual-Slot Target Indicator inside/around the wide mouth!
+      // When holding 1 item -> highlight the empty 2nd slot on the right side of the mouth!
+      if (monster.state === 'holding1') {
+        const slot2X = mx + rx * 0.36;
+        ctx.strokeStyle = `rgba(255, 241, 118, ${0.65 + Math.sin(globalTime * 7) * 0.25})`;
+        ctx.lineWidth = 2.8 * sc;
+        ctx.setLineDash([6 * sc, 4 * sc]);
+        ctx.beginPath();
+        ctx.arc(slot2X, my + 2 * sc, Math.min(20 * sc, ry * 0.62), 0, TAU);
+        ctx.stroke();
+        ctx.setLineDash([]);
+      } else if (dualMode && (isDragging || monster.dualCelebrateTimer > 0)) {
+        // When mouth has grown big enough for 2 simultaneous items, show twin glowing landing circles side-by-side!
+        const twinAlpha = monster.dualCelebrateTimer > 0 ? 0.9 : 0.6;
+        ctx.strokeStyle = `rgba(167, 255, 235, ${twinAlpha})`;
+        ctx.lineWidth = 2.5 * sc;
+        ctx.setLineDash([6 * sc, 5 * sc]);
+        [-0.36, 0.36].forEach((side) => {
+          ctx.beginPath();
+          ctx.arc(mx + rx * side, my, Math.min(21 * sc, rx * 0.30), 0, TAU);
+          ctx.stroke();
+        });
+        ctx.setLineDash([]);
+      }
+
+      // Orbiting little sparkles on the glowing mouth target ring
+      const sparkCount = dualMode ? 4 : 2;
+      for (let k = 0; k < sparkCount; k++) {
+        const ang = globalTime * 2.2 + (k * TAU) / sparkCount;
+        const sx = mx + Math.cos(ang) * ringRX;
+        const sy = my + Math.sin(ang) * ringRY;
+        ctx.fillStyle = dualMode ? '#a7ffeb' : '#fff59d';
+        drawStarShape(ctx, sx, sy, 6.5 * sc, 3 * sc, 4, globalTime * 3);
+        ctx.fill();
+      }
+
+      ctx.restore();
+    }
+  }
+
+  // =========================================================
+  // Fix (3) Renderer: Bottom Collection Ribbon
+  // Very thin/tiny subtle empty markers + LARGE collected Hit combo illustrations!
+  // =========================================================
+  function drawBottomComboRibbon() {
+    const stripH = H * 0.145;
+    const stripX = W * 0.022;
+    const stripY = H - stripH - H * 0.012;
+    const stripW = W * 0.956;
+
+    ctx.save();
+    ctx.fillStyle = 'rgba(255, 249, 230, 0.90)';
+    ctx.strokeStyle = '#ffb74d';
+    ctx.lineWidth = 3.5;
+    roundRectPath(ctx, stripX, stripY, stripW, stripH, 20);
+    ctx.fill();
+    ctx.stroke();
+
+    // Thin horizontal stitch line with tiny subtle 4px pin-dots for uncollected slots (NO big empty circles!)
+    const total = collectedCombos.length;
+    const previewSlots = Math.min(12, Math.max(8, total + 3));
+    for (let i = total; i < previewSlots; i++) {
+      const pos = getComboBadgePosition(i, Math.max(previewSlots, total));
+      ctx.strokeStyle = 'rgba(210, 160, 100, 0.42)';
+      ctx.lineWidth = 1.6;
+      ctx.beginPath();
+      ctx.arc(pos.x, pos.y, 5.5, 0, TAU);
+      ctx.stroke();
+    }
+
+    // LARGE Collected Hit Combination Illustrations!
+    const badgeR = clamp(stripH * 0.41, 28, 42);
+    for (let i = 0; i < total; i++) {
+      const cb = collectedCombos[i];
+      const pos = getComboBadgePosition(i, total);
+      const sc = 1 + Math.sin(cb.bounce * Math.PI) * 0.32;
+
+      ctx.save();
+      ctx.translate(pos.x, pos.y);
+      ctx.scale(sc, sc);
+
+      // Soft warm glow behind large combo frame
+      ctx.fillStyle = 'rgba(255, 213, 79, 0.25)';
+      roundRectPath(ctx, -badgeR * 1.08, -badgeR * 0.96, badgeR * 2.16, badgeR * 1.92, 16);
+      ctx.fill();
+
+      ctx.fillStyle = '#fffde7';
+      ctx.strokeStyle = '#ffb300';
+      ctx.lineWidth = 3;
+      roundRectPath(ctx, -badgeR, -badgeR * 0.88, badgeR * 2, badgeR * 1.76, 14);
+      ctx.fill();
+      ctx.stroke();
+
+      // Big vivid pair of item illustrations side-by-side!
+      const itemDrawR = badgeR * 0.56;
+      drawItemIllustration(ctx, cb.idA, -badgeR * 0.42, 2, itemDrawR, globalTime);
+      drawItemIllustration(ctx, cb.idB, badgeR * 0.42, 2, itemDrawR, globalTime);
+
+      // Crown star emblem at top center of the combo card
+      ctx.fillStyle = '#ffca28';
+      ctx.strokeStyle = '#ffffff';
+      ctx.lineWidth = 1.5;
+      drawStarShape(ctx, 0, -badgeR * 0.82, 9.5, 4.5, 5);
+      ctx.fill();
+      ctx.stroke();
+
+      ctx.restore();
+    }
+
+    // Flying Large Combo Cards in transit from monster's mouth
+    for (const fm of flyingMedals) {
+      if (fm.x === undefined) continue;
+      ctx.save();
+      ctx.translate(fm.x, fm.y);
+      ctx.fillStyle = '#fff9c4';
+      ctx.strokeStyle = '#ffa000';
+      ctx.lineWidth = 3;
+      roundRectPath(ctx, -badgeR, -badgeR * 0.88, badgeR * 2, badgeR * 1.76, 14);
+      ctx.fill();
+      ctx.stroke();
+      drawItemIllustration(ctx, fm.idA, -badgeR * 0.42, 2, badgeR * 0.56, globalTime);
+      drawItemIllustration(ctx, fm.idB, badgeR * 0.42, 2, badgeR * 0.56, globalTime);
+      ctx.restore();
+    }
+
+    ctx.restore();
+  }
+
+  // =========================================================
+  // Dynamic Foreground (Notes, Bouncing Items, Soap Bubbles, Active Drags, Particles)
+  // =========================================================
+  function drawDynamicForeground() {
+    // Musical Note-Enchanted Bouncing Items
+    for (const bi of bouncingEnchantedItems) {
+      ctx.save();
+      const ringPulse = 1 + Math.sin(globalTime * 8 + bi.phase) * 0.14;
+      ctx.strokeStyle = bi.color;
+      ctx.lineWidth = 3;
+      ctx.beginPath();
+      safeEllipse(ctx, bi.x, bi.y + bi.r * 0.72, bi.r * 1.15 * ringPulse, bi.r * 0.42 * ringPulse, 0);
+      ctx.stroke();
+
+      ctx.fillStyle = 'rgba(255, 255, 255, 0.30)';
+      ctx.beginPath();
+      ctx.arc(bi.x, bi.y, bi.r * 1.25, 0, TAU);
+      ctx.fill();
+
+      drawItemIllustration(ctx, bi.itemId, bi.x, bi.y, bi.r, globalTime);
+      drawMusicNoteIcon(
+        ctx,
+        bi.x + bi.r * 0.9,
+        bi.y - bi.r * 0.9 + Math.sin(globalTime * 7) * 5,
+        16,
+        bi.color,
+        bi.doubleNote
+      );
+      ctx.restore();
+    }
+
+    // Flying Musical Notes
+    for (const fn of flyingNotes) {
+      if (fn.t < 0 || fn.x === undefined) continue;
+      drawMusicNoteIcon(ctx, fn.x, fn.y, 26, fn.color, fn.doubleNote);
+    }
+
+    // Tap-to-hop Flying Items
+    for (const tf of tapFlyingItems) {
+      if (tf.t < 0 || tf.x === undefined) continue;
+      drawItemIllustration(ctx, tf.itemId, tf.x, tf.y, tf.r, globalTime);
+    }
+
+    // Spit Soap Bubbles
+    for (const sb of spitBubbles) {
+      const alpha = clamp(sb.life / 0.4, 0, 1);
+      ctx.save();
+      ctx.globalAlpha = alpha;
+      drawItemIllustration(ctx, sb.itemId, sb.x, sb.y, sb.r * 0.75, globalTime);
+
+      ctx.fillStyle = 'rgba(210, 245, 255, 0.32)';
+      ctx.strokeStyle = 'rgba(255, 255, 255, 0.85)';
+      ctx.lineWidth = 2.5;
+      ctx.beginPath();
+      ctx.arc(sb.x, sb.y, sb.r, 0, TAU);
+      ctx.fill();
+      ctx.stroke();
+
+      ctx.fillStyle = 'rgba(255, 255, 255, 0.7)';
+      ctx.beginPath();
+      safeEllipse(ctx, sb.x - sb.r * 0.36, sb.y - sb.r * 0.36, sb.r * 0.22, sb.r * 0.12, -0.6);
+      ctx.fill();
+      ctx.restore();
+    }
+
+    // Actively Dragged Items (including glowing 2-item pair when Big Mouth is unlocked!)
+    for (const drag of activeDrags.values()) {
+      if (drag.tandemItemId !== null) {
+        ctx.save();
+        ctx.strokeStyle = '#a7ffeb';
+        ctx.lineWidth = 4.5;
+        ctx.setLineDash([7, 5]);
+        ctx.beginPath();
+        ctx.moveTo(drag.x, drag.y);
+        ctx.lineTo(drag.tandemX, drag.tandemY);
+        ctx.stroke();
+        ctx.setLineDash([]);
+
+        ctx.fillStyle = 'rgba(167, 255, 235, 0.38)';
+        ctx.beginPath();
+        ctx.arc(drag.tandemX, drag.tandemY, drag.r * 1.25, 0, TAU);
+        ctx.fill();
+        drawItemIllustration(ctx, drag.tandemItemId, drag.tandemX, drag.tandemY, drag.r, globalTime);
+        ctx.restore();
+      }
+
+      ctx.save();
+      ctx.fillStyle = 'rgba(255, 255, 255, 0.38)';
+      ctx.beginPath();
+      ctx.arc(drag.x, drag.y, drag.r * 1.28, 0, TAU);
+      ctx.fill();
+      drawItemIllustration(ctx, drag.itemId, drag.x, drag.y, drag.r * 1.08, globalTime);
+      ctx.restore();
+    }
+
+    // Particles
+    for (const pt of particles) {
+      const a = clamp(pt.life / pt.maxLife, 0, 1);
+      ctx.save();
+      ctx.globalAlpha = a;
+      if (pt.type === 'burpWave') {
+        ctx.strokeStyle = '#fff59d';
+        ctx.lineWidth = 5 * a;
+        ctx.beginPath();
+        ctx.arc(pt.x, pt.y, pt.size, 0, TAU);
+        ctx.stroke();
+      } else if (pt.type === 'bellyRing') {
+        ctx.strokeStyle = '#ffd54f';
+        ctx.lineWidth = 4 * a;
+        ctx.beginPath();
+        ctx.arc(pt.x, pt.y, pt.size, 0, TAU);
+        ctx.stroke();
+      } else if (pt.type === 'heart') {
+        ctx.fillStyle = '#ff5277';
+        drawHeartShape(ctx, pt.x, pt.y, pt.size * 1.4);
+        ctx.fill();
+      } else {
+        ctx.fillStyle = pt.color;
+        drawStarShape(ctx, pt.x, pt.y, pt.size, pt.size * 0.45, 4, globalTime * 4);
+        ctx.fill();
+      }
+      ctx.restore();
+    }
+  }
+
+  function render() {
+    const pal = getBlendedPalette();
+    drawSkyAndScenery(pal);
+    drawAccumulatedStars();
+    drawThinOpenShelves(pal);
+    drawMonster();
+    drawBottomComboRibbon();
+    drawDynamicForeground();
+  }
+
+  function loop(ts) {
+    const dt = Math.min(0.05, Math.max(0.001, (ts - lastTS) / 1000));
+    lastTS = ts;
+    update(dt);
+    render();
+    requestAnimationFrame(loop);
+  }
+
+  resize();
+  requestAnimationFrame(loop);
+})();
+</script>
+</body>
+</html>
