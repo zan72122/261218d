@@ -1,0 +1,2981 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no, viewport-fit=cover">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+<title>かげのドロボウ</title>
+<style>
+  * {
+    box-sizing: border-box;
+    margin: 0;
+    padding: 0;
+    -webkit-user-select: none;
+    user-select: none;
+    -webkit-touch-callout: none;
+  }
+  html, body {
+    width: 100%;
+    height: 100%;
+    overflow: hidden;
+    background: #f6ead7;
+    touch-action: none;
+  }
+  canvas {
+    display: block;
+    width: 100vw;
+    height: 100vh;
+    touch-action: none;
+  }
+</style>
+</head>
+<body>
+<canvas id="game"></canvas>
+<script>
+(() => {
+  'use strict';
+
+  // Dynamic full-bleed logical coordinate space:
+  // Height is fixed at 820, Width adapts seamlessly to iPad/screen aspect ratio (zero black bars!)
+  let H = 820;
+  let W = 1180;
+  const canvas = document.getElementById('game');
+  const ctx = canvas.getContext('2d');
+  let dpr = Math.min(window.devicePixelRatio || 1, 2);
+
+  // Slim bright bottom bar constants
+  const BAR_H = 74;
+  function barTop() { return H - BAR_H; }
+
+  function resize() {
+    dpr = Math.min(window.devicePixelRatio || 1, 2);
+    const ww = Math.max(320, window.innerWidth);
+    const wh = Math.max(240, window.innerHeight);
+    const aspect = ww / wh;
+    H = 820;
+    W = Math.max(960, Math.min(1560, Math.round(H * aspect)));
+    canvas.width = Math.floor(ww * dpr);
+    canvas.height = Math.floor(wh * dpr);
+    const sx = (ww * dpr) / W;
+    const sy = (wh * dpr) / H;
+    ctx.setTransform(sx, 0, 0, sy, 0, 0);
+    if (initialized) relayoutHomes();
+  }
+
+  let initialized = false;
+  window.addEventListener('resize', resize);
+
+  // =========================================================
+  // Procedural Web Audio Sound Engine (Zero external files)
+  // =========================================================
+  const Sfx = {
+    ctx: null,
+    muted: false,
+    init() {
+      if (!this.ctx) {
+        const AC = window.AudioContext || window.webkitAudioContext;
+        if (AC) this.ctx = new AC();
+      }
+      if (this.ctx && this.ctx.state === 'suspended') {
+        this.ctx.resume();
+      }
+    },
+    tone(freq, type, dur, vol = 0.14, slideTo = null, delay = 0) {
+      if (this.muted || !this.ctx) return;
+      const now = this.ctx.currentTime + delay;
+      const osc = this.ctx.createOscillator();
+      const gain = this.ctx.createGain();
+      osc.type = type;
+      osc.frequency.setValueAtTime(freq, now);
+      if (slideTo) {
+        osc.frequency.exponentialRampToValueAtTime(Math.max(40, slideTo), now + dur);
+      }
+      gain.gain.setValueAtTime(0.0001, now);
+      gain.gain.linearRampToValueAtTime(vol, now + 0.015);
+      gain.gain.exponentialRampToValueAtTime(0.0001, now + dur);
+      osc.connect(gain);
+      gain.connect(this.ctx.destination);
+      osc.start(now);
+      osc.stop(now + dur + 0.025);
+    },
+    peel() {
+      this.tone(230, 'sine', 0.19, 0.19, 560, 0);
+      this.tone(460, 'triangle', 0.13, 0.11, 820, 0.05);
+    },
+    shy() {
+      this.tone(540, 'sine', 0.11, 0.11, 410, 0);
+      this.tone(420, 'sine', 0.15, 0.1, 290, 0.09);
+    },
+    surprise() {
+      this.tone(330, 'triangle', 0.14, 0.16, 660, 0);
+      this.tone(523.25, 'sine', 0.16, 0.15, 784, 0.07);
+      this.tone(659.25, 'triangle', 0.22, 0.14, 1046.5, 0.14);
+    },
+    happyMatch() {
+      const notes = [523.25, 659.25, 783.99];
+      notes.forEach((n, i) => this.tone(n, 'sine', 0.22, 0.13, null, i * 0.07));
+    },
+    ripple() {
+      this.tone(400, 'sine', 0.16, 0.09, 250, 0);
+    },
+    guardTilt() {
+      // Expressive "Huh??" musical upward tilt
+      this.tone(349.23, 'triangle', 0.18, 0.16, 440, 0);
+      this.tone(466.16, 'sine', 0.28, 0.17, 622.25, 0.14);
+    },
+    starArrive() {
+      const notes = [784, 987.77, 1174.66, 1567.98];
+      notes.forEach((n, i) => this.tone(n, 'sine', 0.2, 0.09, null, i * 0.045));
+    },
+    stampArrive() {
+      this.tone(440, 'triangle', 0.12, 0.13, 680, 0);
+      this.tone(880, 'sine', 0.17, 0.11, null, 0.06);
+    },
+    timeShift() {
+      const notes = [392, 493.88, 587.33, 783.99];
+      notes.forEach((n, i) => this.tone(n, 'sine', 0.26, 0.08, null, i * 0.055));
+    },
+    tapBounce() {
+      this.tone(430, 'sine', 0.1, 0.11, 580, 0);
+    }
+  };
+
+  // =========================================================
+  // 4 Time Phases (朝 -> 昼 -> 夕方 -> 夜)
+  // Fast 10-second cycle (~40s full day) so kids easily experience all 4 stages!
+  // Shadow projection directions sweep dramatically from Right -> Front -> Left -> Slanted Night
+  // =========================================================
+  const PHASES = [
+    {
+      // 0: 朝 (Morning - bright sunrise from LEFT window -> long shadows stretch RIGHT)
+      skyTop: [255, 178, 172],
+      skyBot: [255, 238, 190],
+      wallTop: [254, 240, 224],
+      wallBot: [242, 218, 198],
+      floorTop: [226, 182, 134],
+      floorBot: [196, 148, 102],
+      ambientAlpha: 0.07,
+      ambientCol: [255, 200, 150],
+      beamCol: [255, 236, 176, 0.34],
+      beamFromLeft: 1.0,
+      beamFromRight: 0.25,
+      shadowCol: [44, 32, 74, 0.60],
+      skewX: 1.05,    // Stretches unmistakably to the RIGHT
+      projY: 0.72,    // Large, thick floor silhouette
+      scaleX: 1.16,
+      sunNormX: 0.14,
+      sunNormY: 0.62,
+      isMoon: false
+    },
+    {
+      // 1: 昼 (Noon - high overhead sun -> crisp full shadows straight forward)
+      skyTop: [88, 184, 252],
+      skyBot: [204, 242, 255],
+      wallTop: [255, 248, 232],
+      wallBot: [244, 230, 206],
+      floorTop: [234, 190, 140],
+      floorBot: [202, 156, 106],
+      ambientAlpha: 0.02,
+      ambientCol: [255, 252, 230],
+      beamCol: [255, 252, 210, 0.28],
+      beamFromLeft: 0.75,
+      beamFromRight: 0.75,
+      shadowCol: [36, 30, 62, 0.64],
+      skewX: 0.0,     // Straight forward underneath object
+      projY: 0.60,    // Plump, unmistakable silhouette directly below
+      scaleX: 1.18,
+      sunNormX: 0.50,
+      sunNormY: 0.20,
+      isMoon: false
+    },
+    {
+      // 2: 夕方 (Evening - golden sunset from RIGHT window -> long shadows stretch LEFT)
+      skyTop: [132, 66, 142],
+      skyBot: [255, 138, 72],
+      wallTop: [252, 206, 172],
+      wallBot: [232, 172, 138],
+      floorTop: [218, 152, 104],
+      floorBot: [182, 116, 76],
+      ambientAlpha: 0.17,
+      ambientCol: [255, 126, 56],
+      beamCol: [255, 172, 90, 0.38],
+      beamFromLeft: 0.25,
+      beamFromRight: 1.0,
+      shadowCol: [48, 24, 72, 0.62],
+      skewX: -1.08,   // Stretches unmistakably to the LEFT
+      projY: 0.76,
+      scaleX: 1.16,
+      sunNormX: 0.86,
+      sunNormY: 0.64,
+      isMoon: false
+    },
+    {
+      // 3: 夜 (Night - glowing full/crescent moon from upper-right -> distinct indigo shadows)
+      skyTop: [22, 28, 68],
+      skyBot: [54, 66, 124],
+      wallTop: [170, 166, 204],
+      wallBot: [142, 136, 176],
+      floorTop: [158, 132, 128],
+      floorBot: [126, 102, 102],
+      ambientAlpha: 0.22,
+      ambientCol: [32, 40, 92],
+      beamCol: [175, 212, 255, 0.28],
+      beamFromLeft: 0.45,
+      beamFromRight: 0.9,
+      shadowCol: [18, 16, 46, 0.66],
+      skewX: -0.52,
+      projY: 0.66,
+      scaleX: 1.16,
+      sunNormX: 0.74,
+      sunNormY: 0.28,
+      isMoon: true
+    }
+  ];
+
+  const PHASE_DURATION = 10.5; // ~10.5s per stage => full Morning->Noon->Evening->Night in ~42s!
+  let phaseClock = 0.08;
+  let lastPhaseIdx = 0;
+  let phaseChimeCooldown = 0;
+
+  function lerp(a, b, t) { return a + (b - a) * t; }
+  function lerpArr(a, b, t) { return a.map((v, i) => lerp(v, b[i], t)); }
+  function smoothstep(t) { return t * t * (3 - 2 * t); }
+  function rgbStr(arr, alphaOverride) {
+    const a = alphaOverride !== undefined ? alphaOverride : (arr[3] !== undefined ? arr[3] : 1);
+    return `rgba(${Math.round(arr[0])},${Math.round(arr[1])},${Math.round(arr[2])},${a})`;
+  }
+
+  function getLightingState() {
+    const idx = Math.floor(phaseClock) % 4;
+    const nextIdx = (idx + 1) % 4;
+    const rawFrac = phaseClock - Math.floor(phaseClock);
+    // Smooth continuous drift with clear dwell in each stage
+    const t = rawFrac < 0.62 ? (rawFrac / 0.62) * 0.15 : 0.15 + smoothstep((rawFrac - 0.62) / 0.38) * 0.85;
+    const A = PHASES[idx];
+    const B = PHASES[nextIdx];
+    return {
+      phaseIndex: idx,
+      rawProgress: phaseClock / 4,
+      transition: t,
+      nightFactor: idx === 3 ? 1 - Math.max(0, (t - 0.3) / 0.7) : (nextIdx === 3 ? Math.max(0, (t - 0.3) / 0.7) : 0),
+      skyTop: lerpArr(A.skyTop, B.skyTop, t),
+      skyBot: lerpArr(A.skyBot, B.skyBot, t),
+      wallTop: lerpArr(A.wallTop, B.wallTop, t),
+      wallBot: lerpArr(A.wallBot, B.wallBot, t),
+      floorTop: lerpArr(A.floorTop, B.floorTop, t),
+      floorBot: lerpArr(A.floorBot, B.floorBot, t),
+      ambientAlpha: lerp(A.ambientAlpha, B.ambientAlpha, t),
+      ambientCol: lerpArr(A.ambientCol, B.ambientCol, t),
+      beamCol: lerpArr(A.beamCol, B.beamCol, t),
+      beamFromLeft: lerp(A.beamFromLeft, B.beamFromLeft, t),
+      beamFromRight: lerp(A.beamFromRight, B.beamFromRight, t),
+      shadowCol: lerpArr(A.shadowCol, B.shadowCol, t),
+      skewX: lerp(A.skewX, B.skewX, t),
+      projY: lerp(A.projY, B.projY, t),
+      scaleX: lerp(A.scaleX, B.scaleX, t),
+      sunNormX: lerp(A.sunNormX, B.sunNormX, t),
+      sunNormY: lerp(A.sunNormY, B.sunNormY, t)
+    };
+  }
+
+  // =========================================================
+  // 15 Interactive Furniture & Creatures (Normalized X so full-bleed works at any aspect!)
+  // =========================================================
+  const ITEM_DEFS = [
+    // Back Row (5)
+    { id: 'clock',    kind: 'furniture', behavior: 'rock',    nx: 0.16, y: 424, h: 102 },
+    { id: 'chair',    kind: 'furniture', behavior: 'spin',    nx: 0.32, y: 434, h: 86  },
+    { id: 'hatstand', kind: 'furniture', behavior: 'spin',    nx: 0.62, y: 424, h: 104 },
+    { id: 'lamp',     kind: 'furniture', behavior: 'shimmy',  nx: 0.77, y: 434, h: 94  },
+    { id: 'plant',    kind: 'furniture', behavior: 'spin',    nx: 0.90, y: 438, h: 84  },
+    // Middle Row (6)
+    { id: 'guitar',   kind: 'furniture', behavior: 'rock',    nx: 0.11, y: 538, h: 92  },
+    { id: 'cat',      kind: 'creature',  behavior: 'hop',     nx: 0.26, y: 534, h: 70  },
+    { id: 'teapot',   kind: 'furniture', behavior: 'shimmy',  nx: 0.42, y: 528, h: 80  },
+    { id: 'bird',     kind: 'creature',  behavior: 'flutter', nx: 0.57, y: 534, h: 78  },
+    { id: 'dog',      kind: 'creature',  behavior: 'hop',     nx: 0.72, y: 540, h: 70  },
+    { id: 'teddy',    kind: 'furniture', behavior: 'spin',    nx: 0.86, y: 536, h: 72  },
+    // Front Row (4)
+    { id: 'rabbit',   kind: 'creature',  behavior: 'hop',     nx: 0.20, y: 642, h: 78  },
+    { id: 'turtle',   kind: 'creature',  behavior: 'swim',    nx: 0.39, y: 648, h: 58  },
+    { id: 'goldfish', kind: 'creature',  behavior: 'swim',    nx: 0.63, y: 644, h: 70  },
+    { id: 'hedgehog', kind: 'creature',  behavior: 'hop',     nx: 0.80, y: 646, h: 58  }
+  ];
+
+  const items = [];
+  const shadows = [];
+
+  function initEntities() {
+    ITEM_DEFS.forEach((def, idx) => {
+      const hx = Math.round(def.nx * W);
+      const hy = def.y;
+      const item = {
+        uid: idx,
+        type: def.id,
+        kind: def.kind,
+        behavior: def.behavior,
+        nx: def.nx,
+        homeX: hx,
+        homeY: hy,
+        x: hx,
+        y: hy,
+        targetX: hx,
+        targetY: hy,
+        h: def.h,
+        shadow: null,
+        jumpZ: 0,
+        jumpVz: 0,
+        surpriseTimer: 0,
+        happyTimer: 0,
+        shyAmount: 0,
+        shakeTimer: 0,
+        shadowShake: 0,
+        blinkTimer: Math.random() * 4,
+        phaseSeed: Math.random() * Math.PI * 2,
+        actionCooldown: 1 + Math.random() * 2,
+        facing: idx % 2 === 0 ? 1 : -1,
+        guardInspectCd: 0,
+        highlightTimer: 0
+      };
+      const sh = {
+        uid: idx,
+        shapeType: def.id,
+        owner: item,
+        x: hx,
+        y: hy,
+        vx: 0,
+        vy: 0,
+        wobble: 0,
+        guardInspectCd: 0
+      };
+      item.shadow = sh;
+      items.push(item);
+      shadows.push(sh);
+    });
+  }
+
+  function relayoutHomes() {
+    items.forEach(it => {
+      const oldHomeX = it.homeX;
+      it.homeX = Math.round(it.nx * W);
+      if (Math.abs(it.x - oldHomeX) < 18 && it.shadow && it.shadow.shapeType === it.type) {
+        it.x = it.homeX;
+        it.targetX = it.homeX;
+      } else {
+        it.x = clampFloorX(it.x);
+        it.targetX = clampFloorX(it.targetX);
+      }
+      if (it.shadow) {
+        it.shadow.x = it.x;
+        it.shadow.y = it.y;
+      }
+    });
+  }
+
+  function getDefByType(type) {
+    return ITEM_DEFS.find(d => d.id === type) || ITEM_DEFS[0];
+  }
+
+  function clampFloorX(x) { return Math.max(76, Math.min(W - 76, x)); }
+  function clampFloorY(y) { return Math.max(404, Math.min(barTop() - 36, y)); }
+
+  function pickShyEdgeSpot(item) {
+    const spots = [
+      { x: 64, y: 416 }, { x: 60, y: 492 }, { x: 60, y: 572 }, { x: 64, y: 656 },
+      { x: W - 64, y: 416 }, { x: W - 60, y: 492 }, { x: W - 60, y: 572 }, { x: W - 64, y: 656 },
+      { x: 130, y: 400 }, { x: W * 0.45, y: 398 }, { x: W * 0.56, y: 398 }, { x: W - 130, y: 400 }
+    ];
+    let best = spots[0];
+    let bestScore = Infinity;
+    for (const sp of spots) {
+      let crowd = 0;
+      for (const other of items) {
+        if (other !== item && !other.shadow) {
+          if (Math.hypot(other.targetX - sp.x, other.targetY - sp.y) < 76) crowd += 650;
+        }
+      }
+      const score = Math.hypot(item.x - sp.x, item.y - sp.y) + crowd;
+      if (score < bestScore) {
+        bestScore = score;
+        best = sp;
+      }
+    }
+    return best;
+  }
+
+  // =========================================================
+  // Accumulations, Chain Ripples, Particles & Large Silent Guard
+  // =========================================================
+  let totalSwaps = 0;
+  let totalStars = 0;
+  let starPulseWave = 0;
+  const collectedStamps = []; // { key, itemType, shadowType, bounce }
+  const flyingCards = [];
+  const flyingStars = [];
+  const ripples = [];
+  const particles = [];
+
+  let shelfScrollX = 0;
+  let shelfTargetScrollX = 0;
+
+  // Large Silent Guard (約1.6倍の大きな無口な番人)
+  const guard = {
+    x: 590,
+    y: 510,
+    targetX: 430,
+    targetY: 520,
+    facing: -1,
+    walkCycle: 0,
+    state: 'walk', // 'walk' | 'tilt' | 'nod'
+    stateTimer: 0,
+    headTilt: 0,
+    questionPop: 0,
+    inspectTarget: null,
+    puffTimer: 0
+  };
+
+  const dustMotes = Array.from({ length: 24 }, () => ({
+    nx: 0.1 + Math.random() * 0.8,
+    y: 110 + Math.random() * 520,
+    r: 1.8 + Math.random() * 2.6,
+    spd: 7 + Math.random() * 10,
+    phase: Math.random() * Math.PI * 2
+  }));
+
+  const windowCritters = Array.from({ length: 6 }, (_, i) => ({
+    prog: i / 6,
+    yOff: 0.24 + (i % 3) * 0.22,
+    seed: Math.random() * 10
+  }));
+
+  // =========================================================
+  // Crisp Unmistakable Silhouette Drawing (Objects' exact outline!)
+  // Base feet at (0, 0), extends upward to y < 0
+  // Used BOTH for floor shadows AND dragged semi-transparent big shadows!
+  // =========================================================
+  function traceAndFillSilhouette(c, type, animT) {
+    c.save();
+    c.lineCap = 'round';
+    c.lineJoin = 'round';
+
+    switch (type) {
+      case 'cat': {
+        const wag = Math.sin(animT * 3.2) * 7;
+        // Plump cat body + paws + head + pointy ears
+        c.beginPath();
+        c.ellipse(0, -22, 24, 20, 0, 0, Math.PI * 2);
+        c.ellipse(-11, -3, 7, 4.5, 0, 0, Math.PI * 2);
+        c.ellipse(11, -3, 7, 4.5, 0, 0, Math.PI * 2);
+        c.arc(0, -47, 17, 0, Math.PI * 2);
+        // Distinct pointy cat ears
+        c.moveTo(-16, -54); c.lineTo(-21, -76); c.lineTo(-4, -61);
+        c.moveTo(16, -54);  c.lineTo(21, -76);  c.lineTo(4, -61);
+        c.fill();
+        // Thick unmistakable curled cat tail
+        c.lineWidth = 10;
+        c.strokeStyle = c.fillStyle;
+        c.beginPath();
+        c.moveTo(16, -15);
+        c.quadraticCurveTo(44 + wag, -25, 34 + wag, -54);
+        c.stroke();
+        break;
+      }
+      case 'dog': {
+        const wag = Math.sin(animT * 6) * 8;
+        c.beginPath();
+        c.ellipse(3, -21, 27, 18, 0, 0, Math.PI * 2);
+        c.ellipse(-13, -3, 7.5, 4.5, 0, 0, Math.PI * 2);
+        c.ellipse(14, -3, 7.5, 4.5, 0, 0, Math.PI * 2);
+        c.arc(-8, -46, 17, 0, Math.PI * 2);
+        // Distinct dog snout & floppy ear
+        c.ellipse(-24, -42, 12, 8, 0, 0, Math.PI * 2);
+        c.ellipse(5, -42, 8, 17, 0.25, 0, Math.PI * 2);
+        c.fill();
+        // Wagging tail
+        c.lineWidth = 9;
+        c.strokeStyle = c.fillStyle;
+        c.beginPath();
+        c.moveTo(24, -26);
+        c.lineTo(40, -39 + wag * 0.5);
+        c.stroke();
+        break;
+      }
+      case 'rabbit': {
+        const earWig = Math.sin(animT * 4) * 0.09;
+        c.beginPath();
+        c.ellipse(0, -21, 22, 20, 0, 0, Math.PI * 2);
+        c.arc(22, -14, 8.5, 0, Math.PI * 2);
+        c.arc(0, -45, 16, 0, Math.PI * 2);
+        // Iconic tall bunny ears
+        c.ellipse(-8, -74, 6.5, 22, -0.16 + earWig, 0, Math.PI * 2);
+        c.ellipse(8, -74, 6.5, 22, 0.16 - earWig, 0, Math.PI * 2);
+        c.fill();
+        break;
+      }
+      case 'bird': {
+        const flap = Math.sin(animT * 5) * 6;
+        c.beginPath();
+        // Stand + T-perch
+        c.rect(-17, -5, 34, 5);
+        c.rect(-3.5, -39, 7, 35);
+        c.rect(-22, -41, 44, 5);
+        // Bird on perch with clear beak, crest & tail
+        c.ellipse(0, -54, 17, 14, 0, 0, Math.PI * 2);
+        c.arc(-8, -67, 11.5, 0, Math.PI * 2);
+        c.moveTo(-18, -70); c.lineTo(-32, -66); c.lineTo(-18, -62);
+        c.ellipse(9, -56 - flap * 0.5, 15, 7.5, -0.28, 0, Math.PI * 2);
+        c.moveTo(13, -50); c.lineTo(32, -43); c.lineTo(29, -56);
+        c.fill();
+        break;
+      }
+      case 'turtle': {
+        c.beginPath();
+        // Dome shell + poking head + 2 sturdy legs + tail
+        c.arc(3, -13, 28, Math.PI, 0);
+        c.rect(-26, -15, 58, 6);
+        c.arc(-30, -21, 11, 0, Math.PI * 2);
+        c.ellipse(-16, -5, 7.5, 6.5, 0, 0, Math.PI * 2);
+        c.ellipse(18, -5, 7.5, 6.5, 0, 0, Math.PI * 2);
+        c.moveTo(29, -13); c.lineTo(40, -10); c.lineTo(29, -8);
+        c.fill();
+        break;
+      }
+      case 'goldfish': {
+        // Round fishbowl silhouette + swimming fish dorsal/tail peaking clearly
+        c.beginPath();
+        c.rect(-18, -6, 36, 6);
+        c.arc(0, -34, 28, 0, Math.PI * 2);
+        c.rect(-20, -65, 40, 6);
+        c.fill();
+        break;
+      }
+      case 'hedgehog': {
+        c.beginPath();
+        // Pointy snout + unmistakable jagged spiky back!
+        c.arc(-16, -15, 12, 0, Math.PI * 2);
+        c.moveTo(-25, -17); c.lineTo(-37, -13); c.lineTo(-24, -8);
+        c.moveTo(-16, -25);
+        for (let i = 0; i <= 8; i++) {
+          const ang = Math.PI + (i / 8) * Math.PI * 0.96;
+          const rOut = i % 2 === 0 ? 33 : 21;
+          c.lineTo(4 + Math.cos(ang) * rOut, -13 + Math.sin(ang) * rOut);
+        }
+        c.lineTo(26, -3);
+        c.lineTo(-20, -3);
+        c.fill();
+        break;
+      }
+      case 'chair': {
+        c.beginPath();
+        c.rect(-23, -18, 7, 18);
+        c.rect(16, -18, 7, 18);
+        c.rect(-30, -37, 60, 20);
+        c.arc(-29, -41, 11, 0, Math.PI * 2);
+        c.arc(29, -41, 11, 0, Math.PI * 2);
+        c.ellipse(0, -60, 27, 27, 0, 0, Math.PI * 2);
+        c.fill();
+        break;
+      }
+      case 'lamp': {
+        c.beginPath();
+        c.ellipse(0, -4, 20, 5.5, 0, 0, Math.PI * 2);
+        c.rect(-4.5, -58, 9, 54);
+        c.arc(0, -56, 33, Math.PI, 0);
+        c.lineTo(33, -52);
+        c.lineTo(-33, -52);
+        c.fill();
+        break;
+      }
+      case 'clock': {
+        c.beginPath();
+        c.rect(-22, -7, 44, 7);
+        c.rect(-17, -72, 34, 65);
+        c.arc(0, -80, 23, 0, Math.PI * 2);
+        c.moveTo(-20, -94); c.lineTo(-15, -108); c.lineTo(-9, -94);
+        c.moveTo(20, -94);  c.lineTo(15, -108);  c.lineTo(9, -94);
+        c.arc(0, -104, 5.5, 0, Math.PI * 2);
+        c.fill();
+        break;
+      }
+      case 'teapot': {
+        c.beginPath();
+        // Stool legs & top
+        c.rect(-19, -25, 6, 25);
+        c.rect(13, -25, 6, 25);
+        c.ellipse(0, -26, 28, 6, 0, 0, Math.PI * 2);
+        // Plump teapot belly + lid knob
+        c.ellipse(0, -48, 23, 19, 0, 0, Math.PI * 2);
+        c.arc(0, -69, 6.5, 0, Math.PI * 2);
+        c.fill();
+        // Distinct curved spout & loop handle
+        c.strokeStyle = c.fillStyle;
+        c.lineWidth = 8;
+        c.beginPath(); c.moveTo(-17, -46); c.quadraticCurveTo(-34, -51, -35, -64); c.stroke();
+        c.lineWidth = 6;
+        c.beginPath(); c.arc(21, -48, 10.5, -Math.PI * 0.55, Math.PI * 0.55); c.stroke();
+        break;
+      }
+      case 'plant': {
+        c.beginPath();
+        c.moveTo(-17, 0); c.lineTo(-22, -30); c.lineTo(22, -30); c.lineTo(17, 0);
+        c.rect(-25, -36, 50, 7);
+        // Saguaro cactus trunk + two raised arms + flower crown
+        c.ellipse(0, -58, 12, 26, 0, 0, Math.PI * 2);
+        c.ellipse(-19, -56, 6.5, 14, -0.32, 0, Math.PI * 2);
+        c.ellipse(19, -62, 6.5, 14, 0.32, 0, Math.PI * 2);
+        c.arc(0, -85, 8.5, 0, Math.PI * 2);
+        c.fill();
+        break;
+      }
+      case 'teddy': {
+        c.beginPath();
+        c.ellipse(0, -23, 21, 21, 0, 0, Math.PI * 2);
+        c.arc(0, -50, 17, 0, Math.PI * 2);
+        c.arc(-14, -64, 8, 0, Math.PI * 2);
+        c.arc(14, -64, 8, 0, Math.PI * 2);
+        c.ellipse(-22, -29, 9, 6.5, -0.4, 0, Math.PI * 2);
+        c.ellipse(22, -29, 9, 6.5, 0.4, 0, Math.PI * 2);
+        c.arc(-16, -7, 8.5, 0, Math.PI * 2);
+        c.arc(16, -7, 8.5, 0, Math.PI * 2);
+        c.fill();
+        break;
+      }
+      case 'hatstand': {
+        c.strokeStyle = c.fillStyle;
+        c.lineWidth = 7;
+        c.beginPath();
+        c.moveTo(0, -14); c.lineTo(-21, -2);
+        c.moveTo(0, -14); c.lineTo(21, -2);
+        c.moveTo(0, -80); c.lineTo(0, -2);
+        c.stroke();
+        c.lineWidth = 5;
+        c.beginPath(); c.arc(-11, -62, 8, 0.2, Math.PI); c.stroke();
+        c.beginPath(); c.arc(11, -55, 8, 0, Math.PI - 0.2); c.stroke();
+        // Top hat
+        c.beginPath();
+        c.ellipse(0, -79, 24, 5.5, 0.1, 0, Math.PI * 2);
+        c.rect(-14, -104, 28, 25);
+        c.fill();
+        break;
+      }
+      case 'guitar': {
+        c.beginPath();
+        c.ellipse(0, -20, 23, 19, 0, 0, Math.PI * 2);
+        c.ellipse(0, -42, 17, 14, 0, 0, Math.PI * 2);
+        c.rect(-4.5, -86, 9, 36);
+        c.rect(-8, -99, 16, 14);
+        c.fill();
+        break;
+      }
+    }
+    c.restore();
+  }
+
+  // =========================================================
+  // Colorful Item & Creature Renderer
+  // =========================================================
+  function drawEyes(c, x, y, sep, state, blink) {
+    for (let s = -1; s <= 1; s += 2) {
+      const ex = x + s * sep;
+      if (state === 'surprised') {
+        c.fillStyle = '#ffffff';
+        c.beginPath(); c.arc(ex, y, 5.8, 0, Math.PI * 2); c.fill();
+        c.strokeStyle = '#2d232e'; c.lineWidth = 1.5; c.stroke();
+        c.fillStyle = '#1f1824';
+        c.beginPath(); c.arc(ex, y, 2.4, 0, Math.PI * 2); c.fill();
+      } else if (state === 'happy' || state === 'shy') {
+        c.strokeStyle = '#2d232e';
+        c.lineWidth = 2.3;
+        c.lineCap = 'round';
+        c.beginPath();
+        if (state === 'happy') {
+          c.arc(ex, y + 1, 4, Math.PI * 1.1, Math.PI * 1.9);
+        } else {
+          c.moveTo(ex - 3.8, y - 1.6 * s);
+          c.lineTo(ex + 3.8, y + 1.6 * s);
+        }
+        c.stroke();
+      } else if (blink) {
+        c.strokeStyle = '#2d232e';
+        c.lineWidth = 2.1;
+        c.beginPath(); c.moveTo(ex - 3.6, y); c.lineTo(ex + 3.6, y); c.stroke();
+      } else {
+        c.fillStyle = '#241b28';
+        c.beginPath(); c.arc(ex, y, 3.2, 0, Math.PI * 2); c.fill();
+        c.fillStyle = '#ffffff';
+        c.beginPath(); c.arc(ex - 1, y - 1, 1.2, 0, Math.PI * 2); c.fill();
+      }
+    }
+    if (state === 'shy') {
+      c.fillStyle = 'rgba(255, 100, 132, 0.7)';
+      c.beginPath(); c.ellipse(x - sep - 3, y + 4.8, 5.5, 3.2, 0, 0, Math.PI * 2); c.fill();
+      c.beginPath(); c.ellipse(x + sep + 3, y + 4.8, 5.5, 3.2, 0, 0, Math.PI * 2); c.fill();
+    }
+  }
+
+  function drawItemGraphic(c, type, t, opts = {}) {
+    const mood = opts.mood || 'normal';
+    const blink = !!opts.blink;
+    const nightFactor = opts.nightFactor || 0;
+    const breathe = Math.sin(t * 2.6 + (opts.seed || 0)) * 0.026;
+
+    c.save();
+    if (mood === 'shy') {
+      c.scale(0.91, 0.94);
+      c.rotate(Math.sin(t * 11) * 0.045);
+    } else {
+      c.scale(1 - breathe * 0.5, 1 + breathe);
+    }
+
+    switch (type) {
+      case 'cat': {
+        const wag = Math.sin(t * (mood === 'surprised' ? 12 : 3.2)) * 8;
+        c.strokeStyle = '#e07a2f'; c.lineWidth = 8.5; c.lineCap = 'round';
+        c.beginPath(); c.moveTo(15, -15); c.quadraticCurveTo(39 + wag, -24, 30 + wag, -50); c.stroke();
+        c.fillStyle = '#fff5e4';
+        c.beginPath(); c.ellipse(0, -20, 23, 19, 0, 0, Math.PI * 2); c.fill();
+        c.fillStyle = '#f29e4c';
+        c.beginPath(); c.arc(9, -25, 10.5, 0, Math.PI * 2); c.fill();
+        c.fillStyle = '#5c4742';
+        c.beginPath(); c.arc(-11, -17, 8.5, 0, Math.PI * 2); c.fill();
+        c.fillStyle = '#fff5e4';
+        c.beginPath(); c.ellipse(-10, -3, 6.5, 4.2, 0, 0, Math.PI * 2); c.fill();
+        c.beginPath(); c.ellipse(10, -3, 6.5, 4.2, 0, 0, Math.PI * 2); c.fill();
+        c.fillStyle = '#f29e4c';
+        c.beginPath(); c.moveTo(-15, -52); c.lineTo(-19, -72); c.lineTo(-3, -59); c.closePath(); c.fill();
+        c.fillStyle = '#5c4742';
+        c.beginPath(); c.moveTo(15, -52); c.lineTo(19, -72); c.lineTo(3, -59); c.closePath(); c.fill();
+        c.fillStyle = '#fff5e4';
+        c.beginPath(); c.arc(0, -45, 16, 0, Math.PI * 2); c.fill();
+        c.fillStyle = '#f29e4c';
+        c.beginPath(); c.arc(-8, -53, 7.2, 0, Math.PI * 2); c.fill();
+        drawEyes(c, 0, -46, 6.5, mood, blink);
+        c.fillStyle = '#f28482';
+        c.beginPath(); c.arc(0, -41, 2.4, 0, Math.PI * 2); c.fill();
+        c.strokeStyle = '#8d7b74'; c.lineWidth = 1.3;
+        for (let s = -1; s <= 1; s += 2) {
+          c.beginPath(); c.moveTo(s * 9, -42); c.lineTo(s * 20, -44); c.stroke();
+          c.beginPath(); c.moveTo(s * 9, -39); c.lineTo(s * 19, -38); c.stroke();
+        }
+        break;
+      }
+      case 'dog': {
+        const wag = Math.sin(t * (mood === 'surprised' ? 15 : 6.5)) * 9;
+        c.fillStyle = '#b07543';
+        c.beginPath(); c.ellipse(26, -29 + wag * 0.4, 11, 4.8, -0.5, 0, Math.PI * 2); c.fill();
+        c.fillStyle = '#d49a6a';
+        c.beginPath(); c.ellipse(2, -20, 25, 17, 0, 0, Math.PI * 2); c.fill();
+        c.fillStyle = '#f7e5d2';
+        c.beginPath(); c.ellipse(-5, -17, 13, 11.5, 0, 0, Math.PI * 2); c.fill();
+        c.beginPath(); c.ellipse(-12, -3, 7, 4.2, 0, 0, Math.PI * 2); c.fill();
+        c.beginPath(); c.ellipse(13, -3, 7, 4.2, 0, 0, Math.PI * 2); c.fill();
+        c.strokeStyle = '#e63946'; c.lineWidth = 4.2;
+        c.beginPath(); c.moveTo(-17, -33); c.lineTo(0, -31); c.stroke();
+        c.fillStyle = '#d49a6a';
+        c.beginPath(); c.arc(-8, -45, 16, 0, Math.PI * 2); c.fill();
+        c.fillStyle = '#f7e5d2';
+        c.beginPath(); c.ellipse(-21, -41, 10.5, 7.2, 0, 0, Math.PI * 2); c.fill();
+        c.fillStyle = '#3b2c28';
+        c.beginPath(); c.arc(-28, -43, 3.4, 0, Math.PI * 2); c.fill();
+        c.fillStyle = '#8f5b34';
+        c.beginPath(); c.ellipse(4, -41, 7.2, 15.5, 0.22, 0, Math.PI * 2); c.fill();
+        drawEyes(c, -10, -47, 5.6, mood, blink);
+        break;
+      }
+      case 'rabbit': {
+        const earWig = Math.sin(t * 3.8) * 0.1;
+        c.fillStyle = '#ffffff';
+        c.beginPath(); c.arc(21, -14, 7.8, 0, Math.PI * 2); c.fill();
+        for (let s = -1; s <= 1; s += 2) {
+          c.save();
+          c.translate(s * 7, -56);
+          c.rotate(s * 0.16 + s * earWig);
+          c.fillStyle = '#fbf7f8';
+          c.beginPath(); c.ellipse(0, -16, 6.2, 20, 0, 0, Math.PI * 2); c.fill();
+          c.fillStyle = '#f9bec7';
+          c.beginPath(); c.ellipse(0, -16, 3.2, 14, 0, 0, Math.PI * 2); c.fill();
+          c.restore();
+        }
+        c.fillStyle = '#fbf7f8';
+        c.beginPath(); c.ellipse(0, -20, 21, 19, 0, 0, Math.PI * 2); c.fill();
+        c.beginPath(); c.arc(0, -44, 15.5, 0, Math.PI * 2); c.fill();
+        c.fillStyle = '#f9bec7';
+        c.beginPath(); c.arc(0, -40, 2.6, 0, Math.PI * 2); c.fill();
+        drawEyes(c, 0, -45, 6.2, mood, blink);
+        break;
+      }
+      case 'bird': {
+        const flap = Math.sin(t * (mood === 'surprised' ? 18 : 4.5)) * 5.5;
+        c.fillStyle = '#9c6644';
+        c.fillRect(-16, -5, 32, 5);
+        c.fillRect(-3.2, -39, 6.4, 35);
+        c.fillStyle = '#b08968';
+        c.beginPath(); c.roundRect(-21, -41, 42, 5.5, 2.5); c.fill();
+        c.fillStyle = '#2b7bb9';
+        c.beginPath(); c.moveTo(12, -50); c.lineTo(30, -43); c.lineTo(27, -55); c.closePath(); c.fill();
+        c.fillStyle = '#56b4e9';
+        c.beginPath(); c.ellipse(0, -53, 16, 13.5, 0, 0, Math.PI * 2); c.fill();
+        c.fillStyle = '#fff1d6';
+        c.beginPath(); c.ellipse(-3, -49, 10.5, 8.5, 0, 0, Math.PI * 2); c.fill();
+        c.fillStyle = '#56b4e9';
+        c.beginPath(); c.arc(-8, -66, 11, 0, Math.PI * 2); c.fill();
+        c.fillStyle = '#ffb703';
+        c.beginPath(); c.moveTo(-17, -69); c.lineTo(-29, -65); c.lineTo(-17, -62); c.closePath(); c.fill();
+        c.fillStyle = '#3288c4';
+        c.beginPath(); c.ellipse(8, -55 - flap * 0.6, 13, 7, -0.25, 0, Math.PI * 2); c.fill();
+        drawEyes(c, -9, -67, 4, mood, blink);
+        break;
+      }
+      case 'turtle': {
+        c.fillStyle = '#84b568';
+        c.beginPath(); c.ellipse(-16, -5, 7, 6, 0, 0, Math.PI * 2); c.fill();
+        c.beginPath(); c.ellipse(17, -5, 7, 6, 0, 0, Math.PI * 2); c.fill();
+        const neck = mood === 'shy' ? -19 : -29;
+        c.beginPath(); c.arc(neck, -20, 10.5, 0, Math.PI * 2); c.fill();
+        drawEyes(c, neck - 2, -22, 3.6, mood, blink);
+        c.fillStyle = '#4e8c57';
+        c.beginPath(); c.arc(3, -13, 27, Math.PI, 0); c.closePath(); c.fill();
+        c.strokeStyle = '#a3d977'; c.lineWidth = 2.2;
+        c.beginPath(); c.arc(3, -13, 19, Math.PI * 1.15, Math.PI * 1.85); c.stroke();
+        c.fillStyle = '#d9ed92';
+        c.fillRect(-25, -15, 56, 4.5);
+        break;
+      }
+      case 'goldfish': {
+        c.fillStyle = '#8d6e63';
+        c.beginPath(); c.roundRect(-17, -5, 34, 5.5, 2); c.fill();
+        c.fillStyle = 'rgba(125, 214, 250, 0.56)';
+        c.beginPath(); c.arc(0, -33, 25.5, -0.2, Math.PI + 0.2); c.closePath(); c.fill();
+        const fx = Math.sin(t * (mood === 'surprised' ? 9 : 2.4)) * 7.5;
+        const fy = -31 + Math.cos(t * 3.1) * 3;
+        c.save();
+        c.translate(fx, fy);
+        c.fillStyle = '#ff6b4a';
+        c.beginPath(); c.moveTo(8, 0); c.lineTo(19, -8); c.lineTo(17, 8); c.closePath(); c.fill();
+        c.beginPath(); c.ellipse(0, 0, 11.5, 8, 0, 0, Math.PI * 2); c.fill();
+        drawEyes(c, -4, -1.5, 2.5, mood, blink);
+        c.restore();
+        c.strokeStyle = 'rgba(255, 255, 255, 0.84)'; c.lineWidth = 2.8;
+        c.beginPath(); c.arc(0, -34, 27, 0, Math.PI * 2); c.stroke();
+        c.fillStyle = 'rgba(220, 245, 255, 0.8)';
+        c.beginPath(); c.roundRect(-19, -64, 38, 5.5, 2.5); c.fill();
+        break;
+      }
+      case 'hedgehog': {
+        c.fillStyle = '#6d4c41';
+        c.beginPath();
+        c.moveTo(-15, -25);
+        for (let i = 0; i <= 8; i++) {
+          const ang = Math.PI + (i / 8) * Math.PI * 0.96;
+          const rOut = i % 2 === 0 ? 31 : 21;
+          c.lineTo(4 + Math.cos(ang) * rOut, -13 + Math.sin(ang) * rOut);
+        }
+        c.closePath(); c.fill();
+        c.fillStyle = '#ebd2b7';
+        c.beginPath(); c.ellipse(-5, -13, 19, 12.5, 0, 0, Math.PI * 2); c.fill();
+        c.beginPath(); c.moveTo(-22, -17); c.lineTo(-34, -13); c.lineTo(-21, -8); c.closePath(); c.fill();
+        c.fillStyle = '#2d232e';
+        c.beginPath(); c.arc(-34, -13, 2.8, 0, Math.PI * 2); c.fill();
+        drawEyes(c, -15, -16, 4.2, mood, blink);
+        break;
+      }
+      case 'chair': {
+        c.fillStyle = '#6f4518';
+        c.fillRect(-22, -17, 6.5, 17);
+        c.fillRect(15.5, -17, 6.5, 17);
+        c.fillStyle = '#c94242';
+        c.beginPath(); c.ellipse(0, -59, 26, 26, 0, 0, Math.PI * 2); c.fill();
+        c.fillStyle = '#e05a5a';
+        c.beginPath(); c.ellipse(0, -59, 20, 20, 0, 0, Math.PI * 2); c.fill();
+        c.fillStyle = '#b83737';
+        c.beginPath(); c.roundRect(-29, -36, 58, 20, 6); c.fill();
+        c.fillStyle = '#e36868';
+        c.beginPath(); c.arc(-28, -40, 10, 0, Math.PI * 2); c.fill();
+        c.beginPath(); c.arc(28, -40, 10, 0, Math.PI * 2); c.fill();
+        c.fillStyle = '#f4a261';
+        c.beginPath(); c.roundRect(-20, -34, 40, 9.5, 4); c.fill();
+        if (mood !== 'normal') drawEyes(c, 0, -60, 7, mood, blink);
+        break;
+      }
+      case 'lamp': {
+        const glowA = 0.16 + nightFactor * 0.30;
+        const grad = c.createRadialGradient(0, -56, 6, 0, -56, 62);
+        grad.addColorStop(0, `rgba(255, 226, 130, ${glowA})`);
+        grad.addColorStop(1, 'rgba(255, 226, 130, 0)');
+        c.fillStyle = grad;
+        c.beginPath(); c.arc(0, -56, 62, 0, Math.PI * 2); c.fill();
+        c.fillStyle = '#c99b3b';
+        c.beginPath(); c.ellipse(0, -4, 19, 5.2, 0, 0, Math.PI * 2); c.fill();
+        c.fillRect(-4, -58, 8, 54);
+        c.fillStyle = '#f6bd60';
+        c.beginPath(); c.arc(0, -55, 31, Math.PI, 0); c.lineTo(31, -52); c.lineTo(-31, -52); c.closePath(); c.fill();
+        c.fillStyle = '#fff3b0';
+        c.beginPath(); c.arc(-11, -67, 4.8, 0, Math.PI * 2); c.fill();
+        c.beginPath(); c.arc(10, -70, 4, 0, Math.PI * 2); c.fill();
+        c.beginPath(); c.arc(17, -59, 3.4, 0, Math.PI * 2); c.fill();
+        if (mood !== 'normal') drawEyes(c, 0, -62, 6.5, mood, blink);
+        break;
+      }
+      case 'clock': {
+        c.fillStyle = '#6f4518';
+        c.fillRect(-21, -6, 42, 6);
+        c.fillStyle = '#8b5a2b';
+        c.fillRect(-17, -71, 34, 65);
+        c.fillStyle = '#3d2510';
+        c.beginPath(); c.roundRect(-10.5, -54, 21, 40, 9); c.fill();
+        const swing = Math.sin(t * (mood === 'surprised' ? 14 : 3.2)) * 6.5;
+        c.strokeStyle = '#ffd166'; c.lineWidth = 2.2;
+        c.beginPath(); c.moveTo(0, -52); c.lineTo(swing, -24); c.stroke();
+        c.fillStyle = '#ffd166';
+        c.beginPath(); c.arc(swing, -23, 5.2, 0, Math.PI * 2); c.fill();
+        c.fillStyle = '#7f4f24';
+        c.beginPath(); c.arc(0, -79, 22, 0, Math.PI * 2); c.fill();
+        c.fillStyle = '#fff8e7';
+        c.beginPath(); c.arc(0, -79, 16, 0, Math.PI * 2); c.fill();
+        if (mood !== 'normal') {
+          drawEyes(c, 0, -79, 5.5, mood, blink);
+        } else {
+          c.strokeStyle = '#3d2510'; c.lineWidth = 2.2; c.lineCap = 'round';
+          c.beginPath(); c.moveTo(0, -79); c.lineTo(Math.cos(t * 0.5) * 8, -79 + Math.sin(t * 0.5) * 8); c.stroke();
+          c.beginPath(); c.moveTo(0, -79); c.lineTo(Math.cos(t * 2.4) * 11.5, -79 + Math.sin(t * 2.4) * 11.5); c.stroke();
+        }
+        c.fillStyle = '#ffd166';
+        c.beginPath(); c.arc(0, -103, 5, 0, Math.PI * 2); c.fill();
+        break;
+      }
+      case 'teapot': {
+        c.fillStyle = '#9c6644';
+        c.fillRect(-18, -25, 5.5, 25);
+        c.fillRect(12.5, -25, 5.5, 25);
+        c.fillStyle = '#b08968';
+        c.beginPath(); c.ellipse(0, -26, 27, 5.8, 0, 0, Math.PI * 2); c.fill();
+        c.strokeStyle = '#56b3b8'; c.lineWidth = 6.5; c.lineCap = 'round';
+        c.beginPath(); c.moveTo(-17, -46); c.quadraticCurveTo(-32, -50, -33, -62); c.stroke();
+        c.lineWidth = 5;
+        c.beginPath(); c.arc(20, -47, 9.5, -Math.PI * 0.55, Math.PI * 0.55); c.stroke();
+        c.fillStyle = '#7bd3d8';
+        c.beginPath(); c.ellipse(0, -47, 22, 18, 0, 0, Math.PI * 2); c.fill();
+        c.fillStyle = '#fff1d0';
+        c.beginPath(); c.arc(-6, -48, 3.8, 0, Math.PI * 2); c.fill();
+        c.beginPath(); c.arc(7, -45, 3.8, 0, Math.PI * 2); c.fill();
+        c.fillStyle = '#f28482';
+        c.beginPath(); c.arc(0, -67, 5.5, 0, Math.PI * 2); c.fill();
+        if (mood !== 'normal') drawEyes(c, 0, -49, 6, mood, blink);
+        break;
+      }
+      case 'plant': {
+        c.fillStyle = '#d0744b';
+        c.beginPath(); c.moveTo(-16, 0); c.lineTo(-21, -29); c.lineTo(21, -29); c.lineTo(16, 0); c.closePath(); c.fill();
+        c.fillStyle = '#e0865d';
+        c.beginPath(); c.roundRect(-24, -35, 48, 7, 3); c.fill();
+        c.fillStyle = '#4da167';
+        c.beginPath(); c.ellipse(-18, -55, 6, 13, -0.3, 0, Math.PI * 2); c.fill();
+        c.beginPath(); c.ellipse(18, -61, 6, 13, 0.3, 0, Math.PI * 2); c.fill();
+        c.beginPath(); c.ellipse(0, -56, 11.5, 25, 0, 0, Math.PI * 2); c.fill();
+        c.fillStyle = '#ff758f';
+        for (let a = 0; a < 5; a++) {
+          const ang = (a / 5) * Math.PI * 2 + t * 0.4;
+          c.beginPath(); c.arc(Math.cos(ang) * 5.2, -82 + Math.sin(ang) * 4.2, 4.5, 0, Math.PI * 2); c.fill();
+        }
+        c.fillStyle = '#ffd166';
+        c.beginPath(); c.arc(0, -82, 3.2, 0, Math.PI * 2); c.fill();
+        drawEyes(c, 0, -56, 4.6, mood, blink);
+        break;
+      }
+      case 'teddy': {
+        c.fillStyle = '#a66338';
+        c.beginPath(); c.arc(-14, -63, 7.5, 0, Math.PI * 2); c.fill();
+        c.beginPath(); c.arc(14, -63, 7.5, 0, Math.PI * 2); c.fill();
+        c.fillStyle = '#e6be9a';
+        c.beginPath(); c.arc(-14, -63, 4, 0, Math.PI * 2); c.fill();
+        c.beginPath(); c.arc(14, -63, 4, 0, Math.PI * 2); c.fill();
+        c.fillStyle = '#b57042';
+        c.beginPath(); c.ellipse(0, -23, 20, 20, 0, 0, Math.PI * 2); c.fill();
+        c.fillStyle = '#e6be9a';
+        c.beginPath(); c.ellipse(0, -22, 11.5, 12.5, 0, 0, Math.PI * 2); c.fill();
+        c.fillStyle = '#a66338';
+        c.beginPath(); c.ellipse(-21, -28, 8, 6, -0.4, 0, Math.PI * 2); c.fill();
+        c.beginPath(); c.ellipse(21, -28, 8, 6, 0.4, 0, Math.PI * 2); c.fill();
+        c.beginPath(); c.arc(-15, -7, 8, 0, Math.PI * 2); c.fill();
+        c.beginPath(); c.arc(15, -7, 8, 0, Math.PI * 2); c.fill();
+        c.fillStyle = '#e63946';
+        c.beginPath(); c.moveTo(0, -36); c.lineTo(-9.5, -40); c.lineTo(-9.5, -32); c.closePath(); c.fill();
+        c.beginPath(); c.moveTo(0, -36); c.lineTo(9.5, -40);  c.lineTo(9.5, -32);  c.closePath(); c.fill();
+        c.fillStyle = '#b57042';
+        c.beginPath(); c.arc(0, -49, 16, 0, Math.PI * 2); c.fill();
+        c.fillStyle = '#e6be9a';
+        c.beginPath(); c.ellipse(0, -45, 7, 5.2, 0, 0, Math.PI * 2); c.fill();
+        c.fillStyle = '#3b2416';
+        c.beginPath(); c.arc(0, -47, 2.6, 0, Math.PI * 2); c.fill();
+        drawEyes(c, 0, -52, 5.6, mood, blink);
+        break;
+      }
+      case 'hatstand': {
+        c.strokeStyle = '#6f4518'; c.lineWidth = 5.5; c.lineCap = 'round';
+        c.beginPath(); c.moveTo(0, -13); c.lineTo(-19, -1); c.stroke();
+        c.beginPath(); c.moveTo(0, -13); c.lineTo(19, -1);  c.stroke();
+        c.beginPath(); c.moveTo(0, -80); c.lineTo(0, -2);   c.stroke();
+        c.lineWidth = 3.8;
+        c.beginPath(); c.arc(-10, -62, 7.5, 0.2, Math.PI); c.stroke();
+        c.beginPath(); c.arc(10, -55, 7.5, 0, Math.PI - 0.2); c.stroke();
+        c.save();
+        c.translate(0, -79);
+        c.rotate(0.1);
+        c.fillStyle = '#3b3355';
+        c.beginPath(); c.roundRect(-14, -25, 28, 25, 3); c.fill();
+        c.fillStyle = '#e63946';
+        c.fillRect(-14, -7.5, 28, 5.2);
+        c.fillStyle = '#2d2642';
+        c.beginPath(); c.ellipse(0, 0, 23, 5, 0, 0, Math.PI * 2); c.fill();
+        if (mood !== 'normal') drawEyes(c, 0, -14, 5.5, mood, blink);
+        c.restore();
+        break;
+      }
+      case 'guitar': {
+        c.strokeStyle = '#3a3a44'; c.lineWidth = 3.8;
+        c.beginPath(); c.moveTo(-15, 0); c.lineTo(0, -16); c.lineTo(15, 0); c.stroke();
+        c.fillStyle = '#6f4518';
+        c.fillRect(-4, -86, 8, 37);
+        c.beginPath(); c.roundRect(-7, -98, 14, 13.5, 2.5); c.fill();
+        c.fillStyle = '#d98a3c';
+        c.beginPath(); c.ellipse(0, -20, 22, 18.5, 0, 0, Math.PI * 2); c.fill();
+        c.beginPath(); c.ellipse(0, -41, 16, 13, 0, 0, Math.PI * 2); c.fill();
+        c.fillStyle = '#4a2c11';
+        c.beginPath(); c.arc(0, -33, 7.5, 0, Math.PI * 2); c.fill();
+        c.fillStyle = '#6f4518';
+        c.fillRect(-8.5, -17, 17, 4.2);
+        c.strokeStyle = 'rgba(255,245,220,0.75)'; c.lineWidth = 1;
+        for (let i = -2; i <= 2; i += 2) {
+          c.beginPath(); c.moveTo(i, -91); c.lineTo(i, -17); c.stroke();
+        }
+        if (mood !== 'normal') drawEyes(c, 0, -44, 6, mood, blink);
+        break;
+      }
+    }
+    c.restore();
+  }
+
+  // =========================================================
+  // Room, Sun/Moon Windows, Directional Light Beams & 20+ Decorations
+  // =========================================================
+  function drawStarShape(c, x, y, rOuter, rInner, points = 5, rot = -Math.PI / 2) {
+    c.beginPath();
+    for (let i = 0; i < points * 2; i++) {
+      const r = i % 2 === 0 ? rOuter : rInner;
+      const a = rot + (i * Math.PI) / points;
+      if (i === 0) c.moveTo(x + Math.cos(a) * r, y + Math.sin(a) * r);
+      else c.lineTo(x + Math.cos(a) * r, y + Math.sin(a) * r);
+    }
+    c.closePath();
+  }
+
+  function getLeftWinX() { return Math.round(W * 0.21); }
+  function getRightWinX() { return Math.round(W * 0.79) - 210; }
+
+  function drawWindow(x, y, w, h, light, t, isLeft) {
+    ctx.save();
+    ctx.beginPath();
+    ctx.arc(x + w / 2, y + w / 2, w / 2, Math.PI, 0);
+    ctx.lineTo(x + w, y + h);
+    ctx.lineTo(x, y + h);
+    ctx.closePath();
+    ctx.save();
+    ctx.clip();
+
+    // Sky gradient
+    const skyG = ctx.createLinearGradient(0, y, 0, y + h);
+    skyG.addColorStop(0, rgbStr(light.skyTop));
+    skyG.addColorStop(1, rgbStr(light.skyBot));
+    ctx.fillStyle = skyG;
+    ctx.fillRect(x, y, w, h);
+
+    // Night stars
+    if (light.nightFactor > 0.05) {
+      ctx.fillStyle = `rgba(255, 250, 210, ${light.nightFactor * 0.92})`;
+      for (let i = 0; i < 14; i++) {
+        const sx = x + ((i * 53 + (isLeft ? 17 : 31)) % (w - 20)) + 10;
+        const sy = y + ((i * 37 + 19) % (h - 55)) + 15;
+        const tw = 1.3 + Math.sin(t * 3 + i) * 0.8;
+        ctx.beginPath(); ctx.arc(sx, sy, tw, 0, Math.PI * 2); ctx.fill();
+      }
+    }
+
+    // Large visible Sun / Moon sweeping across left window (Morning) -> top -> right window (Evening/Night)!
+    const spanLeft = getLeftWinX() + 30;
+    const spanRight = getRightWinX() + w - 30;
+    const globalSkyX = lerp(spanLeft, spanRight, light.sunNormX);
+    const globalSkyY = y + 24 + light.sunNormY * (h - 62);
+
+    if (light.nightFactor > 0.5) {
+      // Glowing Moon + soft halo
+      ctx.fillStyle = 'rgba(200, 225, 255, 0.26)';
+      ctx.beginPath(); ctx.arc(globalSkyX, globalSkyY, 38, 0, Math.PI * 2); ctx.fill();
+      ctx.fillStyle = '#fff9cc';
+      ctx.beginPath(); ctx.arc(globalSkyX, globalSkyY, 24, 0, Math.PI * 2); ctx.fill();
+      ctx.fillStyle = rgbStr(light.skyTop);
+      ctx.beginPath(); ctx.arc(globalSkyX + 9, globalSkyY - 6, 19, 0, Math.PI * 2); ctx.fill();
+    } else {
+      const sunCol = light.phaseIndex === 2 ? '#ff8c42' : (light.phaseIndex === 0 ? '#ffd166' : '#fff07c');
+      // Radiant sunbeams inside sky
+      ctx.save();
+      ctx.translate(globalSkyX, globalSkyY);
+      ctx.rotate(t * 0.35);
+      ctx.fillStyle = 'rgba(255, 238, 150, 0.30)';
+      drawStarShape(ctx, 0, 0, 46, 28, 10, 0);
+      ctx.fill();
+      ctx.restore();
+
+      ctx.fillStyle = sunCol;
+      ctx.beginPath(); ctx.arc(globalSkyX, globalSkyY, 24, 0, Math.PI * 2); ctx.fill();
+    }
+
+    // Clouds
+    if (light.nightFactor < 0.85) {
+      ctx.fillStyle = `rgba(255, 255, 255, ${(1 - light.nightFactor) * 0.75})`;
+      for (let c = 0; c < 2; c++) {
+        const cx = x + ((t * 14 + c * 115 + (isLeft ? 0 : 65)) % (w + 80)) - 40;
+        const cy = y + 60 + c * 52;
+        ctx.beginPath();
+        ctx.arc(cx, cy, 16, 0, Math.PI * 2);
+        ctx.arc(cx + 14, cy - 4, 13, 0, Math.PI * 2);
+        ctx.arc(cx - 13, cy + 2, 11, 0, Math.PI * 2);
+        ctx.fill();
+      }
+    }
+
+    // Hills outside
+    ctx.fillStyle = light.nightFactor > 0.5 ? '#26355c' : (light.phaseIndex === 2 ? '#8c5373' : '#7ec488');
+    ctx.beginPath();
+    ctx.moveTo(x, y + h);
+    ctx.quadraticCurveTo(x + w * 0.35, y + h - 42, x + w * 0.7, y + h - 22);
+    ctx.quadraticCurveTo(x + w * 0.9, y + h - 34, x + w, y + h - 18);
+    ctx.lineTo(x + w, y + h);
+    ctx.closePath();
+    ctx.fill();
+
+    // Window critters (birds / butterflies / fireflies)
+    windowCritters.forEach((wc, i) => {
+      const px = x + ((wc.prog * w + t * 26 + (isLeft ? 0 : 80)) % (w + 30)) - 15;
+      const py = y + h * wc.yOff + Math.sin(t * 3 + wc.seed) * 9;
+      if (light.nightFactor > 0.5) {
+        const glow = 0.45 + 0.45 * Math.sin(t * 5 + i * 2);
+        ctx.fillStyle = `rgba(215, 255, 125, ${glow})`;
+        ctx.beginPath(); ctx.arc(px, py, 3.4, 0, Math.PI * 2); ctx.fill();
+      } else if (light.phaseIndex === 1) {
+        const wing = Math.abs(Math.sin(t * 10 + i)) * 5 + 1.5;
+        ctx.fillStyle = i % 2 === 0 ? '#ffd166' : '#ff8fab';
+        ctx.beginPath(); ctx.ellipse(px - 2, py, wing, 4, -0.3, 0, Math.PI * 2); ctx.fill();
+        ctx.beginPath(); ctx.ellipse(px + 2, py, wing, 4, 0.3, 0, Math.PI * 2); ctx.fill();
+      } else {
+        const flap = Math.sin(t * 9 + i) * 4;
+        ctx.strokeStyle = light.phaseIndex === 2 ? '#3d2247' : '#4a6b82';
+        ctx.lineWidth = 1.9;
+        ctx.beginPath();
+        ctx.moveTo(px - 6, py + flap);
+        ctx.quadraticCurveTo(px - 3, py - 3, px, py);
+        ctx.quadraticCurveTo(px + 3, py - 3, px + 6, py + flap);
+        ctx.stroke();
+      }
+    });
+
+    ctx.restore(); // end clip
+
+    // Window mullions & arch frame
+    ctx.strokeStyle = '#f5ebe0'; ctx.lineWidth = 6;
+    ctx.beginPath();
+    ctx.moveTo(x + w / 2, y + 4); ctx.lineTo(x + w / 2, y + h);
+    ctx.moveTo(x + 4, y + h * 0.56); ctx.lineTo(x + w - 4, y + h * 0.56);
+    ctx.stroke();
+
+    ctx.lineWidth = 9; ctx.strokeStyle = '#e3d5ca';
+    ctx.beginPath();
+    ctx.arc(x + w / 2, y + w / 2, w / 2, Math.PI, 0);
+    ctx.lineTo(x + w, y + h);
+    ctx.lineTo(x, y + h);
+    ctx.closePath();
+    ctx.stroke();
+
+    // Windowsill + blooming flowerbox
+    ctx.fillStyle = '#d5bdaf';
+    ctx.beginPath(); ctx.roundRect(x - 14, y + h - 4, w + 28, 12, 4); ctx.fill();
+    ctx.fillStyle = '#bc6c4c';
+    ctx.beginPath(); ctx.roundRect(x + 18, y + h - 18, w - 36, 16, 4); ctx.fill();
+    for (let f = 0; f < 5; f++) {
+      const fx = x + 36 + f * ((w - 72) / 4);
+      const sway = Math.sin(t * 2.3 + f) * 2.5;
+      ctx.strokeStyle = '#4f9d69'; ctx.lineWidth = 2.5;
+      ctx.beginPath(); ctx.moveTo(fx, y + h - 18); ctx.lineTo(fx + sway, y + h - 30); ctx.stroke();
+      ctx.fillStyle = f % 2 === 0 ? '#ffffff' : '#ffb5c2';
+      ctx.beginPath(); ctx.arc(fx + sway, y + h - 31, 5.5, 0, Math.PI * 2); ctx.fill();
+      ctx.fillStyle = '#ffd166';
+      ctx.beginPath(); ctx.arc(fx + sway, y + h - 31, 2.3, 0, Math.PI * 2); ctx.fill();
+    }
+
+    // Swaying sheer curtains
+    const breeze = Math.sin(t * 1.6 + (isLeft ? 0 : 1.1)) * 11;
+    ctx.fillStyle = '#8b5e3c';
+    ctx.beginPath(); ctx.roundRect(x - 24, y - 10, w + 48, 6, 3); ctx.fill();
+    ctx.beginPath(); ctx.arc(x - 25, y - 7, 6, 0, Math.PI * 2); ctx.fill();
+    ctx.beginPath(); ctx.arc(x + w + 25, y - 7, 6, 0, Math.PI * 2); ctx.fill();
+
+    ctx.fillStyle = 'rgba(255, 248, 240, 0.80)';
+    ctx.beginPath();
+    ctx.moveTo(x - 16, y - 4);
+    ctx.lineTo(x + 26, y - 4);
+    ctx.quadraticCurveTo(x + 12 + breeze, y + h * 0.5, x + 22 + breeze * 1.2, y + h + 16);
+    ctx.lineTo(x - 18 + breeze * 0.5, y + h + 16);
+    ctx.quadraticCurveTo(x - 20 + breeze * 0.4, y + h * 0.5, x - 16, y - 4);
+    ctx.fill();
+
+    ctx.beginPath();
+    ctx.moveTo(x + w - 26, y - 4);
+    ctx.lineTo(x + w + 16, y - 4);
+    ctx.quadraticCurveTo(x + w + 20 + breeze * 0.4, y + h * 0.5, x + w + 18 + breeze * 0.6, y + h + 16);
+    ctx.lineTo(x + w - 22 + breeze * 1.1, y + h + 16);
+    ctx.quadraticCurveTo(x + w - 12 + breeze, y + h * 0.5, x + w - 26, y - 4);
+    ctx.fill();
+
+    ctx.restore();
+  }
+
+  // Pictorial Sky Phase Dial above Fireplace (zero text! Shows Sun/Moon stage visually)
+  function drawPictorialPhaseDial(cx, cy, light) {
+    ctx.save();
+    ctx.translate(cx, cy);
+    // Wooden arch plaque
+    ctx.fillStyle = '#8d5b34';
+    ctx.beginPath(); ctx.arc(0, 12, 48, Math.PI, 0); ctx.lineTo(48, 20); ctx.lineTo(-48, 20); ctx.closePath(); ctx.fill();
+    ctx.fillStyle = rgbStr(light.skyTop);
+    ctx.beginPath(); ctx.arc(0, 12, 40, Math.PI, 0); ctx.closePath(); ctx.fill();
+
+    // 4 stage pips along the arc (Morning left, Noon top, Evening right, Night moon)
+    const stageAngles = [Math.PI * 0.86, Math.PI * 0.58, Math.PI * 0.34, Math.PI * 0.12];
+    stageAngles.forEach((ang, idx) => {
+      const px = -Math.cos(ang) * 28;
+      const py = 10 - Math.sin(ang) * 26;
+      const active = light.phaseIndex === idx;
+      if (active) {
+        ctx.fillStyle = 'rgba(255, 238, 130, 0.45)';
+        ctx.beginPath(); ctx.arc(px, py, 10, 0, Math.PI * 2); ctx.fill();
+      }
+      if (idx === 3) {
+        ctx.fillStyle = active ? '#fff8b8' : 'rgba(230,230,255,0.45)';
+        ctx.beginPath(); ctx.arc(px, py, active ? 5.5 : 4, 0, Math.PI * 2); ctx.fill();
+      } else {
+        ctx.fillStyle = active ? (idx === 2 ? '#ff9248' : '#ffe055') : 'rgba(255,245,210,0.4)';
+        ctx.beginPath(); ctx.arc(px, py, active ? 6 : 4, 0, Math.PI * 2); ctx.fill();
+      }
+    });
+    ctx.restore();
+  }
+
+  function drawRoomAndDecorations(light, t) {
+    const floorY = 382;
+    const bTop = barTop();
+
+    // 1. Cozy Striped Wallpaper
+    const wallG = ctx.createLinearGradient(0, 0, 0, floorY);
+    wallG.addColorStop(0, rgbStr(light.wallTop));
+    wallG.addColorStop(1, rgbStr(light.wallBot));
+    ctx.fillStyle = wallG;
+    ctx.fillRect(0, 0, W, floorY);
+
+    ctx.fillStyle = 'rgba(255, 255, 255, 0.19)';
+    for (let sx = 18; sx < W; sx += 46) {
+      ctx.fillRect(sx, 68, 18, 248);
+    }
+
+    // 2. Wooden Wainscotting & Baseboard
+    ctx.fillStyle = '#d8c3a5';
+    ctx.fillRect(0, 314, W, 68);
+    ctx.fillStyle = '#c5ad8d';
+    ctx.fillRect(0, 310, W, 7);
+    ctx.fillRect(0, 372, W, 10);
+    ctx.strokeStyle = 'rgba(130, 100, 70, 0.24)';
+    ctx.lineWidth = 2;
+    for (let px = 22; px < W; px += 66) {
+      ctx.strokeRect(px, 324, 48, 38);
+    }
+
+    // 3. Cute Mouse Hole
+    const mhx = Math.round(W * 0.41);
+    ctx.fillStyle = '#3b281d';
+    ctx.beginPath();
+    ctx.arc(mhx, 370, 11, Math.PI, 0);
+    ctx.lineTo(mhx + 11, 382);
+    ctx.lineTo(mhx - 11, 382);
+    ctx.closePath();
+    ctx.fill();
+    if (light.nightFactor > 0.2) {
+      ctx.fillStyle = `rgba(255, 210, 110, ${light.nightFactor * 0.75})`;
+      ctx.beginPath(); ctx.arc(mhx, 374, 6, 0, Math.PI * 2); ctx.fill();
+    }
+
+    // 4. Warm Hardwood Floorboards (all the way down to slim bright bar!)
+    const floorG = ctx.createLinearGradient(0, floorY, 0, bTop);
+    floorG.addColorStop(0, rgbStr(light.floorTop));
+    floorG.addColorStop(1, rgbStr(light.floorBot));
+    ctx.fillStyle = floorG;
+    ctx.fillRect(0, floorY, W, bTop - floorY);
+
+    ctx.strokeStyle = 'rgba(92, 56, 28, 0.20)';
+    ctx.lineWidth = 1.5;
+    for (let fy = floorY + 28; fy < bTop; fy += 38) {
+      ctx.beginPath(); ctx.moveTo(0, fy); ctx.lineTo(W, fy); ctx.stroke();
+    }
+    for (let fx = 0; fx <= W; fx += 136) {
+      ctx.beginPath();
+      ctx.moveTo(fx, floorY);
+      ctx.lineTo(fx + (fx - W / 2) * 0.36, bTop);
+      ctx.stroke();
+    }
+
+    // 5. Woven Center Rug
+    ctx.save();
+    ctx.translate(W / 2, 552);
+    const rw = Math.min(390, W * 0.31);
+    ctx.strokeStyle = '#efe5d8'; ctx.lineWidth = 3;
+    for (let i = -7; i <= 7; i++) {
+      ctx.beginPath(); ctx.moveTo(-rw, i * 12); ctx.lineTo(-rw - 18, i * 12.5); ctx.stroke();
+      ctx.beginPath(); ctx.moveTo(rw, i * 12);  ctx.lineTo(rw + 18, i * 12.5);  ctx.stroke();
+    }
+    ctx.fillStyle = '#cf7457';
+    ctx.beginPath(); ctx.ellipse(0, 0, rw, 118, 0, 0, Math.PI * 2); ctx.fill();
+    ctx.fillStyle = '#eab975';
+    ctx.beginPath(); ctx.ellipse(0, 0, rw * 0.85, 96, 0, 0, Math.PI * 2); ctx.fill();
+    ctx.fillStyle = '#f8ebd2';
+    ctx.beginPath(); ctx.ellipse(0, 0, rw * 0.68, 74, 0, 0, Math.PI * 2); ctx.fill();
+    ctx.strokeStyle = '#739e82'; ctx.lineWidth = 4;
+    ctx.beginPath(); ctx.ellipse(0, 0, rw * 0.50, 52, 0, 0, Math.PI * 2); ctx.stroke();
+    ctx.restore();
+
+    // 6 & 7. Left & Right Arched Windows
+    const lwx = getLeftWinX();
+    const rwx = getRightWinX();
+    const winW = 210, winH = 216;
+    drawWindow(lwx, 102, winW, winH, light, t, true);
+    drawWindow(rwx, 102, winW, winH, light, t, false);
+
+    // Directional Sunbeams / Moonbeams slanting across room & floor matching shadow skewX!
+    const beamShift = light.skewX * 260;
+    const wins = [
+      { wx: lwx, weight: light.beamFromLeft },
+      { wx: rwx, weight: light.beamFromRight }
+    ];
+    wins.forEach(({ wx, weight }) => {
+      if (weight <= 0.05) return;
+      ctx.save();
+      const baseAlpha = light.beamCol[3] * weight;
+      const beamGrad = ctx.createLinearGradient(wx + winW / 2, 220, wx + winW / 2 + beamShift, 680);
+      beamGrad.addColorStop(0, rgbStr(light.beamCol, baseAlpha * 1.15));
+      beamGrad.addColorStop(0.65, rgbStr(light.beamCol, baseAlpha * 0.65));
+      beamGrad.addColorStop(1, rgbStr(light.beamCol, 0));
+      ctx.fillStyle = beamGrad;
+      ctx.beginPath();
+      ctx.moveTo(wx + 8, 316);
+      ctx.lineTo(wx + winW - 8, 316);
+      ctx.lineTo(wx + winW + 65 + beamShift, 685);
+      ctx.lineTo(wx - 65 + beamShift, 685);
+      ctx.closePath();
+      ctx.fill();
+      ctx.restore();
+    });
+
+    // 8. Center Brick Fireplace + 9. Mantelpiece Bottles + 10. Sky Phase Dial Plaque
+    const fpw = 172, fph = 158;
+    const fpx = Math.round(W / 2 - fpw / 2), fpy = 224;
+    ctx.fillStyle = '#b56552';
+    ctx.beginPath(); ctx.roundRect(fpx, fpy, fpw, fph, 6); ctx.fill();
+    ctx.fillStyle = '#7f4f24';
+    ctx.beginPath(); ctx.roundRect(fpx - 14, fpy - 10, fpw + 28, 14, 4); ctx.fill();
+    ctx.fillStyle = '#5fa8d3';
+    ctx.beginPath(); ctx.roundRect(fpx + 18, fpy - 32, 14, 22, 4); ctx.fill();
+    ctx.fillStyle = '#8ac926';
+    ctx.beginPath(); ctx.arc(fpx + 46, fpy - 19, 9, 0, Math.PI * 2); ctx.fill();
+    ctx.fillStyle = '#fff8e7';
+    ctx.fillRect(fpx + 136, fpy - 30, 10, 20);
+    ctx.fillStyle = '#ffb703';
+    ctx.beginPath(); ctx.arc(fpx + 141, fpy - 34 + Math.sin(t * 9) * 1, 4, 0, Math.PI * 2); ctx.fill();
+
+    // Hearth arch & fire
+    ctx.fillStyle = '#2d1e1b';
+    ctx.beginPath();
+    ctx.arc(fpx + fpw / 2, fpy + 88, 52, Math.PI, 0);
+    ctx.lineTo(fpx + fpw / 2 + 52, fpy + fph);
+    ctx.lineTo(fpx + fpw / 2 - 52, fpy + fph);
+    ctx.closePath();
+    ctx.fill();
+    ctx.fillStyle = '#6f4518';
+    ctx.beginPath(); ctx.roundRect(fpx + 56, fpy + 138, 60, 11, 5); ctx.fill();
+    for (let fl = -1; fl <= 1; fl++) {
+      const fh = 32 + Math.sin(t * 8 + fl * 2) * 7;
+      ctx.fillStyle = fl === 0 ? '#ffd166' : '#f77f00';
+      ctx.beginPath();
+      ctx.ellipse(fpx + fpw / 2 + fl * 16, fpy + 136 - fh * 0.4, 13, fh * 0.55, 0, 0, Math.PI * 2);
+      ctx.fill();
+    }
+
+    drawPictorialPhaseDial(W / 2, 152, light);
+
+    // 11. Tall Wooden Bookshelf (Left Wall)
+    ctx.fillStyle = '#8b5a2b';
+    ctx.beginPath(); ctx.roundRect(24, 156, 114, 226, 5); ctx.fill();
+    for (let row = 0; row < 3; row++) {
+      const sy = 170 + row * 68;
+      ctx.fillStyle = '#5c3a1a';
+      ctx.fillRect(34, sy, 94, 52);
+      const cols = ['#e63946', '#457b9d', '#e9c46a', '#2a9d8f', '#f4a261', '#9b5de5'];
+      let bx = 37;
+      for (let b = 0; b < 6; b++) {
+        const bw = 11 + ((b + row) % 3) * 2;
+        const bh = 38 + ((b * 3 + row) % 10);
+        ctx.fillStyle = cols[(b + row * 2) % cols.length];
+        ctx.fillRect(bx, sy + 52 - bh, bw, bh);
+        bx += bw + 2.5;
+      }
+    }
+
+    // 12. Framed Tree Painting
+    const p1x = Math.round((145 + lwx) * 0.5) - 30;
+    if (p1x > 144) {
+      ctx.fillStyle = '#b08968';
+      ctx.beginPath(); ctx.roundRect(p1x, 168, 60, 74, 4); ctx.fill();
+      ctx.fillStyle = '#e9f5db'; ctx.fillRect(p1x + 7, 175, 46, 60);
+      ctx.fillStyle = '#718355'; ctx.beginPath(); ctx.arc(p1x + 30, 202, 13, 0, Math.PI * 2); ctx.fill();
+      ctx.fillStyle = '#875c36'; ctx.fillRect(p1x + 27, 214, 6, 15);
+    }
+
+    // 13. Framed Flower Picture (Right Wall)
+    const p2x = rwx + winW + 34;
+    if (p2x + 70 < W - 75) {
+      ctx.fillStyle = '#b08968';
+      ctx.beginPath(); ctx.roundRect(p2x, 162, 66, 82, 4); ctx.fill();
+      ctx.fillStyle = '#fff1e6'; ctx.fillRect(p2x + 7, 169, 52, 68);
+      ctx.strokeStyle = '#588157'; ctx.lineWidth = 2.5;
+      ctx.beginPath(); ctx.moveTo(p2x + 33, 230); ctx.quadraticCurveTo(p2x + 25, 206, p2x + 35, 188); ctx.stroke();
+      ctx.fillStyle = '#ff758f';
+      ctx.beginPath(); ctx.arc(p2x + 35, 187, 9, 0, Math.PI * 2); ctx.fill();
+    }
+
+    // 14. Hanging Ivy Planter (Far Right)
+    const ivx = W - 56;
+    ctx.strokeStyle = '#8d6e63'; ctx.lineWidth = 2;
+    ctx.beginPath(); ctx.moveTo(ivx, 68); ctx.lineTo(ivx - 14, 134); ctx.moveTo(ivx, 68); ctx.lineTo(ivx + 14, 134); ctx.stroke();
+    ctx.fillStyle = '#c97b53';
+    ctx.beginPath(); ctx.arc(ivx, 136, 18, 0, Math.PI); ctx.fill();
+    ctx.strokeStyle = '#40916c'; ctx.lineWidth = 4;
+    for (let v = -1; v <= 1; v++) {
+      const sway = Math.sin(t * 1.8 + v) * 4;
+      ctx.beginPath();
+      ctx.moveTo(ivx + v * 9, 142);
+      ctx.quadraticCurveTo(ivx + v * 14 + sway, 178, ivx + v * 11 + sway, 212 + Math.abs(v) * 12);
+      ctx.stroke();
+    }
+
+    // 15. Bunting Flag Garlands
+    const flagCols = ['#ffadad', '#ffd6a5', '#fdffb6', '#caffbf', '#9bf6ff', '#bdb2ff'];
+    const spans = [[36, lwx - 16], [rwx + winW + 16, W - 36]];
+    spans.forEach(([sx, ex], side) => {
+      if (ex - sx < 80) return;
+      ctx.strokeStyle = '#a98467'; ctx.lineWidth = 2;
+      ctx.beginPath(); ctx.moveTo(sx, 86); ctx.quadraticCurveTo((sx + ex) / 2, 116, ex, 86); ctx.stroke();
+      for (let f = 1; f <= 5; f++) {
+        const u = f / 6;
+        const fx = lerp(sx, ex, u);
+        const fy = 86 + Math.sin(u * Math.PI) * 15;
+        ctx.fillStyle = flagCols[(f + side * 3) % flagCols.length];
+        ctx.beginPath(); ctx.moveTo(fx - 8, fy); ctx.lineTo(fx + 8, fy); ctx.lineTo(fx, fy + 16); ctx.closePath(); ctx.fill();
+      }
+    });
+
+    // 16. Ceiling Brass Chandelier
+    ctx.strokeStyle = '#b08938'; ctx.lineWidth = 4;
+    ctx.beginPath(); ctx.moveTo(W / 2, 0); ctx.lineTo(W / 2, 66); ctx.stroke();
+    ctx.beginPath(); ctx.moveTo(W / 2 - 42, 72); ctx.quadraticCurveTo(W / 2, 88, W / 2 + 42, 72); ctx.stroke();
+    for (const bx of [W / 2 - 42, W / 2, W / 2 + 42]) {
+      const glow = 0.25 + light.nightFactor * 0.45;
+      ctx.fillStyle = `rgba(255, 232, 150, ${glow})`;
+      ctx.beginPath(); ctx.arc(bx, 66, 18, 0, Math.PI * 2); ctx.fill();
+      ctx.fillStyle = '#fff5c0';
+      ctx.beginPath(); ctx.arc(bx, 66, 7, 0, Math.PI * 2); ctx.fill();
+    }
+
+    // 17. Wicker Yarn Basket
+    ctx.fillStyle = '#b88b58';
+    ctx.beginPath(); ctx.roundRect(36, 372, 48, 26, 8); ctx.fill();
+    ctx.fillStyle = '#ff758f'; ctx.beginPath(); ctx.arc(48, 370, 9, 0, Math.PI * 2); ctx.fill();
+    ctx.fillStyle = '#72efdd'; ctx.beginPath(); ctx.arc(64, 369, 10, 0, Math.PI * 2); ctx.fill();
+    ctx.fillStyle = '#ffd166'; ctx.beginPath(); ctx.arc(75, 372, 8, 0, Math.PI * 2); ctx.fill();
+
+    // 18. Geometric Toy Blocks (Zero letters/numbers!)
+    const tbx = W - 82;
+    ctx.fillStyle = '#ef476f'; ctx.fillRect(tbx, 372, 22, 22);
+    ctx.fillStyle = '#ffd166'; drawStarShape(ctx, tbx + 11, 383, 7, 3.2); ctx.fill();
+    ctx.fillStyle = '#118ab2'; ctx.fillRect(tbx + 24, 374, 20, 20);
+    ctx.fillStyle = '#ffffff'; ctx.beginPath(); ctx.arc(tbx + 34, 384, 5, 0, Math.PI * 2); ctx.fill();
+    ctx.fillStyle = '#06d6a0'; ctx.fillRect(tbx + 12, 352, 20, 20);
+
+    // 19. Stacked Corner Cushions
+    ctx.fillStyle = '#9b5de5';
+    ctx.beginPath(); ctx.ellipse(W - 44, bTop - 26, 34, 13, 0, 0, Math.PI * 2); ctx.fill();
+    ctx.fillStyle = '#f15bb5';
+    ctx.beginPath(); ctx.ellipse(W - 48, bTop - 38, 28, 11, -0.08, 0, Math.PI * 2); ctx.fill();
+
+    // Ambient room color tint
+    if (light.ambientAlpha > 0.01) {
+      ctx.fillStyle = rgbStr(light.ambientCol, light.ambientAlpha);
+      ctx.fillRect(0, 0, W, bTop);
+    }
+
+    // Floating dust motes
+    dustMotes.forEach(m => {
+      const mx = m.nx * W + Math.sin(t * 0.7 + m.phase) * 18;
+      const my = ((m.y - t * m.spd) % 520 + 520) % 520 + 100;
+      ctx.fillStyle = light.nightFactor > 0.5 ? 'rgba(200,220,255,0.34)' : 'rgba(255,248,210,0.46)';
+      ctx.beginPath(); ctx.arc(mx, my, m.r, 0, Math.PI * 2); ctx.fill();
+    });
+  }
+
+  // =========================================================
+  // 20. Top Star Collector Garland (番人が首をかしげた星が溜まる)
+  // =========================================================
+  function getStarSlotPos(index) {
+    const perRow = Math.max(18, Math.floor((W - 180) / 42));
+    const row = Math.floor(index / perRow);
+    const col = index % perRow;
+    const sx = 86 + col * 42 + (row % 2) * 21;
+    const u = Math.max(0, Math.min(1, (sx - 70) / (W - 160)));
+    const sag = Math.sin(u * Math.PI) * 18;
+    const sy = 24 + row * 20 + sag;
+    return { x: Math.min(W - 92, sx), y: Math.min(82, sy) };
+  }
+
+  function drawTopStarGarland(t) {
+    // Warm golden cord (no heavy dark top bar!)
+    ctx.strokeStyle = 'rgba(218, 165, 65, 0.75)';
+    ctx.lineWidth = 2.8;
+    ctx.beginPath();
+    ctx.moveTo(54, 18);
+    ctx.quadraticCurveTo(W / 2, 54, W - 92, 18);
+    ctx.stroke();
+
+    const sockets = Math.max(14, Math.min(28, totalStars + 5));
+    for (let i = 0; i < sockets; i++) {
+      const p = getStarSlotPos(i);
+      ctx.fillStyle = 'rgba(215, 168, 68, 0.28)';
+      ctx.beginPath(); ctx.arc(p.x, p.y, 3.2, 0, Math.PI * 2); ctx.fill();
+    }
+
+    for (let i = 0; i < totalStars; i++) {
+      const p = getStarSlotPos(i);
+      const sway = Math.sin(t * 2.4 + i * 0.6) * 2.4;
+      const waveBoost = starPulseWave > 0 ? Math.max(0, 1 - Math.abs((1 - starPulseWave) * 28 - (i % 26)) * 0.35) : 0;
+      const r = 12 + waveBoost * 5;
+
+      ctx.strokeStyle = 'rgba(220, 170, 60, 0.8)';
+      ctx.lineWidth = 1.6;
+      ctx.beginPath(); ctx.moveTo(p.x, p.y - 7); ctx.lineTo(p.x + sway, p.y + 4); ctx.stroke();
+
+      ctx.fillStyle = `rgba(255, 224, 80, ${0.34 + waveBoost * 0.42})`;
+      ctx.beginPath(); ctx.arc(p.x + sway, p.y + 6, r * 1.45, 0, Math.PI * 2); ctx.fill();
+
+      ctx.fillStyle = waveBoost > 0.2 ? '#fff8b8' : '#ffd026';
+      drawStarShape(ctx, p.x + sway, p.y + 6, r, r * 0.46, 5, -Math.PI / 2 + sway * 0.06);
+      ctx.fill();
+      ctx.strokeStyle = '#d9820f';
+      ctx.lineWidth = 1.4;
+      ctx.stroke();
+    }
+
+    flyingStars.forEach(fs => {
+      const u = fs.t;
+      const cx = (fs.sx + fs.tx) * 0.5 + fs.curveX;
+      const cy = Math.min(fs.sy, fs.ty) - 90;
+      const x = (1 - u) * (1 - u) * fs.sx + 2 * (1 - u) * u * cx + u * u * fs.tx;
+      const y = (1 - u) * (1 - u) * fs.sy + 2 * (1 - u) * u * cy + u * u * fs.ty;
+      ctx.fillStyle = 'rgba(255, 232, 95, 0.5)';
+      ctx.beginPath(); ctx.arc(x, y, 22, 0, Math.PI * 2); ctx.fill();
+      ctx.fillStyle = '#ffd43b';
+      drawStarShape(ctx, x, y, 16, 7.2, 5, u * Math.PI * 4);
+      ctx.fill();
+    });
+  }
+
+  // =========================================================
+  // LARGE Silent Guard (1.58x Bigger!) + Giant Question Sign & Head-Tilt
+  // =========================================================
+  function drawBigQuestionMarkSign(gx, gy, popScale, t) {
+    ctx.save();
+    ctx.translate(gx, gy);
+    const bounce = popScale * (1 + Math.sin(t * 14) * 0.07);
+    ctx.scale(bounce, bounce);
+
+    // Bright comic thought cloud bubble behind giant question mark emblem
+    ctx.fillStyle = '#fffdf5';
+    ctx.strokeStyle = '#ff9f1c';
+    ctx.lineWidth = 4;
+
+    ctx.beginPath();
+    ctx.arc(0, -18, 36, 0, Math.PI * 2);
+    ctx.arc(-25, -12, 22, 0, Math.PI * 2);
+    ctx.arc(25, -12, 22, 0, Math.PI * 2);
+    ctx.arc(0, -34, 24, 0, Math.PI * 2);
+    ctx.fill();
+    // Redraw clean outer cloud contour
+    ctx.beginPath();
+    ctx.ellipse(0, -18, 46, 36, 0, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.stroke();
+
+    // Two little thought-bubble dots leading to guard's tilted head
+    ctx.beginPath(); ctx.arc(-6, 26, 7, 0, Math.PI * 2); ctx.fill(); ctx.stroke();
+    ctx.beginPath(); ctx.arc(-2, 40, 4.5, 0, Math.PI * 2); ctx.fill(); ctx.stroke();
+
+    // Giant pictorial Question Mark curve + dot drawn purely as thick colorful graphic art
+    ctx.save();
+    ctx.rotate(Math.sin(t * 11) * 0.14);
+    ctx.strokeStyle = '#e63946';
+    ctx.lineWidth = 10.5;
+    ctx.lineCap = 'round';
+    ctx.lineJoin = 'round';
+    ctx.beginPath();
+    ctx.arc(0, -29, 13.5, Math.PI * 0.92, Math.PI * 0.18, false);
+    ctx.quadraticCurveTo(13, -15, 0, -10);
+    ctx.lineTo(0, -4);
+    ctx.stroke();
+
+    ctx.fillStyle = '#e63946';
+    ctx.beginPath();
+    ctx.arc(0, 10, 6.2, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.restore();
+
+    // Radiating surprise stars around bubble
+    for (let s = -1; s <= 1; s += 2) {
+      ctx.fillStyle = '#ffd166';
+      drawStarShape(ctx, s * 56, -24 + Math.sin(t * 10 + s) * 6, 11, 4.8, 4, t * 2.5);
+      ctx.fill();
+    }
+
+    ctx.restore();
+  }
+
+  function drawGuard(t, light) {
+    const G_SCALE = 1.58; // Big, prominent presence in the room!
+
+    ctx.save();
+    ctx.translate(guard.x, guard.y);
+
+    // Guard's crisp projected shadow on floor
+    ctx.save();
+    ctx.fillStyle = rgbStr(light.shadowCol);
+    ctx.beginPath();
+    ctx.ellipse(light.skewX * 38, 8, 40, 15, 0, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.restore();
+
+    ctx.save();
+    ctx.scale(guard.facing * G_SCALE, G_SCALE);
+
+    const stepBob = guard.state === 'walk' ? Math.abs(Math.sin(guard.walkCycle)) * 5.5 : 0;
+    const legSwing = guard.state === 'walk' ? Math.sin(guard.walkCycle) * 8.5 : 0;
+
+    // Boots
+    ctx.fillStyle = '#262330';
+    ctx.beginPath(); ctx.ellipse(-8 + legSwing, -3, 9, 5.2, 0, 0, Math.PI * 2); ctx.fill();
+    ctx.beginPath(); ctx.ellipse(9 - legSwing, -3, 9, 5.2, 0, 0, Math.PI * 2); ctx.fill();
+
+    // Slight upper-body lean when puzzled!
+    const bodyLean = guard.headTilt * 0.25;
+    ctx.translate(0, -stepBob);
+    ctx.rotate(bodyLean);
+
+    // Plump Navy Watchman Coat
+    ctx.fillStyle = '#2e3a59';
+    ctx.beginPath();
+    ctx.moveTo(-23, -10);
+    ctx.quadraticCurveTo(-27, -56, 0, -59);
+    ctx.quadraticCurveTo(27, -56, 23, -10);
+    ctx.closePath();
+    ctx.fill();
+
+    // Gold belt & brass buttons
+    ctx.fillStyle = '#1d253b';
+    ctx.fillRect(-23, -24, 46, 5);
+    ctx.fillStyle = '#f4c44e';
+    ctx.fillRect(1, -25, 8, 7);
+    for (let by = -46; by <= -32; by += 11) {
+      ctx.beginPath(); ctx.arc(5, by, 2.8, 0, Math.PI * 2); ctx.fill();
+    }
+
+    // Left hand scratching head when tilting in confusion!
+    if (guard.state === 'tilt') {
+      ctx.strokeStyle = '#2e3a59';
+      ctx.lineWidth = 8.5;
+      ctx.lineCap = 'round';
+      ctx.beginPath();
+      ctx.moveTo(-16, -46);
+      ctx.quadraticCurveTo(-30, -64, -15, -77);
+      ctx.stroke();
+      ctx.fillStyle = '#fad4b8';
+      ctx.beginPath(); ctx.arc(-15, -78, 5, 0, Math.PI * 2); ctx.fill();
+    }
+
+    // Right arm holding swinging Brass Lantern
+    const lanternSwing = guard.state === 'walk' ? Math.sin(guard.walkCycle) * 0.28 : Math.sin(t * 2.5) * 0.08;
+    ctx.strokeStyle = '#2e3a59';
+    ctx.lineWidth = 8.5;
+    ctx.lineCap = 'round';
+    ctx.beginPath(); ctx.moveTo(14, -46); ctx.lineTo(29, -38); ctx.stroke();
+
+    ctx.save();
+    ctx.translate(30, -37);
+    ctx.rotate(lanternSwing);
+    const lg = ctx.createRadialGradient(0, 14, 2, 0, 14, 44);
+    lg.addColorStop(0, 'rgba(255, 224, 120, 0.58)');
+    lg.addColorStop(1, 'rgba(255, 224, 120, 0)');
+    ctx.fillStyle = lg;
+    ctx.beginPath(); ctx.arc(0, 14, 44, 0, Math.PI * 2); ctx.fill();
+    ctx.strokeStyle = '#c99b3b'; ctx.lineWidth = 2.2;
+    ctx.beginPath(); ctx.arc(0, 3, 4, Math.PI, 0); ctx.stroke();
+    ctx.fillStyle = '#785616'; ctx.fillRect(-6, 5, 12, 3);
+    ctx.fillStyle = '#ffe588'; ctx.fillRect(-5, 8, 10, 11);
+    ctx.fillStyle = '#785616'; ctx.fillRect(-7, 19, 14, 3);
+    ctx.restore();
+
+    // Head & Tall Guard Cap — Big unmistakable head tilt (首をかしげる: up to ~40 degrees!)
+    ctx.save();
+    ctx.translate(0, -59);
+    ctx.rotate(guard.headTilt);
+
+    // Face
+    ctx.fillStyle = '#fad4b8';
+    ctx.beginPath(); ctx.arc(0, -14, 16.5, 0, Math.PI * 2); ctx.fill();
+    // Big rosy nose
+    ctx.fillStyle = '#e88d7d';
+    ctx.beginPath(); ctx.arc(7.5, -13, 4.2, 0, Math.PI * 2); cFill(ctx);
+
+    // Expressive eyes + thick white eyebrows
+    if (guard.state === 'tilt') {
+      // Wide puzzled eyes (one eyebrow high, one low!)
+      ctx.fillStyle = '#ffffff';
+      ctx.beginPath(); ctx.arc(1, -17, 4.4, 0, Math.PI * 2); ctx.fill();
+      ctx.beginPath(); ctx.arc(11.5, -17, 4.4, 0, Math.PI * 2); ctx.fill();
+      ctx.fillStyle = '#1f1c2c';
+      ctx.beginPath(); ctx.arc(1.5, -17, 2.3, 0, Math.PI * 2); ctx.fill();
+      ctx.beginPath(); ctx.arc(12, -17, 2.3, 0, Math.PI * 2); ctx.fill();
+
+      ctx.strokeStyle = '#ffffff'; ctx.lineWidth = 3; ctx.lineCap = 'round';
+      ctx.beginPath(); ctx.moveTo(-4, -22); ctx.lineTo(4, -26); ctx.stroke();
+      ctx.beginPath(); ctx.moveTo(8, -23); ctx.lineTo(15, -20); ctx.stroke();
+    } else {
+      ctx.fillStyle = '#1f1c2c';
+      ctx.beginPath(); ctx.arc(1, -16, 2.5, 0, Math.PI * 2); ctx.fill();
+      ctx.beginPath(); ctx.arc(11.5, -16, 2.5, 0, Math.PI * 2); ctx.fill();
+      ctx.strokeStyle = '#ffffff'; ctx.lineWidth = 2.6; ctx.lineCap = 'round';
+      ctx.beginPath(); ctx.moveTo(-3, -21); ctx.lineTo(4, -21); ctx.stroke();
+      ctx.beginPath(); ctx.moveTo(8, -21); ctx.lineTo(15, -21); ctx.stroke();
+    }
+
+    // Fluffy white mustache covering mouth (無口な番人)
+    ctx.fillStyle = '#ffffff';
+    ctx.beginPath();
+    ctx.ellipse(2, -6, 8.8, 5, -0.22, 0, Math.PI * 2);
+    ctx.ellipse(11.5, -6, 8.8, 5, 0.22, 0, Math.PI * 2);
+    ctx.fill();
+
+    // Tall Watchman Hat
+    ctx.fillStyle = '#1f2840';
+    ctx.beginPath(); ctx.roundRect(-15, -46, 30, 22, 7); ctx.fill();
+    ctx.fillStyle = '#f4c44e';
+    ctx.fillRect(-15, -29, 30, 4.5);
+    ctx.beginPath(); ctx.arc(6, -36, 3.5, 0, Math.PI * 2); ctx.fill();
+    ctx.fillStyle = '#151c2e';
+    ctx.beginPath(); ctx.ellipse(3, -25, 20, 4.2, 0, 0, Math.PI * 2); ctx.fill();
+
+    ctx.restore(); // end head tilt
+    ctx.restore(); // end guard scale
+
+    // Giant Question Sign above Guard's head when puzzled!
+    if (guard.questionPop > 0.02) {
+      const qx = guard.headTilt * 36 * guard.facing;
+      const qy = -182;
+      drawBigQuestionMarkSign(qx, qy, guard.questionPop, t);
+    }
+
+    ctx.restore();
+  }
+
+  function cFill(c) { c.fill(); }
+
+  // =========================================================
+  // Floor Shadow Renderer + Glowing Peelable Ring + Semi-Transparent Large Drag Shadow
+  // =========================================================
+  function getShadowFloorStats(sh, light) {
+    const def = getDefByType(sh.shapeType);
+    const midH = def.h * 0.50;
+    const bx = sh.owner ? sh.owner.x : sh.x;
+    const by = sh.owner ? sh.owner.y : sh.y;
+    const cx = bx + light.skewX * midH;
+    const cy = by + light.projY * midH;
+    return { bx, by, cx, cy, midH, h: def.h };
+  }
+
+  function drawGlowingPeelRing(sh, light, t, isSnapCandidate) {
+    const st = getShadowFloorStats(sh, light);
+    const pulse = 0.5 + 0.5 * Math.sin(t * 3.8 + sh.uid * 0.9);
+    const rx = (isSnapCandidate ? 48 : 38) + pulse * 5;
+    const ry = (isSnapCandidate ? 24 : 19) + pulse * 3;
+
+    ctx.save();
+    ctx.translate(st.cx, st.cy);
+    // Warm luminous outer aura
+    const rg = ctx.createRadialGradient(0, 0, rx * 0.25, 0, 0, rx * 1.25);
+    rg.addColorStop(0, 'rgba(255, 240, 140, 0)');
+    rg.addColorStop(0.7, `rgba(255, 232, 115, ${isSnapCandidate ? 0.52 : 0.24 + pulse * 0.16})`);
+    rg.addColorStop(1, 'rgba(255, 232, 115, 0)');
+    ctx.fillStyle = rg;
+    ctx.beginPath();
+    ctx.ellipse(0, 0, rx * 1.25, ry * 1.35, 0, 0, Math.PI * 2);
+    ctx.fill();
+
+    // Glowing ring around every peelable shadow!
+    ctx.strokeStyle = isSnapCandidate
+      ? 'rgba(255, 248, 150, 0.98)'
+      : `rgba(255, 238, 140, ${0.52 + pulse * 0.34})`;
+    ctx.lineWidth = isSnapCandidate ? 3.8 : 2.5;
+    ctx.beginPath();
+    ctx.ellipse(0, 0, rx, ry, light.skewX * 0.18, 0, Math.PI * 2);
+    ctx.stroke();
+    ctx.restore();
+  }
+
+  function drawProjectedShadow(sh, light, t, isDragged = false, isSnapCandidate = false) {
+    if (isDragged) {
+      // LARGE semi-transparent unmistakable silhouette floating under child's finger!
+      ctx.save();
+      ctx.translate(sh.x, sh.y + 34);
+      const tilt = Math.max(-0.24, Math.min(0.24, sh.vx * 0.008));
+      ctx.rotate(tilt);
+      const DRAG_SCALE = 1.48;
+      ctx.scale(DRAG_SCALE, DRAG_SCALE);
+
+      // Glowing golden halo ring around the dragged shadow
+      const pulse = 0.5 + 0.5 * Math.sin(t * 7);
+      ctx.strokeStyle = `rgba(255, 238, 120, ${0.75 + pulse * 0.25})`;
+      ctx.lineWidth = 3.2;
+      ctx.beginPath();
+      ctx.ellipse(0, -40, 42 + pulse * 3, 46 + pulse * 3, 0, 0, Math.PI * 2);
+      ctx.stroke();
+
+      // Outer luminous rim silhouette
+      ctx.save();
+      ctx.translate(0, 2);
+      ctx.scale(1.07, 1.07);
+      ctx.fillStyle = 'rgba(255, 242, 165, 0.38)';
+      traceAndFillSilhouette(ctx, sh.shapeType, t * 1.5);
+      ctx.restore();
+
+      // Semi-transparent rich shadow silhouette (objects underneath stay visible!)
+      ctx.fillStyle = 'rgba(32, 20, 64, 0.54)';
+      traceAndFillSilhouette(ctx, sh.shapeType, t * 1.5);
+      ctx.restore();
+      return;
+    }
+
+    // 1. Glowing peelable halo ring around floor shadow
+    drawGlowingPeelRing(sh, light, t, isSnapCandidate);
+
+    // 2. Bold, crisp object silhouette projected cleanly onto floor below object
+    const bx = sh.owner ? sh.owner.x : sh.x;
+    const by = sh.owner ? sh.owner.y : sh.y;
+    const shakeAmt = sh.owner ? sh.owner.shadowShake : sh.wobble;
+    const wobbleSkew = shakeAmt > 0.01 ? Math.sin(t * 28) * shakeAmt * 0.35 : 0;
+    const loosePulse = !sh.owner ? Math.sin(t * 4.2 + sh.uid) * 0.06 : 0;
+
+    ctx.save();
+    ctx.translate(bx, by + 2);
+    // Project upright (-y) silhouette forward (+y) and sideways (skewX) cleanly!
+    ctx.transform(
+      light.scaleX + loosePulse,
+      0,
+      -(light.skewX + wobbleSkew),
+      -(light.projY + loosePulse * 0.5),
+      0,
+      0
+    );
+
+    ctx.fillStyle = rgbStr(light.shadowCol);
+    traceAndFillSilhouette(ctx, sh.shapeType, t);
+    ctx.restore();
+  }
+
+  // =========================================================
+  // Slim, Bright Bottom Collection Strip + LARGE Pop-out Combination Pictures!
+  // =========================================================
+  const SLOT_W = 104;
+
+  function drawCombinationPicture(c, itemType, shadowType, t, scale = 1) {
+    c.save();
+    c.scale(scale, scale);
+
+    // Bright warm cream badge backing (pops cleanly above the slim bright bar!)
+    c.fillStyle = '#fffdf7';
+    c.beginPath();
+    c.roundRect(-43, -48, 86, 84, 16);
+    c.fill();
+    c.strokeStyle = '#f2b84b';
+    c.lineWidth = 3;
+    c.stroke();
+
+    // Big unmistakable swapped shadow silhouette spread below on the badge!
+    c.save();
+    c.translate(10, 29);
+    c.transform(0.68, 0, -0.44, -0.40, 0, 0);
+    c.fillStyle = 'rgba(34, 22, 68, 0.80)';
+    traceAndFillSilhouette(c, shadowType, t);
+    c.restore();
+
+    // Big colorful object standing right above its mismatched shadow!
+    c.save();
+    c.translate(-8, 22);
+    c.scale(0.66, 0.66);
+    drawItemGraphic(c, itemType, t, { mood: 'happy' });
+    c.restore();
+
+    c.restore();
+  }
+
+  function drawBottomCollectionStrip(t) {
+    const sy = barTop(); // H - 74 (Slim 74px bar!)
+    const sh = BAR_H;
+
+    // Bright, warm, airy honey-cream bar (NO dark heavy band!)
+    const barG = ctx.createLinearGradient(0, sy, 0, H);
+    barG.addColorStop(0, 'rgba(255, 248, 232, 0.94)');
+    barG.addColorStop(1, 'rgba(247, 229, 198, 0.97)');
+    ctx.fillStyle = barG;
+    ctx.fillRect(0, sy, W, sh);
+
+    // Subtle sunny gold top trim
+    ctx.fillStyle = '#e9b95b';
+    ctx.fillRect(0, sy, W, 3.5);
+
+    // Compact pictorial album emblem on far left (zero text)
+    ctx.save();
+    ctx.translate(42, sy + sh * 0.5);
+    ctx.fillStyle = '#fde9bd';
+    ctx.beginPath(); ctx.arc(0, 0, 25, 0, Math.PI * 2); ctx.fill();
+    ctx.strokeStyle = '#e2a944'; ctx.lineWidth = 2; ctx.stroke();
+    ctx.fillStyle = 'rgba(40, 28, 74, 0.75)';
+    ctx.beginPath(); ctx.ellipse(7, 9, 13, 6, 0.2, 0, Math.PI * 2); ctx.fill();
+    ctx.fillStyle = '#ff9f1c';
+    drawStarShape(ctx, -3, -3, 12, 5.5, 5, -Math.PI / 2);
+    ctx.fill();
+    ctx.restore();
+
+    // Clip horizontally while allowing tall pop-up headroom above the slim bar!
+    const clipX = 82;
+    const clipW = W - 96;
+    ctx.save();
+    ctx.beginPath();
+    ctx.rect(clipX, sy - 30, clipW, sh + 30);
+    ctx.clip();
+
+    const visibleSlots = Math.max(12, collectedStamps.length + 1);
+    for (let i = 0; i < visibleSlots; i++) {
+      const cx = clipX + 52 + i * SLOT_W - shelfScrollX;
+      if (cx < clipX - 70 || cx > W + 70) continue;
+
+      if (i < collectedStamps.length) {
+        const st = collectedStamps[i];
+        const popScale = 1 + Math.sin(st.bounce * Math.PI) * 0.24;
+        ctx.save();
+        // Centered slightly above bar midpoint so large 86x84 picture proudly crests the slim bar!
+        ctx.translate(cx, sy + 34);
+        drawCombinationPicture(ctx, st.itemType, st.shadowType, t, popScale);
+        ctx.restore();
+      } else {
+        // Gentle light-gold dotted placeholder inside the slim bar
+        ctx.strokeStyle = 'rgba(216, 166, 78, 0.35)';
+        ctx.lineWidth = 2;
+        ctx.setLineDash([5, 5]);
+        ctx.beginPath();
+        ctx.roundRect(cx - 38, sy + 8, 76, sh - 16, 12);
+        ctx.stroke();
+        ctx.setLineDash([]);
+      }
+    }
+
+    ctx.restore();
+
+    // Flying combination badges arcing into the slim bright strip
+    flyingCards.forEach(fc => {
+      const u = fc.t;
+      const mx = (fc.sx + fc.tx) * 0.5;
+      const my = Math.min(fc.sy, fc.ty) - 120;
+      const x = (1 - u) * (1 - u) * fc.sx + 2 * (1 - u) * u * mx + u * u * fc.tx;
+      const y = (1 - u) * (1 - u) * fc.sy + 2 * (1 - u) * u * my + u * u * fc.ty;
+      const sc = lerp(0.75, 1.08, u);
+      ctx.save();
+      ctx.translate(x, y);
+      ctx.rotate((1 - u) * 0.35);
+      drawCombinationPicture(ctx, fc.itemType, fc.shadowType, t, sc);
+      ctx.restore();
+    });
+  }
+
+  // =========================================================
+  // Pictorial Sound Button & Gentle Finger Tutorial Guide (Zero Text!)
+  // =========================================================
+  function speakerX() { return W - 42; }
+  const SPEAKER_Y = 38;
+
+  function drawTopRightSpeaker() {
+    ctx.save();
+    ctx.translate(speakerX(), SPEAKER_Y);
+    ctx.fillStyle = 'rgba(255, 248, 232, 0.82)';
+    ctx.beginPath(); ctx.arc(0, 0, 23, 0, Math.PI * 2); ctx.fill();
+    ctx.strokeStyle = '#d9a443';
+    ctx.lineWidth = 2;
+    ctx.stroke();
+
+    ctx.fillStyle = '#5c3d22';
+    ctx.beginPath();
+    ctx.moveTo(-10, -5); ctx.lineTo(-4, -5); ctx.lineTo(3, -11);
+    ctx.lineTo(3, 11);   ctx.lineTo(-4, 5);  ctx.lineTo(-10, 5);
+    ctx.closePath();
+    ctx.fill();
+
+    if (Sfx.muted) {
+      ctx.strokeStyle = '#e63946'; ctx.lineWidth = 2.8; ctx.lineCap = 'round';
+      ctx.beginPath(); ctx.moveTo(6, -5); ctx.lineTo(14, 5); ctx.moveTo(14, -5); ctx.lineTo(6, 5); ctx.stroke();
+    } else {
+      ctx.strokeStyle = '#5c3d22'; ctx.lineWidth = 2.2; ctx.lineCap = 'round';
+      ctx.beginPath(); ctx.arc(4, 0, 6, -0.65, 0.65); ctx.stroke();
+      ctx.beginPath(); ctx.arc(4, 0, 11, -0.65, 0.65); ctx.stroke();
+    }
+    ctx.restore();
+  }
+
+  let hasTouchedYet = false;
+  let idleHintTimer = 0;
+
+  function drawVisualFingerHint(t, light) {
+    if (totalSwaps > 0 || dragState.shadow) return;
+    if (hasTouchedYet && idleHintTimer < 9) return;
+
+    const catItem = items.find(it => it.type === 'cat');
+    const chairItem = items.find(it => it.type === 'chair');
+    if (!catItem || !chairItem || !catItem.shadow) return;
+
+    const cycle = (t * 0.55) % 1;
+    const st = getShadowFloorStats(catItem.shadow, light);
+    const startP = { x: st.cx, y: st.cy };
+    const endP = { x: chairItem.x, y: chairItem.y + 12 };
+    const u = smoothstep(Math.min(1, Math.max(0, (cycle - 0.12) / 0.65)));
+    const hx = lerp(startP.x, endP.x, u);
+    const hy = lerp(startP.y, endP.y, u) - Math.sin(u * Math.PI) * 38;
+    const alpha = cycle < 0.1 ? cycle * 10 : (cycle > 0.85 ? (1 - cycle) / 0.15 : 1);
+
+    ctx.save();
+    ctx.globalAlpha = alpha * 0.86;
+
+    ctx.strokeStyle = '#fff3b0';
+    ctx.lineWidth = 3.5;
+    ctx.setLineDash([8, 7]);
+    ctx.beginPath();
+    ctx.moveTo(startP.x, startP.y);
+    ctx.quadraticCurveTo((startP.x + endP.x) / 2, Math.min(startP.y, endP.y) - 48, endP.x, endP.y);
+    ctx.stroke();
+    ctx.setLineDash([]);
+
+    if (u > 0.02) {
+      ctx.save();
+      ctx.translate(hx, hy + 18);
+      ctx.scale(1.05, 1.05);
+      ctx.fillStyle = 'rgba(38, 24, 72, 0.46)';
+      traceAndFillSilhouette(ctx, 'cat', t);
+      ctx.restore();
+    }
+
+    ctx.translate(hx + 6, hy + 8);
+    ctx.rotate(-0.35);
+    ctx.fillStyle = '#fff5e4';
+    ctx.strokeStyle = '#6f4518';
+    ctx.lineWidth = 2.6;
+    ctx.beginPath();
+    ctx.roundRect(-5, -18, 11, 24, 5.5);
+    ctx.roundRect(-10, -4, 24, 22, 9);
+    ctx.fill();
+    ctx.stroke();
+    ctx.restore();
+  }
+
+  // =========================================================
+  // Chain Reactions & Particle Effects (連鎖と演出)
+  // =========================================================
+  function spawnParticles(x, y, kind, count = 8) {
+    for (let i = 0; i < count; i++) {
+      const ang = (i / count) * Math.PI * 2 + Math.random() * 0.5;
+      const spd = 45 + Math.random() * 95;
+      particles.push({
+        x, y,
+        vx: Math.cos(ang) * spd,
+        vy: Math.sin(ang) * spd - 35,
+        life: 1,
+        decay: 1.1 + Math.random() * 0.7,
+        kind,
+        size: 5.5 + Math.random() * 5.5,
+        rot: Math.random() * Math.PI * 2
+      });
+    }
+  }
+
+  function triggerChainShockwave(sourceItem, depth = 0) {
+    ripples.push({
+      x: sourceItem.x,
+      y: sourceItem.y,
+      r: 14,
+      maxR: depth === 0 ? 235 : 175,
+      alpha: 1,
+      source: sourceItem,
+      depth,
+      hitSet: new Set([sourceItem.uid])
+    });
+    Sfx.ripple();
+  }
+
+  function makeItemSurprisedMove(item, chainDepth = 0) {
+    item.jumpVz = 245;
+    item.surpriseTimer = 1.4;
+    let nearest = null;
+    let bestD = Infinity;
+    for (const other of items) {
+      if (other === item) continue;
+      const d = Math.hypot(other.x - item.x, other.y - item.y);
+      if (d > 78 && d < bestD) {
+        bestD = d;
+        nearest = other;
+      }
+    }
+    if (nearest) {
+      const dx = nearest.x - item.x;
+      const dy = nearest.y - item.y;
+      const len = Math.max(1, Math.hypot(dx, dy));
+      const step = Math.min(88, len * 0.44);
+      item.targetX = clampFloorX(item.x + (dx / len) * step);
+      item.targetY = clampFloorY(item.y + (dy / len) * step);
+      item.facing = dx >= 0 ? -1 : 1;
+    }
+    triggerChainShockwave(item, chainDepth);
+  }
+
+  function recordCombinationStamp(item, shadow) {
+    const key = `${item.type}__${shadow.shapeType}`;
+    const existingIdx = collectedStamps.findIndex(s => s.key === key);
+    if (existingIdx >= 0) {
+      collectedStamps[existingIdx].bounce = 1;
+      Sfx.stampArrive();
+      return;
+    }
+    const slotIdx = collectedStamps.length;
+    const maxScroll = Math.max(0, (slotIdx + 1) * SLOT_W - (W - 180));
+    shelfTargetScrollX = maxScroll;
+    const targetX = 82 + 52 + slotIdx * SLOT_W - shelfTargetScrollX;
+
+    flyingCards.push({
+      sx: item.x,
+      sy: item.y - 30,
+      tx: Math.max(134, Math.min(W - 60, targetX)),
+      ty: barTop() + 34,
+      t: 0,
+      key,
+      itemType: item.type,
+      shadowType: shadow.shapeType
+    });
+  }
+
+  // =========================================================
+  // Touch & Drag Input Controller
+  // =========================================================
+  const dragState = {
+    pointerId: null,
+    mode: null,
+    shadow: null,
+    candidateItem: null,
+    startX: 0,
+    startY: 0,
+    lastX: 0,
+    lastY: 0,
+    shelfStartScroll: 0,
+    snapTarget: null
+  };
+
+  function clientToLogical(clientX, clientY) {
+    const rect = canvas.getBoundingClientRect();
+    return {
+      x: ((clientX - rect.left) / rect.width) * W,
+      y: ((clientY - rect.top) / rect.height) * H
+    };
+  }
+
+  function detachShadowFromOwner(sh) {
+    const prevOwner = sh.owner;
+    if (prevOwner) {
+      prevOwner.shadow = null;
+      prevOwner.surpriseTimer = 0;
+      prevOwner.happyTimer = 0;
+      const spot = pickShyEdgeSpot(prevOwner);
+      prevOwner.targetX = spot.x;
+      prevOwner.targetY = spot.y;
+      prevOwner.jumpVz = 150;
+      prevOwner.facing = spot.x < W / 2 ? 1 : -1;
+      spawnParticles(prevOwner.x, prevOwner.y - 35, 'sweat', 6);
+      Sfx.shy();
+    }
+    sh.owner = null;
+  }
+
+  function popDisplacedShadowAside(sh, centerX, centerY) {
+    sh.owner = null;
+    const ang = (Math.random() * 0.7 + 0.15) * Math.PI * (centerX > W / 2 ? -1 : 1);
+    sh.x = clampFloorX(centerX + Math.cos(ang) * 100);
+    sh.y = clampFloorY(centerY + 34 + Math.abs(Math.sin(ang)) * 26);
+    sh.wobble = 1;
+  }
+
+  function attachShadowToItem(sh, item) {
+    if (item.shadow && item.shadow !== sh) {
+      const old = item.shadow;
+      popDisplacedShadowAside(old, item.x, item.y);
+    }
+    sh.owner = item;
+    item.shadow = sh;
+    sh.x = item.x;
+    sh.y = item.y;
+    item.guardInspectCd = 0;
+
+    if (sh.shapeType !== item.type) {
+      totalSwaps++;
+      Sfx.surprise();
+      spawnParticles(item.x, item.y - 45, 'sparkle', 14);
+      makeItemSurprisedMove(item, 0);
+      recordCombinationStamp(item, sh);
+
+      // Alert nearby or walking guard immediately so child sees his big reaction quickly!
+      if (guard.state === 'walk') {
+        guard.inspectTarget = { kind: 'item', ref: item, x: item.x, y: item.y };
+        const side = guard.x < item.x ? -82 : 82;
+        guard.targetX = clampFloorX(item.x + side);
+        guard.targetY = clampFloorY(item.y + 10);
+      }
+    } else {
+      Sfx.happyMatch();
+      item.happyTimer = 1.6;
+      item.surpriseTimer = 0;
+      item.targetX = item.homeX;
+      item.targetY = item.homeY;
+      item.jumpVz = 165;
+      spawnParticles(item.x, item.y - 48, 'heart', 8);
+    }
+  }
+
+  function findBestShadowAt(px, py, light) {
+    let best = null;
+    let bestDist = 86; // Generous hit area matching the larger floor silhouettes!
+    for (const sh of shadows) {
+      const st = getShadowFloorStats(sh, light);
+      const midX = (st.bx + st.cx) * 0.5;
+      const midY = (st.by + st.cy) * 0.5;
+      const d = Math.min(
+        Math.hypot(px - st.cx, py - st.cy),
+        Math.hypot(px - midX, py - midY),
+        Math.hypot(px - st.bx, py - (st.by + 12))
+      );
+      const bonus = !sh.owner ? -10 : 0;
+      if (d + bonus < bestDist) {
+        bestDist = d + bonus;
+        best = sh;
+      }
+    }
+    return best;
+  }
+
+  function findItemBodyAt(px, py) {
+    let best = null;
+    let bestDist = 58;
+    for (const it of items) {
+      const d = Math.hypot(px - it.x, py - (it.y - it.h * 0.45));
+      if (d < bestDist) {
+        bestDist = d;
+        best = it;
+      }
+    }
+    return best;
+  }
+
+  function findSnapTarget(px, py) {
+    let best = null;
+    let bestDist = 104;
+    for (const it of items) {
+      const d = Math.hypot(px - it.x, py - (it.y + 6));
+      if (d < bestDist) {
+        bestDist = d;
+        best = it;
+      }
+    }
+    return best;
+  }
+
+  canvas.addEventListener('pointerdown', (e) => {
+    e.preventDefault();
+    Sfx.init();
+    hasTouchedYet = true;
+    idleHintTimer = 0;
+
+    if (dragState.pointerId !== null) return;
+    const p = clientToLogical(e.clientX, e.clientY);
+
+    // 1. Top-right mute speaker icon
+    if (Math.hypot(p.x - speakerX(), p.y - SPEAKER_Y) < 34) {
+      Sfx.muted = !Sfx.muted;
+      if (!Sfx.muted) Sfx.tapBounce();
+      return;
+    }
+
+    // 2. Slim bright bottom bar
+    if (p.y >= barTop() - 14) {
+      dragState.pointerId = e.pointerId;
+      dragState.mode = 'shelfPan';
+      dragState.startX = p.x;
+      dragState.startY = p.y;
+      dragState.lastX = p.x;
+      dragState.shelfStartScroll = shelfTargetScrollX;
+      canvas.setPointerCapture(e.pointerId);
+      return;
+    }
+
+    // 3. Touching any glowing shadow on the floor -> peel immediately!
+    const light = getLightingState();
+    const hitShadow = findBestShadowAt(p.x, p.y, light);
+    if (hitShadow) {
+      dragState.pointerId = e.pointerId;
+      dragState.mode = 'shadow';
+      dragState.shadow = hitShadow;
+      detachShadowFromOwner(hitShadow);
+      hitShadow.x = p.x;
+      hitShadow.y = p.y;
+      hitShadow.vx = 0;
+      dragState.lastX = p.x;
+      dragState.lastY = p.y;
+      dragState.snapTarget = findSnapTarget(p.x, p.y);
+      Sfx.peel();
+      spawnParticles(p.x, p.y, 'sparkle', 8);
+      canvas.setPointerCapture(e.pointerId);
+      return;
+    }
+
+    // 4. Touching an item body -> bounce item, or drag to peel its shadow!
+    const hitItem = findItemBodyAt(p.x, p.y);
+    if (hitItem) {
+      if (hitItem.shadow) {
+        dragState.pointerId = e.pointerId;
+        dragState.mode = 'pendingItemPeel';
+        dragState.candidateItem = hitItem;
+        dragState.startX = p.x;
+        dragState.startY = p.y;
+        dragState.lastX = p.x;
+        dragState.lastY = p.y;
+        canvas.setPointerCapture(e.pointerId);
+      } else {
+        hitItem.jumpVz = 145;
+        spawnParticles(hitItem.x, hitItem.y - 35, 'sweat', 4);
+        Sfx.shy();
+      }
+      return;
+    }
+
+    // 5. Tapping windows or sky plaque advances Morning -> Noon -> Evening -> Night on demand too!
+    const lwx = getLeftWinX(), rwx = getRightWinX();
+    const inLeftWin = p.x >= lwx - 10 && p.x <= lwx + 220 && p.y >= 96 && p.y <= 324;
+    const inRightWin = p.x >= rwx - 10 && p.x <= rwx + 220 && p.y >= 96 && p.y <= 324;
+    const inDial = Math.hypot(p.x - W / 2, p.y - 152) < 56;
+    if (inLeftWin || inRightWin || inDial) {
+      phaseClock = (Math.floor(phaseClock) + 1.05) % 4;
+      Sfx.timeShift();
+      spawnParticles(p.x, p.y, 'sparkle', 10);
+    }
+  }, { passive: false });
+
+  canvas.addEventListener('pointermove', (e) => {
+    if (e.pointerId !== dragState.pointerId) return;
+    e.preventDefault();
+    const p = clientToLogical(e.clientX, e.clientY);
+
+    if (dragState.mode === 'pendingItemPeel') {
+      if (Math.hypot(p.x - dragState.startX, p.y - dragState.startY) > 12) {
+        const it = dragState.candidateItem;
+        if (it && it.shadow) {
+          const sh = it.shadow;
+          detachShadowFromOwner(sh);
+          dragState.mode = 'shadow';
+          dragState.shadow = sh;
+          sh.x = p.x;
+          sh.y = p.y;
+          Sfx.peel();
+          spawnParticles(p.x, p.y, 'sparkle', 8);
+        }
+      }
+    }
+
+    if (dragState.mode === 'shadow' && dragState.shadow) {
+      const sh = dragState.shadow;
+      sh.vx = p.x - dragState.lastX;
+      sh.vy = p.y - dragState.lastY;
+      sh.x = Math.max(40, Math.min(W - 40, p.x));
+      sh.y = Math.max(90, Math.min(barTop() - 10, p.y));
+      dragState.snapTarget = findSnapTarget(sh.x, sh.y);
+    } else if (dragState.mode === 'shelfPan') {
+      const dx = p.x - dragState.startX;
+      const maxScroll = Math.max(0, collectedStamps.length * SLOT_W - (W - 180));
+      shelfTargetScrollX = Math.max(0, Math.min(maxScroll, dragState.shelfStartScroll - dx));
+    }
+
+    dragState.lastX = p.x;
+    dragState.lastY = p.y;
+  }, { passive: false });
+
+  function endPointer(e) {
+    if (e.pointerId !== dragState.pointerId) return;
+    const p = clientToLogical(e.clientX, e.clientY);
+
+    if (dragState.mode === 'pendingItemPeel' && dragState.candidateItem) {
+      const it = dragState.candidateItem;
+      it.jumpVz = 170;
+      it.shadowShake = 1;
+      Sfx.tapBounce();
+    } else if (dragState.mode === 'shadow' && dragState.shadow) {
+      const sh = dragState.shadow;
+      const target = findSnapTarget(sh.x, sh.y);
+      if (target) {
+        attachShadowToItem(sh, target);
+      } else {
+        sh.x = clampFloorX(sh.x);
+        sh.y = clampFloorY(sh.y);
+        sh.wobble = 0.85;
+        Sfx.tapBounce();
+      }
+    } else if (dragState.mode === 'shelfPan') {
+      if (Math.hypot(p.x - dragState.startX, p.y - dragState.startY) < 10 && p.x > 82) {
+        const idx = Math.floor((p.x - 82 + shelfScrollX) / SLOT_W);
+        if (idx >= 0 && idx < collectedStamps.length) {
+          const st = collectedStamps[idx];
+          st.bounce = 1;
+          Sfx.tapBounce();
+          const roomItem = items.find(it => it.type === st.itemType);
+          if (roomItem) {
+            roomItem.highlightTimer = 1.25;
+            roomItem.jumpVz = 160;
+            spawnParticles(roomItem.x, roomItem.y - 40, 'sparkle', 8);
+          }
+        }
+      }
+    }
+
+    dragState.pointerId = null;
+    dragState.mode = null;
+    dragState.shadow = null;
+    dragState.candidateItem = null;
+    dragState.snapTarget = null;
+  }
+
+  canvas.addEventListener('pointerup', endPointer);
+  canvas.addEventListener('pointercancel', endPointer);
+  document.addEventListener('gesturestart', e => e.preventDefault(), { passive: false });
+
+  // =========================================================
+  // Simulation & Guard AI Update Loop
+  // =========================================================
+  function chooseNextGuardWaypoint() {
+    const oddTargets = [];
+    for (const it of items) {
+      if (it.guardInspectCd <= 0 && (!it.shadow || it.shadow.shapeType !== it.type)) {
+        oddTargets.push({ kind: 'item', ref: it, x: it.x, y: it.y });
+      }
+    }
+    for (const sh of shadows) {
+      if (!sh.owner && sh !== dragState.shadow && sh.guardInspectCd <= 0) {
+        oddTargets.push({ kind: 'shadow', ref: sh, x: sh.x, y: sh.y });
+      }
+    }
+
+    if (oddTargets.length > 0 && Math.random() < 0.86) {
+      // Pick closest oddity so guard reacts promptly!
+      oddTargets.sort((a, b) => Math.hypot(a.x - guard.x, a.y - guard.y) - Math.hypot(b.x - guard.x, b.y - guard.y));
+      const pick = oddTargets[0];
+      guard.inspectTarget = pick;
+      const side = guard.x < pick.x ? -82 : 82;
+      guard.targetX = clampFloorX(pick.x + side);
+      guard.targetY = clampFloorY(pick.y + 10);
+    } else {
+      const randItem = items[Math.floor(Math.random() * items.length)];
+      guard.inspectTarget = { kind: 'item', ref: randItem, x: randItem.x, y: randItem.y };
+      guard.targetX = clampFloorX(randItem.x + (Math.random() < 0.5 ? -76 : 76));
+      guard.targetY = clampFloorY(randItem.y + 10);
+    }
+  }
+
+  function countActiveOddities() {
+    let n = 0;
+    for (const it of items) {
+      if (!it.shadow || it.shadow.shapeType !== it.type) n++;
+    }
+    return n;
+  }
+
+  function update(dt) {
+    // 1. Advance 4-stage Time of Day (~10.5s per stage, easily witnessed during normal play!)
+    phaseClock = (phaseClock + dt / PHASE_DURATION) % 4;
+    const curPhaseIdx = Math.floor(phaseClock) % 4;
+    if (phaseChimeCooldown > 0) phaseChimeCooldown -= dt;
+    if (curPhaseIdx !== lastPhaseIdx) {
+      lastPhaseIdx = curPhaseIdx;
+      if (hasTouchedYet && phaseChimeCooldown <= 0) {
+        Sfx.timeShift();
+        phaseChimeCooldown = 3;
+      }
+    }
+
+    if (!dragState.shadow) idleHintTimer += dt;
+    if (starPulseWave > 0) starPulseWave = Math.max(0, starPulseWave - dt * 0.9);
+
+    shelfScrollX = lerp(shelfScrollX, shelfTargetScrollX, Math.min(1, dt * 10));
+    collectedStamps.forEach(st => {
+      if (st.bounce > 0) st.bounce = Math.max(0, st.bounce - dt * 2.4);
+    });
+
+    // 2. Update Items & Creatures
+    items.forEach(it => {
+      if (it.guardInspectCd > 0) it.guardInspectCd -= dt;
+      if (it.surpriseTimer > 0) it.surpriseTimer -= dt;
+      if (it.happyTimer > 0) it.happyTimer -= dt;
+      if (it.shakeTimer > 0) it.shakeTimer -= dt;
+      if (it.shadowShake > 0) it.shadowShake = Math.max(0, it.shadowShake - dt * 1.4);
+      if (it.highlightTimer > 0) it.highlightTimer -= dt;
+
+      it.blinkTimer -= dt;
+      if (it.blinkTimer < -0.14) it.blinkTimer = 2.4 + Math.random() * 3.8;
+
+      const wantShy = it.shadow === null ? 1 : 0;
+      it.shyAmount = lerp(it.shyAmount, wantShy, Math.min(1, dt * 6));
+
+      const dx = it.targetX - it.x;
+      const dy = it.targetY - it.y;
+      const dist = Math.hypot(dx, dy);
+      if (dist > 1.5) {
+        const moveSpd = it.shadow === null ? 215 : (it.surpriseTimer > 0 ? 235 : 125);
+        const step = Math.min(dist, moveSpd * dt);
+        it.x += (dx / dist) * step;
+        it.y += (dy / dist) * step;
+      }
+
+      const mismatched = it.shadow && it.shadow.shapeType !== it.type;
+      if (mismatched) {
+        const shadowBehavior = getDefByType(it.shadow.shapeType).behavior;
+        it.actionCooldown -= dt;
+        if (it.actionCooldown <= 0) {
+          it.actionCooldown = 1.6 + Math.random() * 1.8;
+          if (shadowBehavior === 'hop') {
+            it.jumpVz = 180;
+            it.targetX = clampFloorX(it.x + (Math.random() - 0.5) * 90);
+            it.targetY = clampFloorY(it.y + (Math.random() - 0.5) * 55);
+          } else if (shadowBehavior === 'shimmy') {
+            spawnParticles(it.x, it.y - it.h * 0.7, 'sparkle', 3);
+          } else if (shadowBehavior === 'rock') {
+            spawnParticles(it.x, it.y - it.h * 0.8, 'note', 2);
+          }
+        }
+      } else if (it.type === 'teapot' && Math.random() < dt * 1.2) {
+        particles.push({
+          x: it.x - 28 * it.facing, y: it.y - 64,
+          vx: -8 * it.facing, vy: -22,
+          life: 1, decay: 0.9, kind: 'puff', size: 4.8, rot: 0
+        });
+      }
+
+      if (it.jumpZ > 0 || it.jumpVz !== 0) {
+        it.jumpZ += it.jumpVz * dt;
+        it.jumpVz -= 680 * dt;
+        if (it.jumpZ <= 0) {
+          it.jumpZ = 0;
+          it.jumpVz = 0;
+        }
+      }
+
+      if (it.shadow) {
+        it.shadow.x = it.x;
+        it.shadow.y = it.y;
+      }
+    });
+
+    shadows.forEach(sh => {
+      if (sh.wobble > 0) sh.wobble = Math.max(0, sh.wobble - dt * 1.5);
+      if (sh.guardInspectCd > 0) sh.guardInspectCd -= dt;
+    });
+
+    // 3. Chain-Reaction Ripples
+    for (let i = ripples.length - 1; i >= 0; i--) {
+      const rp = ripples[i];
+      rp.r += dt * 320;
+      rp.alpha = Math.max(0, 1 - rp.r / rp.maxR);
+
+      for (const other of items) {
+        if (rp.hitSet.has(other.uid)) continue;
+        if (Math.hypot(other.x - rp.x, other.y - rp.y) <= rp.r) {
+          rp.hitSet.add(other.uid);
+          other.shakeTimer = 0.6;
+          other.shadowShake = 1.0;
+          other.jumpVz = Math.max(other.jumpVz, 130);
+          spawnParticles(other.x, other.y - 20, 'sparkle', 4);
+          if (rp.depth < 2 && other.shadow && other.shadow.shapeType !== other.type) {
+            makeItemSurprisedMove(other, rp.depth + 1);
+          }
+        }
+      }
+      for (const sh of shadows) {
+        if (!sh.owner && sh !== dragState.shadow) {
+          if (Math.hypot(sh.x - rp.x, sh.y - rp.y) <= rp.r) sh.wobble = 1.0;
+        }
+      }
+      if (rp.r >= rp.maxR) ripples.splice(i, 1);
+    }
+
+    // 4. Large Silent Guard Patrol & Dramatic Head-Tilt + Giant Question Sign!
+    const oddCount = countActiveOddities();
+    const speedMult = 1 + Math.min(2.2, totalSwaps * 0.14 + oddCount * 0.12);
+    const guardSpeed = 92 * speedMult;
+
+    if (guard.state === 'walk') {
+      guard.questionPop = lerp(guard.questionPop, 0, Math.min(1, dt * 10));
+      const dx = guard.targetX - guard.x;
+      const dy = guard.targetY - guard.y;
+      const dist = Math.hypot(dx, dy);
+      if (Math.abs(dx) > 2) guard.facing = dx >= 0 ? 1 : -1;
+
+      guard.walkCycle += dt * (5.4 + speedMult * 3.4);
+      if (speedMult > 1.3) {
+        guard.puffTimer -= dt;
+        if (guard.puffTimer <= 0) {
+          guard.puffTimer = Math.max(0.14, 0.36 / speedMult);
+          particles.push({
+            x: guard.x - guard.facing * 20, y: guard.y - 4,
+            vx: -guard.facing * 22, vy: -14,
+            life: 1, decay: 1.8, kind: 'puff', size: 6.5, rot: 0
+          });
+        }
+      }
+
+      if (dist < 14) {
+        let isOdd = false;
+        const tgt = guard.inspectTarget;
+        if (tgt && tgt.kind === 'item') {
+          const it = tgt.ref;
+          guard.facing = it.x >= guard.x ? 1 : -1;
+          if (!it.shadow || it.shadow.shapeType !== it.type) {
+            isOdd = true;
+            it.guardInspectCd = 6.5;
+          }
+        } else if (tgt && tgt.kind === 'shadow') {
+          const sh = tgt.ref;
+          if (!sh.owner && sh !== dragState.shadow) {
+            isOdd = true;
+            sh.guardInspectCd = 6.5;
+            guard.facing = sh.x >= guard.x ? 1 : -1;
+          }
+        }
+
+        if (isOdd) {
+          guard.state = 'tilt';
+          guard.stateTimer = 1.65; // Hold head-tilt & giant question sign long enough to clearly enjoy!
+          Sfx.guardTilt();
+          const slot = getStarSlotPos(totalStars);
+          flyingStars.push({
+            sx: guard.x,
+            sy: guard.y - 170,
+            tx: slot.x,
+            ty: slot.y,
+            curveX: (Math.random() - 0.5) * 150,
+            t: 0
+          });
+        } else {
+          guard.state = 'nod';
+          guard.stateTimer = 0.45;
+        }
+      } else {
+        guard.x += (dx / dist) * guardSpeed * dt;
+        guard.y += (dy / dist) * guardSpeed * dt;
+      }
+    } else if (guard.state === 'tilt') {
+      guard.stateTimer -= dt;
+      const elapsed = 1.65 - guard.stateTimer;
+      // Big unmistakable head tilt (~38 degrees) with a double puzzled cock of the head!
+      const tiltEnv = guard.stateTimer < 0.25 ? guard.stateTimer / 0.25 : Math.min(1, elapsed / 0.18);
+      guard.headTilt = tiltEnv * (0.56 + Math.sin(elapsed * 7) * 0.12);
+      guard.questionPop = tiltEnv;
+
+      if (guard.stateTimer <= 0) {
+        guard.headTilt = 0;
+        guard.questionPop = 0;
+        guard.state = 'walk';
+        chooseNextGuardWaypoint();
+      }
+    } else if (guard.state === 'nod') {
+      guard.stateTimer -= dt;
+      guard.questionPop = 0;
+      guard.headTilt = Math.sin((1 - guard.stateTimer / 0.45) * Math.PI) * 0.16;
+      if (guard.stateTimer <= 0) {
+        guard.headTilt = 0;
+        guard.state = 'walk';
+        chooseNextGuardWaypoint();
+      }
+    }
+
+    // 5. Flying Stars & Stamp Badges
+    for (let i = flyingStars.length - 1; i >= 0; i--) {
+      const fs = flyingStars[i];
+      fs.t += dt * 1.4;
+      if (fs.t >= 1) {
+        totalStars++;
+        if (totalStars % 5 === 0) starPulseWave = 1;
+        Sfx.starArrive();
+        spawnParticles(fs.tx, fs.ty + 6, 'sparkle', 9);
+        flyingStars.splice(i, 1);
+      }
+    }
+
+    for (let i = flyingCards.length - 1; i >= 0; i--) {
+      const fc = flyingCards[i];
+      fc.t += dt * 1.6;
+      if (fc.t >= 1) {
+        collectedStamps.push({
+          key: fc.key,
+          itemType: fc.itemType,
+          shadowType: fc.shadowType,
+          bounce: 1
+        });
+        Sfx.stampArrive();
+        spawnParticles(fc.tx, fc.ty, 'sparkle', 10);
+        flyingCards.splice(i, 1);
+      }
+    }
+
+    // 6. Particles
+    for (let i = particles.length - 1; i >= 0; i--) {
+      const pt = particles[i];
+      pt.x += pt.vx * dt;
+      pt.y += pt.vy * dt;
+      if (pt.kind === 'sweat') pt.vy += 180 * dt;
+      else if (pt.kind === 'puff') pt.size += 8 * dt;
+      pt.life -= pt.decay * dt;
+      if (pt.life <= 0) particles.splice(i, 1);
+    }
+  }
+
+  // =========================================================
+  // Main Render Pipeline
+  // =========================================================
+  function drawParticles() {
+    particles.forEach(pt => {
+      ctx.save();
+      ctx.globalAlpha = Math.max(0, pt.life);
+      ctx.translate(pt.x, pt.y);
+      if (pt.kind === 'sparkle') {
+        ctx.fillStyle = '#ffe066';
+        drawStarShape(ctx, 0, 0, pt.size, pt.size * 0.4, 4, pt.rot);
+        ctx.fill();
+      } else if (pt.kind === 'heart') {
+        ctx.fillStyle = '#ff6b8b';
+        const s = pt.size * 0.7;
+        ctx.beginPath();
+        ctx.arc(-s * 0.5, -s * 0.3, s * 0.6, 0, Math.PI * 2);
+        ctx.arc(s * 0.5, -s * 0.3, s * 0.6, 0, Math.PI * 2);
+        ctx.moveTo(-s * 1.05, -s * 0.1);
+        ctx.lineTo(0, s * 1.1);
+        ctx.lineTo(s * 1.05, -s * 0.1);
+        ctx.fill();
+      } else if (pt.kind === 'sweat') {
+        ctx.fillStyle = '#72ddf7';
+        ctx.beginPath();
+        ctx.moveTo(0, -pt.size);
+        ctx.quadraticCurveTo(pt.size * 0.7, pt.size * 0.3, 0, pt.size * 0.8);
+        ctx.quadraticCurveTo(-pt.size * 0.7, pt.size * 0.3, 0, -pt.size);
+        ctx.fill();
+      } else if (pt.kind === 'puff') {
+        ctx.fillStyle = 'rgba(255, 250, 240, 0.58)';
+        ctx.beginPath(); ctx.arc(0, 0, pt.size, 0, Math.PI * 2); ctx.fill();
+      } else if (pt.kind === 'note') {
+        ctx.fillStyle = '#ffd166';
+        ctx.beginPath(); ctx.ellipse(-3, 3, 4.5, 3.2, -0.3, 0, Math.PI * 2); ctx.fill();
+        ctx.fillRect(0, -9, 2.2, 12);
+        ctx.fillRect(0, -9, 7, 3);
+      }
+      ctx.restore();
+    });
+  }
+
+  function render(nowSec) {
+    const light = getLightingState();
+
+    // 1. Room walls, floor, windows, directional sunbeams, and 20 decorations
+    drawRoomAndDecorations(light, nowSec);
+
+    // 2. Chain-reaction floor ripples
+    ripples.forEach(rp => {
+      ctx.save();
+      ctx.strokeStyle = `rgba(255, 218, 105, ${rp.alpha * 0.78})`;
+      ctx.lineWidth = 4.2;
+      ctx.beginPath();
+      ctx.ellipse(rp.x, rp.y, rp.r, rp.r * 0.42, 0, 0, Math.PI * 2);
+      ctx.stroke();
+      ctx.restore();
+    });
+
+    // 3. Attachable landing rings while dragging a shadow
+    if (dragState.mode === 'shadow' && dragState.shadow) {
+      items.forEach(it => {
+        const isBest = dragState.snapTarget === it;
+        ctx.save();
+        ctx.strokeStyle = isBest ? 'rgba(255, 236, 100, 0.98)' : 'rgba(255, 245, 195, 0.42)';
+        ctx.lineWidth = isBest ? 4.5 : 2.2;
+        if (!isBest) ctx.setLineDash([6, 6]);
+        ctx.beginPath();
+        ctx.ellipse(it.x, it.y + 5, isBest ? 44 : 30, isBest ? 18 : 12, 0, 0, Math.PI * 2);
+        ctx.stroke();
+        ctx.restore();
+      });
+    }
+
+    // 4. All Floor Shadows (with glowing peelable halo rings & unmistakable object silhouettes!)
+    shadows.forEach(sh => {
+      if (sh === dragState.shadow) return;
+      const isCand = !!(dragState.snapTarget && dragState.snapTarget.shadow === sh);
+      drawProjectedShadow(sh, light, nowSec, false, isCand);
+    });
+
+    // 5. Depth-sorted Items (15) + Big Silent Guard (1)
+    const renderList = items.map(it => ({ kind: 'item', y: it.y, ref: it }));
+    renderList.push({ kind: 'guard', y: guard.y, ref: guard });
+    renderList.sort((a, b) => a.y - b.y);
+
+    renderList.forEach(entry => {
+      if (entry.kind === 'guard') {
+        drawGuard(nowSec, light);
+      } else {
+        const it = entry.ref;
+        const mismatched = it.shadow && it.shadow.shapeType !== it.type;
+        let mood = 'normal';
+        if (!it.shadow) mood = 'shy';
+        else if (it.surpriseTimer > 0 || mismatched) mood = 'surprised';
+        else if (it.happyTimer > 0) mood = 'happy';
+
+        let offX = 0, offY = 0, rot = 0;
+        if (it.shakeTimer > 0) {
+          offX += Math.sin(nowSec * 36) * 5 * it.shakeTimer;
+        }
+        if (mismatched) {
+          const beh = getDefByType(it.shadow.shapeType).behavior;
+          if (beh === 'flutter') {
+            offY -= 15 + Math.sin(nowSec * 7 + it.phaseSeed) * 8;
+            rot = Math.sin(nowSec * 5) * 0.08;
+          } else if (beh === 'swim') {
+            offX += Math.sin(nowSec * 3.5 + it.phaseSeed) * 15;
+            rot = Math.cos(nowSec * 3.5 + it.phaseSeed) * 0.1;
+          } else if (beh === 'rock') {
+            rot = Math.sin(nowSec * 6.5 + it.phaseSeed) * 0.22;
+          } else if (beh === 'shimmy') {
+            offX += Math.sin(nowSec * 22) * 3.8;
+          } else if (beh === 'spin') {
+            rot = Math.sin(nowSec * 4.5 + it.phaseSeed) * 0.18;
+            offY -= Math.abs(Math.sin(nowSec * 4.5 + it.phaseSeed)) * 7;
+          }
+        }
+
+        ctx.save();
+        ctx.translate(it.x + offX, it.y - it.jumpZ + offY);
+        if (it.highlightTimer > 0) {
+          ctx.fillStyle = `rgba(255, 235, 130, ${Math.min(0.55, it.highlightTimer * 0.5)})`;
+          ctx.beginPath(); ctx.arc(0, -it.h * 0.45, it.h * 0.7, 0, Math.PI * 2); ctx.fill();
+        }
+        ctx.rotate(rot);
+        ctx.scale(it.facing, 1);
+        drawItemGraphic(ctx, it.type, nowSec, {
+          mood,
+          blink: it.blinkTimer < 0,
+          nightFactor: light.nightFactor,
+          seed: it.phaseSeed
+        });
+        ctx.restore();
+
+        if (it.surpriseTimer > 0.65) {
+          ctx.save();
+          ctx.translate(it.x + offX, it.y - it.jumpZ - it.h - 14);
+          ctx.strokeStyle = '#ffd166';
+          ctx.lineWidth = 3.5;
+          ctx.lineCap = 'round';
+          for (let k = -1; k <= 1; k++) {
+            const a = -Math.PI / 2 + k * 0.45;
+            ctx.beginPath();
+            ctx.moveTo(Math.cos(a) * 6, Math.sin(a) * 6);
+            ctx.lineTo(Math.cos(a) * 19, Math.sin(a) * 19);
+            ctx.stroke();
+          }
+          ctx.restore();
+        }
+      }
+    });
+
+    // 6. Currently Dragged Shadow (Large, semi-transparent, glowing halo!)
+    if (dragState.mode === 'shadow' && dragState.shadow) {
+      drawProjectedShadow(dragState.shadow, light, nowSec, true, false);
+    }
+
+    // 7. Particles
+    drawParticles();
+
+    // 8. Top Star Collector Garland
+    drawTopStarGarland(nowSec);
+
+    // 9. Slim Bright Bottom Collection Strip with Large Combination Pictures
+    drawBottomCollectionStrip(nowSec);
+
+    // 10. Sound icon & wordless visual finger guide
+    drawTopRightSpeaker();
+    drawVisualFingerHint(nowSec, light);
+  }
+
+  // =========================================================
+  // Bootstrap & Main Loop
+  // =========================================================
+  resize();
+  initEntities();
+  initialized = true;
+  chooseNextGuardWaypoint();
+
+  let lastTime = performance.now();
+  function frame(now) {
+    const dt = Math.min(0.05, Math.max(0.001, (now - lastTime) / 1000));
+    lastTime = now;
+    const nowSec = now / 1000;
+
+    update(dt);
+    render(nowSec);
+
+    requestAnimationFrame(frame);
+  }
+  requestAnimationFrame(frame);
+})();
+</script>
+</body>
+</html>
