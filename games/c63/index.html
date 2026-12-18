@@ -1,0 +1,3984 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no, viewport-fit=cover">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+<title>かじってごまかすケーキ</title>
+<style>
+  * {
+    box-sizing: border-box;
+    margin: 0;
+    padding: 0;
+    -webkit-user-select: none;
+    user-select: none;
+    -webkit-touch-callout: none;
+    -webkit-tap-highlight-color: transparent;
+  }
+  html, body {
+    width: 100%;
+    height: 100%;
+    overflow: hidden;
+    background: #2b1d19;
+    touch-action: none;
+  }
+  #wrap {
+    position: fixed;
+    inset: 0;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    background: radial-gradient(circle at 50% 45%, #4a3128 0%, #241612 100%);
+  }
+  canvas {
+    display: block;
+    touch-action: none;
+    box-shadow: 0 12px 48px rgba(0, 0, 0, 0.45);
+    border-radius: 12px;
+  }
+</style>
+</head>
+<body>
+<div id="wrap">
+  <canvas id="game"></canvas>
+</div>
+<script>
+(() => {
+  'use strict';
+
+  const W = 1280;
+  const H = 900;
+  const HUD_H = 58; // 1段の細い明るい帯
+  const canvas = document.getElementById('game');
+  const ctx = canvas.getContext('2d');
+
+  let viewScale = 1;
+  let dpr = 1;
+
+  function resize() {
+    dpr = Math.min(window.devicePixelRatio || 1, 2);
+    const ww = window.innerWidth;
+    const wh = window.innerHeight;
+    viewScale = Math.min(ww / W, wh / H);
+    canvas.style.width = Math.floor(W * viewScale) + 'px';
+    canvas.style.height = Math.floor(H * viewScale) + 'px';
+    canvas.width = Math.floor(W * dpr);
+    canvas.height = Math.floor(H * dpr);
+  }
+  window.addEventListener('resize', resize);
+  window.addEventListener('orientationchange', () => setTimeout(resize, 120));
+  document.addEventListener('gesturestart', e => e.preventDefault(), { passive: false });
+  document.addEventListener('touchmove', e => e.preventDefault(), { passive: false });
+  resize();
+
+  // ---------------- WebAudio Procedural Sound Engine ----------------
+  let audioCtx = null;
+  let muted = false;
+
+  function ensureAudio() {
+    if (!audioCtx) {
+      const AC = window.AudioContext || window.webkitAudioContext;
+      if (AC) audioCtx = new AC();
+    }
+    if (audioCtx && audioCtx.state === 'suspended') {
+      audioCtx.resume().catch(() => {});
+    }
+  }
+
+  function tone(freq, type, dur, vol, delay = 0, endFreq = null) {
+    if (muted || !audioCtx) return;
+    const t0 = audioCtx.currentTime + delay;
+    const osc = audioCtx.createOscillator();
+    const g = audioCtx.createGain();
+    osc.type = type;
+    osc.frequency.setValueAtTime(Math.max(40, freq), t0);
+    if (endFreq !== null) {
+      osc.frequency.exponentialRampToValueAtTime(Math.max(40, endFreq), t0 + dur);
+    }
+    g.gain.setValueAtTime(0.0001, t0);
+    g.gain.linearRampToValueAtTime(vol, t0 + Math.min(0.02, dur * 0.25));
+    g.gain.exponentialRampToValueAtTime(0.0001, t0 + dur);
+    osc.connect(g);
+    g.connect(audioCtx.destination);
+    osc.start(t0);
+    osc.stop(t0 + dur + 0.02);
+  }
+
+  function softNoise(dur, vol, cutoff, delay = 0, filterType = 'lowpass') {
+    if (muted || !audioCtx) return;
+    const t0 = audioCtx.currentTime + delay;
+    const len = Math.max(1, Math.floor(audioCtx.sampleRate * dur));
+    const buf = audioCtx.createBuffer(1, len, audioCtx.sampleRate);
+    const data = buf.getChannelData(0);
+    for (let i = 0; i < len; i++) {
+      data[i] = (Math.random() * 2 - 1) * Math.exp(-i / (len * 0.45));
+    }
+    const src = audioCtx.createBufferSource();
+    src.buffer = buf;
+    const flt = audioCtx.createBiquadFilter();
+    flt.type = filterType;
+    flt.frequency.setValueAtTime(cutoff, t0);
+    const g = audioCtx.createGain();
+    g.gain.setValueAtTime(vol, t0);
+    g.gain.exponentialRampToValueAtTime(0.0001, t0 + dur);
+    src.connect(flt);
+    flt.connect(g);
+    g.connect(audioCtx.destination);
+    src.start(t0);
+  }
+
+  const SFX = {
+    start() {
+      [523.25, 659.25, 783.99, 1046.5].forEach((f, i) => tone(f, 'triangle', 0.22, 0.11, i * 0.07));
+    },
+    tierStack(tierNum) {
+      const base = [392.0, 523.25, 659.25][tierNum % 3];
+      tone(base, 'triangle', 0.22, 0.13, 0, base * 1.25);
+      tone(base * 1.5, 'sine', 0.2, 0.09, 0.08);
+    },
+    bite() {
+      softNoise(0.14, 0.21, 1300, 0, 'bandpass');
+      tone(320, 'triangle', 0.11, 0.15, 0, 170);
+      tone(520, 'sine', 0.09, 0.1, 0.05, 280);
+    },
+    stuff() {
+      tone(260, 'sine', 0.18, 0.15, 0, 560);
+      tone(420, 'triangle', 0.14, 0.11, 0.09, 340);
+    },
+    cream() {
+      softNoise(0.11, 0.08, 900, 0, 'lowpass');
+      tone(680 + Math.random() * 180, 'sine', 0.1, 0.05, 0, 880);
+    },
+    garnish(idx = 0) {
+      const notes = [659.25, 783.99, 880, 1046.5, 1174.66];
+      tone(notes[idx % notes.length], 'sine', 0.16, 0.11, 0, notes[idx % notes.length] * 1.05);
+    },
+    patissierWarn() {
+      tone(440, 'sine', 0.11, 0.055, 0);
+      tone(554.37, 'sine', 0.13, 0.055, 0.09);
+    },
+    oopsGiggle() {
+      tone(587.33, 'triangle', 0.12, 0.11, 0, 440);
+      tone(523.25, 'sine', 0.1, 0.1, 0.13);
+      tone(659.25, 'sine', 0.1, 0.1, 0.23);
+      tone(587.33, 'sine', 0.14, 0.1, 0.33);
+    },
+    bellCart() {
+      tone(1046.5, 'sine', 0.42, 0.13, 0);
+      tone(1567.98, 'sine', 0.32, 0.08, 0.02);
+      [523.25, 587.33, 659.25, 783.99].forEach((f, i) => tone(f, 'triangle', 0.16, 0.09, 0.18 + i * 0.08));
+    },
+    forkCut() {
+      tone(620, 'sine', 0.09, 0.08, 0, 420);
+      softNoise(0.07, 0.07, 1500, 0.03, 'bandpass');
+    },
+    chew() {
+      tone(290, 'sine', 0.09, 0.09, 0, 220);
+      tone(340, 'sine', 0.08, 0.08, 0.16, 260);
+    },
+    drumroll() {
+      tone(330, 'triangle', 0.12, 0.06, 0, 370);
+    },
+    safeSparkle() {
+      tone(783.99, 'sine', 0.16, 0.11, 0);
+      tone(1046.5, 'sine', 0.24, 0.12, 0.08);
+    },
+    popLaugh() {
+      tone(300, 'triangle', 0.22, 0.15, 0, 780);
+      tone(466.16, 'triangle', 0.15, 0.08, 0.12, 493.88);
+      [659.25, 783.99, 659.25, 880, 783.99, 1046.5].forEach((f, i) => {
+        tone(f, 'triangle', 0.13, 0.1, 0.24 + i * 0.085);
+      });
+    },
+    crown() {
+      [523.25, 659.25, 783.99, 987.77, 1046.5, 1318.5].forEach((f, i) => {
+        tone(f, 'triangle', 0.28, 0.11, i * 0.075);
+      });
+    }
+  };
+
+  // ---------------- Drawing Helpers ----------------
+  function rRect(x, y, w, h, r) {
+    const rr = Math.max(0, Math.min(r, Math.abs(w) * 0.5, Math.abs(h) * 0.5));
+    ctx.beginPath();
+    ctx.moveTo(x + rr, y);
+    ctx.arcTo(x + w, y, x + w, y + h, rr);
+    ctx.arcTo(x + w, y + h, x, y + h, rr);
+    ctx.arcTo(x, y + h, x, y, rr);
+    ctx.arcTo(x, y, x + w, y, rr);
+    ctx.closePath();
+  }
+
+  function circle(x, y, r) {
+    ctx.beginPath();
+    ctx.arc(x, y, Math.max(0.1, r), 0, Math.PI * 2);
+  }
+
+  function ellipsePath(x, y, rx, ry, rot = 0) {
+    ctx.beginPath();
+    ctx.ellipse(x, y, Math.max(0.1, rx), Math.max(0.1, ry), rot, 0, Math.PI * 2);
+  }
+
+  function drawStar(x, y, spikes, outerR, innerR, rot = -Math.PI / 2) {
+    ctx.beginPath();
+    for (let i = 0; i < spikes * 2; i++) {
+      const r = i % 2 === 0 ? outerR : innerR;
+      const a = rot + (i * Math.PI) / spikes;
+      const px = x + Math.cos(a) * r;
+      const py = y + Math.sin(a) * r;
+      if (i === 0) ctx.moveTo(px, py);
+      else ctx.lineTo(px, py);
+    }
+    ctx.closePath();
+  }
+
+  function drawHeart(x, y, size) {
+    ctx.save();
+    ctx.translate(x, y);
+    ctx.scale(size / 14, size / 14);
+    ctx.beginPath();
+    ctx.moveTo(0, 11);
+    ctx.bezierCurveTo(-14, 2, -14, -10, -6, -10);
+    ctx.bezierCurveTo(-2, -10, 0, -6, 0, -4);
+    ctx.bezierCurveTo(0, -6, 2, -10, 6, -10);
+    ctx.bezierCurveTo(14, -10, 14, 2, 0, 11);
+    ctx.closePath();
+    ctx.restore();
+  }
+
+  function drawNoteIcon(x, y, s, color) {
+    ctx.save();
+    ctx.translate(x, y);
+    ctx.scale(s, s);
+    ctx.fillStyle = color;
+    ctx.strokeStyle = color;
+    ctx.lineWidth = 2.5;
+    ellipsePath(-5, 6, 5, 3.6, -0.35);
+    ctx.fill();
+    ellipsePath(7, 3, 5, 3.6, -0.35);
+    ctx.fill();
+    ctx.beginPath();
+    ctx.moveTo(-1.2, 5);
+    ctx.lineTo(-1.2, -10);
+    ctx.lineTo(10.8, -13);
+    ctx.lineTo(10.8, 2);
+    ctx.stroke();
+    ctx.restore();
+  }
+
+  // ---------------- 12 Silly Toys (詰められる変な物 12種) ----------------
+  const TOY_TYPES = [
+    { id: 0, bg: '#ffe3e8', accent: '#e84358' }, // 1. 赤い靴 (Sneaker)
+    { id: 1, bg: '#dff4ff', accent: '#2f9be8' }, // 2. 魚のおもちゃ (Toy Fish)
+    { id: 2, bg: '#dffaf3', accent: '#24b89b' }, // 3. 歯ブラシ (Toothbrush)
+    { id: 3, bg: '#fff2d9', accent: '#ff922b' }, // 4. 水玉ボール (Polka Ball)
+    { id: 4, bg: '#fff9d2', accent: '#f5b800' }, // 5. アヒル (Rubber Duck)
+    { id: 5, bg: '#e3f2fd', accent: '#4dabf7' }, // 6. ロボット (Mini Robot)
+    { id: 6, bg: '#fce4f8', accent: '#d63384' }, // 7. 星メガネ (Star Glasses)
+    { id: 7, bg: '#e6f9e3', accent: '#40c057' }, // 8. ミニくるま (Toy Car)
+    { id: 8, bg: '#efe4ff', accent: '#845ef7' }, // 9. しましま靴下 (Striped Sock)
+    { id: 9, bg: '#fff3d1', accent: '#f08c00' }, // 10. おもちゃのラッパ (Toy Trumpet)
+    { id: 10, bg: '#ffe8dc', accent: '#fd7e14' }, // 11. 積み木 (Toy Block)
+    { id: 11, bg: '#e7fbd9', accent: '#51cf66' }  // 12. カエルのおもちゃ (Toy Frog)
+  ];
+
+  function drawToy(typeId, x, y, s = 1, rot = 0) {
+    ctx.save();
+    ctx.translate(x, y);
+    ctx.rotate(rot);
+    ctx.scale(s, s);
+    ctx.lineJoin = 'round';
+    ctx.lineCap = 'round';
+
+    switch (typeId) {
+      case 0: { // Red Sneaker
+        ctx.fillStyle = '#e63950';
+        ctx.beginPath();
+        ctx.moveTo(-24, 12);
+        ctx.lineTo(-20, -16);
+        ctx.lineTo(-4, -15);
+        ctx.quadraticCurveTo(4, -2, 22, 1);
+        ctx.quadraticCurveTo(28, 5, 26, 13);
+        ctx.closePath();
+        ctx.fill();
+        ctx.fillStyle = '#ffffff';
+        ctx.beginPath();
+        ctx.arc(20, 9, 8, -Math.PI * 0.6, Math.PI * 0.25);
+        ctx.lineTo(26, 14);
+        ctx.lineTo(12, 14);
+        ctx.closePath();
+        ctx.fill();
+        rRect(-26, 11, 53, 7, 3.5);
+        ctx.fillStyle = '#ffffff';
+        ctx.fill();
+        ctx.strokeStyle = '#c92a3e';
+        ctx.lineWidth = 2;
+        ctx.beginPath();
+        ctx.moveTo(-24, 14.5);
+        ctx.lineTo(25, 14.5);
+        ctx.stroke();
+        ctx.strokeStyle = '#fff';
+        ctx.lineWidth = 2.6;
+        ctx.beginPath();
+        ctx.moveTo(-4, -9); ctx.lineTo(4, -5);
+        ctx.moveTo(0, -4); ctx.lineTo(8, -1);
+        ctx.moveTo(5, 0); ctx.lineTo(12, 2);
+        ctx.stroke();
+        circle(-13, -3, 4.5);
+        ctx.fillStyle = '#fff';
+        ctx.fill();
+        break;
+      }
+      case 1: { // Blue Wind-up Toy Fish
+        ctx.strokeStyle = '#adb5bd';
+        ctx.lineWidth = 3;
+        ctx.beginPath();
+        ctx.moveTo(0, -13);
+        ctx.lineTo(0, -22);
+        ctx.stroke();
+        ellipsePath(-5, -23, 4.5, 3);
+        ctx.stroke();
+        ellipsePath(5, -23, 4.5, 3);
+        ctx.stroke();
+        ctx.fillStyle = '#2494e6';
+        ctx.beginPath();
+        ctx.moveTo(15, 0);
+        ctx.lineTo(28, -13);
+        ctx.lineTo(25, 0);
+        ctx.lineTo(28, 13);
+        ctx.closePath();
+        ctx.fill();
+        ellipsePath(-3, 0, 21, 14);
+        ctx.fillStyle = '#38a9ff';
+        ctx.fill();
+        ctx.strokeStyle = '#9ee0ff';
+        ctx.lineWidth = 2.2;
+        for (let i = -5; i <= 5; i += 5) {
+          ctx.beginPath();
+          ctx.arc(i, 0, 5, -0.8, 0.8);
+          ctx.stroke();
+        }
+        circle(-12, -3, 5);
+        ctx.fillStyle = '#fff';
+        ctx.fill();
+        circle(-13, -3, 2.5);
+        ctx.fillStyle = '#1b263b';
+        ctx.fill();
+        break;
+      }
+      case 2: { // Striped Toothbrush
+        ctx.save();
+        ctx.rotate(-0.45);
+        rRect(-26, 0, 52, 7, 3.5);
+        ctx.fillStyle = '#20c997';
+        ctx.fill();
+        rRect(-18, 2, 22, 3, 1.5);
+        ctx.fillStyle = '#b2f2bb';
+        ctx.fill();
+        rRect(8, -10, 16, 10, 2);
+        ctx.fillStyle = '#ffffff';
+        ctx.fill();
+        ctx.strokeStyle = '#dee2e6';
+        ctx.lineWidth = 1.6;
+        for (let bx = 11; bx <= 21; bx += 3.3) {
+          ctx.beginPath();
+          ctx.moveTo(bx, -9);
+          ctx.lineTo(bx, 0);
+          ctx.stroke();
+        }
+        ctx.fillStyle = '#ff6b8b';
+        ctx.beginPath();
+        ctx.moveTo(8, -10);
+        ctx.quadraticCurveTo(15, -18, 23, -11);
+        ctx.quadraticCurveTo(26, -9, 22, -8);
+        ctx.lineTo(9, -8);
+        ctx.closePath();
+        ctx.fill();
+        ctx.restore();
+        break;
+      }
+      case 3: { // Polka-dot Bouncy Ball
+        circle(0, 0, 21);
+        ctx.fillStyle = '#ff922b';
+        ctx.fill();
+        const dots = [[-8, -7, 4.5, '#fff066'], [8, -5, 4, '#51cf66'], [-6, 8, 4.5, '#4dabf7'], [7, 8, 4.2, '#ff6b8b'], [0, -1, 3.5, '#ffffff']];
+        for (const [dx, dy, dr, dc] of dots) {
+          circle(dx, dy, dr);
+          ctx.fillStyle = dc;
+          ctx.fill();
+        }
+        ellipsePath(-7, -11, 6, 3, -0.5);
+        ctx.fillStyle = 'rgba(255,255,255,0.5)';
+        ctx.fill();
+        break;
+      }
+      case 4: { // Rubber Duck
+        ellipsePath(2, 7, 19, 13);
+        ctx.fillStyle = '#ffd43b';
+        ctx.fill();
+        ctx.beginPath();
+        ctx.moveTo(17, 1);
+        ctx.lineTo(24, -6);
+        ctx.lineTo(20, 9);
+        ctx.closePath();
+        ctx.fill();
+        circle(-8, -8, 11);
+        ctx.fillStyle = '#ffd43b';
+        ctx.fill();
+        ellipsePath(-20, -6, 6, 3.6, 0.1);
+        ctx.fillStyle = '#ff7b00';
+        ctx.fill();
+        ellipsePath(3, 8, 9, 5.5, -0.2);
+        ctx.fillStyle = '#fab005';
+        ctx.fill();
+        circle(-11, -10, 2.5);
+        ctx.fillStyle = '#212529';
+        ctx.fill();
+        circle(-11.8, -11, 0.9);
+        ctx.fillStyle = '#fff';
+        ctx.fill();
+        break;
+      }
+      case 5: { // Mini Wind-up Robot
+        ctx.strokeStyle = '#495057';
+        ctx.lineWidth = 3;
+        ctx.beginPath();
+        ctx.moveTo(0, -14);
+        ctx.lineTo(0, -23);
+        ctx.stroke();
+        circle(0, -24, 4);
+        ctx.fillStyle = '#ff5c77';
+        ctx.fill();
+        rRect(-18, -14, 36, 26, 7);
+        ctx.fillStyle = '#4dabf7';
+        ctx.fill();
+        rRect(-23, -6, 5, 11, 2.5);
+        ctx.fillStyle = '#ffd43b';
+        ctx.fill();
+        rRect(18, -6, 5, 11, 2.5);
+        ctx.fill();
+        rRect(-13, -9, 26, 10, 4);
+        ctx.fillStyle = '#e7f5ff';
+        ctx.fill();
+        circle(-6, -4, 3);
+        ctx.fillStyle = '#1c7ed6';
+        ctx.fill();
+        circle(6, -4, 3);
+        ctx.fill();
+        rRect(-9, 5, 18, 4, 2);
+        ctx.fillStyle = '#fff066';
+        ctx.fill();
+        break;
+      }
+      case 6: { // Funky Star Sunglasses
+        ctx.strokeStyle = '#c2255c';
+        ctx.lineWidth = 3.5;
+        ctx.beginPath();
+        ctx.moveTo(-6, -2);
+        ctx.quadraticCurveTo(0, -6, 6, -2);
+        ctx.stroke();
+        for (const sx of [-14, 14]) {
+          drawStar(sx, 0, 5, 14, 6.5);
+          ctx.fillStyle = '#f06595';
+          ctx.fill();
+          drawStar(sx, 0, 5, 9.5, 4.4);
+          ctx.fillStyle = '#ffe066';
+          ctx.fill();
+        }
+        break;
+      }
+      case 7: { // Mini Toy Car
+        rRect(-23, -1, 46, 14, 6);
+        ctx.fillStyle = '#40c057';
+        ctx.fill();
+        ctx.beginPath();
+        ctx.moveTo(-14, -1);
+        ctx.quadraticCurveTo(-10, -15, 0, -15);
+        ctx.quadraticCurveTo(11, -15, 15, -1);
+        ctx.closePath();
+        ctx.fillStyle = '#51cf66';
+        ctx.fill();
+        ctx.beginPath();
+        ctx.moveTo(-10, -2);
+        ctx.quadraticCurveTo(-7, -11, 0, -11);
+        ctx.quadraticCurveTo(7, -11, 10, -2);
+        ctx.closePath();
+        ctx.fillStyle = '#d0ebff';
+        ctx.fill();
+        circle(-21, 5, 3);
+        ctx.fillStyle = '#ffe066';
+        ctx.fill();
+        for (const wx of [-12, 12]) {
+          circle(wx, 13, 7);
+          ctx.fillStyle = '#343a40';
+          ctx.fill();
+          circle(wx, 13, 3.2);
+          ctx.fillStyle = '#f8f9fa';
+          ctx.fill();
+        }
+        break;
+      }
+      case 8: { // Striped Cozy Sock
+        ctx.save();
+        ctx.rotate(0.15);
+        ctx.fillStyle = '#845ef7';
+        ctx.beginPath();
+        ctx.moveTo(-8, -21);
+        ctx.lineTo(8, -21);
+        ctx.lineTo(8, 3);
+        ctx.quadraticCurveTo(8, 13, 19, 13);
+        ctx.arc(19, 18, 6, -Math.PI / 2, Math.PI / 2);
+        ctx.lineTo(-2, 24);
+        ctx.quadraticCurveTo(-10, 24, -10, 12);
+        ctx.closePath();
+        ctx.fill();
+        ctx.fillStyle = '#ffd43b';
+        rRect(-8, -15, 16, 4.5, 1);
+        ctx.fill();
+        rRect(-8, -6, 16, 4.5, 1);
+        ctx.fill();
+        circle(-5, 14, 5.5);
+        ctx.fillStyle = '#ff8787';
+        ctx.fill();
+        ctx.restore();
+        break;
+      }
+      case 9: { // Golden Toy Trumpet
+        ctx.save();
+        ctx.rotate(-0.3);
+        ctx.fillStyle = '#fab005';
+        rRect(-24, -3.5, 32, 7, 3);
+        ctx.fill();
+        ctx.beginPath();
+        ctx.moveTo(6, -3.5);
+        ctx.quadraticCurveTo(18, -5, 24, -14);
+        ctx.lineTo(24, 14);
+        ctx.quadraticCurveTo(18, 5, 6, 3.5);
+        ctx.closePath();
+        ctx.fillStyle = '#ffd43b';
+        ctx.fill();
+        ellipsePath(24, 0, 4, 14);
+        ctx.fillStyle = '#f08c00';
+        ctx.fill();
+        ctx.fillStyle = '#fff';
+        for (const vx of [-8, -2, 4]) {
+          rRect(vx, -11, 3.5, 8, 1.5);
+          ctx.fill();
+        }
+        rRect(-27, -5.5, 5, 11, 2.5);
+        ctx.fillStyle = '#ff6b6b';
+        ctx.fill();
+        ctx.restore();
+        break;
+      }
+      case 10: { // Colorful Toy Building Block
+        rRect(-17, -9, 34, 27, 5);
+        ctx.fillStyle = '#ff922b';
+        ctx.fill();
+        ctx.beginPath();
+        ctx.moveTo(-20, -8);
+        ctx.lineTo(0, -24);
+        ctx.lineTo(20, -8);
+        ctx.closePath();
+        ctx.fillStyle = '#fa5252';
+        ctx.fill();
+        drawStar(0, 4, 5, 9, 4.5);
+        ctx.fillStyle = '#fff3bf';
+        ctx.fill();
+        break;
+      }
+      case 11: { // Smiling Toy Frog
+        ellipsePath(0, 4, 20, 14);
+        ctx.fillStyle = '#51cf66';
+        ctx.fill();
+        for (const ex of [-10, 10]) {
+          circle(ex, -10, 8);
+          ctx.fillStyle = '#51cf66';
+          ctx.fill();
+          circle(ex, -10, 5.2);
+          ctx.fillStyle = '#fff';
+          ctx.fill();
+          circle(ex, -10, 2.6);
+          ctx.fillStyle = '#212529';
+          ctx.fill();
+        }
+        ellipsePath(0, 7, 12, 7);
+        ctx.fillStyle = '#b2f2bb';
+        ctx.fill();
+        circle(-11, 3, 3);
+        ctx.fillStyle = '#ff8787';
+        ctx.fill();
+        circle(11, 3, 3);
+        ctx.fill();
+        ctx.strokeStyle = '#2b8a3e';
+        ctx.lineWidth = 2.4;
+        ctx.beginPath();
+        ctx.arc(0, 3, 8, 0.2, Math.PI - 0.2);
+        ctx.stroke();
+        break;
+      }
+    }
+    ctx.restore();
+  }
+
+  // ---------------- 16 Completely Unique Cream Decorations (飾りの実・花 16種類すべて別絵！) ----------------
+  const GARNISH_SLOTS_DEF = [
+    'strawberry',  // 1. いちご
+    'blueberry',   // 2. ブルーベリー
+    'raspberry',   // 3. ラズベリー
+    'cherry',      // 4. さくらんぼ
+    'kiwi',        // 5. キウイスライス
+    'orange',      // 6. オレンジスライス
+    'grape',       // 7. マスカットぶどう
+    'peach',       // 8. ももカット
+    'daisy',       // 9. 白いデイジー花
+    'rose',        // 10. ピンクのバラ花
+    'pansy',       // 11. 紫と黄色のパンジー花
+    'sakura',      // 12. さくらの花
+    'mint',        // 13. ミントの葉
+    'starchoco',   // 14. 星チョコ
+    'heartcandy',  // 15. ハートシュガー
+    'macaron'      // 16. ミニマカロン
+  ]; // 全16個、重複ゼロですべて異なる絵！
+
+  function drawGarnish(kind, x, y, s = 1, rot = 0) {
+    ctx.save();
+    ctx.translate(x, y);
+    ctx.rotate(rot);
+    ctx.scale(s, s);
+
+    switch (kind) {
+      case 'strawberry': {
+        ctx.fillStyle = '#ff3b5c';
+        ctx.beginPath();
+        ctx.moveTo(0, 14);
+        ctx.bezierCurveTo(-15, 6, -14, -10, 0, -9);
+        ctx.bezierCurveTo(14, -10, 15, 6, 0, 14);
+        ctx.closePath();
+        ctx.fill();
+        ctx.fillStyle = '#ffe066';
+        for (const [sx, sy] of [[-5, -2], [5, -2], [0, 3], [-4, 7], [4, 7]]) {
+          circle(sx, sy, 1.2);
+          ctx.fill();
+        }
+        ctx.fillStyle = '#37b24d';
+        drawStar(0, -10, 5, 8, 3.5);
+        ctx.fill();
+        break;
+      }
+      case 'blueberry': {
+        circle(-4, 3, 8.5);
+        ctx.fillStyle = '#364fc7';
+        ctx.fill();
+        circle(6, 1, 9.5);
+        ctx.fillStyle = '#4c6ef5';
+        ctx.fill();
+        circle(4, -2, 3);
+        ctx.fillStyle = 'rgba(255,255,255,0.4)';
+        ctx.fill();
+        drawStar(7, -5, 5, 4, 1.8);
+        ctx.fillStyle = '#1e3a8a';
+        ctx.fill();
+        break;
+      }
+      case 'raspberry': {
+        ctx.fillStyle = '#d6336c';
+        const pts = [[-5, -5], [0, -7], [5, -5], [-7, 0], [0, -1], [7, 0], [-5, 6], [0, 7], [5, 6]];
+        for (const [px, py] of pts) {
+          circle(px, py, 4.4);
+          ctx.fill();
+        }
+        ctx.fillStyle = '#ffdeeb';
+        for (const [px, py] of [[-5, -6], [0, -2], [4, 5]]) {
+          circle(px, py, 1.1);
+          ctx.fill();
+        }
+        break;
+      }
+      case 'cherry': {
+        ctx.strokeStyle = '#37b24d';
+        ctx.lineWidth = 2.2;
+        ctx.beginPath();
+        ctx.moveTo(-7, 4);
+        ctx.quadraticCurveTo(-2, -13, 2, -14);
+        ctx.quadraticCurveTo(6, -8, 7, 4);
+        ctx.stroke();
+        ellipsePath(7, -12, 5.5, 2.6, 0.4);
+        ctx.fillStyle = '#40c057';
+        ctx.fill();
+        for (const cx of [-7, 7]) {
+          circle(cx, 6, 7.2);
+          ctx.fillStyle = '#e03131';
+          ctx.fill();
+          circle(cx - 2, 4, 2);
+          ctx.fillStyle = 'rgba(255,255,255,0.65)';
+          ctx.fill();
+        }
+        break;
+      }
+      case 'kiwi': {
+        circle(0, 0, 13.5);
+        ctx.fillStyle = '#74b816';
+        ctx.fill();
+        circle(0, 0, 11.5);
+        ctx.fillStyle = '#94d82d';
+        ctx.fill();
+        ellipsePath(0, 0, 5.5, 4);
+        ctx.fillStyle = '#f4fce3';
+        ctx.fill();
+        ctx.fillStyle = '#212529';
+        for (let i = 0; i < 8; i++) {
+          const a = (i * Math.PI) / 4;
+          circle(Math.cos(a) * 7.8, Math.sin(a) * 7.2, 1.1);
+          ctx.fill();
+        }
+        break;
+      }
+      case 'orange': {
+        ctx.fillStyle = '#ff922b';
+        ctx.beginPath();
+        ctx.arc(0, -3, 14.5, 0, Math.PI);
+        ctx.closePath();
+        ctx.fill();
+        ctx.fillStyle = '#ffd43b';
+        ctx.beginPath();
+        ctx.arc(0, -3, 11.5, 0, Math.PI);
+        ctx.closePath();
+        ctx.fill();
+        ctx.strokeStyle = '#fff9db';
+        ctx.lineWidth = 1.6;
+        for (const a of [0.25, 0.5, 0.75]) {
+          ctx.beginPath();
+          ctx.moveTo(0, -3);
+          ctx.lineTo(Math.cos(Math.PI * a) * 11, -3 + Math.sin(Math.PI * a) * 11);
+          ctx.stroke();
+        }
+        ctx.beginPath();
+        ctx.moveTo(-14, -3);
+        ctx.lineTo(14, -3);
+        ctx.stroke();
+        break;
+      }
+      case 'grape': {
+        ctx.strokeStyle = '#5c940d';
+        ctx.lineWidth = 2.2;
+        ctx.beginPath();
+        ctx.moveTo(0, -8); ctx.lineTo(2, -14);
+        ctx.stroke();
+        const gPts = [[-6, -5], [0, -6], [6, -5], [-4, 1], [3, 1], [0, 7]];
+        for (const [gx, gy] of gPts) {
+          circle(gx, gy, 5.2);
+          ctx.fillStyle = '#a9e34b';
+          ctx.fill();
+          circle(gx - 1.5, gy - 1.5, 1.5);
+          ctx.fillStyle = 'rgba(255,255,255,0.65)';
+          ctx.fill();
+        }
+        break;
+      }
+      case 'peach': {
+        ellipsePath(-3, 1, 11, 8, -0.35);
+        ctx.fillStyle = '#ffa8a8';
+        ctx.fill();
+        ellipsePath(3, 2, 11, 7.5, 0.25);
+        ctx.fillStyle = '#ffe3e3';
+        ctx.fill();
+        ellipsePath(3, 3, 8, 4.5, 0.25);
+        ctx.fillStyle = '#fff5f5';
+        ctx.fill();
+        break;
+      }
+      case 'daisy': {
+        ctx.fillStyle = '#ffffff';
+        for (let i = 0; i < 8; i++) {
+          const a = (i * Math.PI) / 4;
+          ellipsePath(Math.cos(a) * 8, Math.sin(a) * 8, 5.5, 3.4, a);
+          ctx.fill();
+        }
+        circle(0, 0, 5.4);
+        ctx.fillStyle = '#fcc419';
+        ctx.fill();
+        break;
+      }
+      case 'rose': {
+        ellipsePath(-9, 6, 5.5, 3, -0.4);
+        ctx.fillStyle = '#51cf66';
+        ctx.fill();
+        ellipsePath(9, 6, 5.5, 3, 0.4);
+        ctx.fill();
+        circle(0, 0, 11.5);
+        ctx.fillStyle = '#ff6b8b';
+        ctx.fill();
+        circle(0, -1, 7.8);
+        ctx.fillStyle = '#ffa6c1';
+        ctx.fill();
+        ctx.strokeStyle = '#d6336c';
+        ctx.lineWidth = 1.8;
+        ctx.beginPath();
+        ctx.arc(0, 0, 4.5, 0, Math.PI * 1.65);
+        ctx.stroke();
+        break;
+      }
+      case 'pansy': {
+        circle(-6, -5, 7.5);
+        ctx.fillStyle = '#7950f2';
+        ctx.fill();
+        circle(6, -5, 7.5);
+        ctx.fill();
+        circle(-6, 4, 6.8);
+        ctx.fillStyle = '#9775fa';
+        ctx.fill();
+        circle(6, 4, 6.8);
+        ctx.fill();
+        circle(0, 7, 7.5);
+        ctx.fillStyle = '#ffd43b';
+        ctx.fill();
+        circle(0, 1, 3.6);
+        ctx.fillStyle = '#fff9db';
+        ctx.fill();
+        break;
+      }
+      case 'sakura': {
+        ctx.fillStyle = '#ffc9de';
+        for (let i = 0; i < 5; i++) {
+          const a = -Math.PI / 2 + (i * Math.PI * 2) / 5;
+          ctx.save();
+          ctx.rotate(a);
+          ellipsePath(0, -8, 5, 7.5);
+          ctx.fill();
+          ctx.restore();
+        }
+        circle(0, 0, 3.6);
+        ctx.fillStyle = '#f06595';
+        ctx.fill();
+        break;
+      }
+      case 'mint': {
+        ctx.fillStyle = '#2f9e44';
+        ellipsePath(-6, 2, 9.5, 5.2, -0.5);
+        ctx.fill();
+        ctx.fillStyle = '#40c057';
+        ellipsePath(6, -1, 9.5, 5.2, 0.5);
+        ctx.fill();
+        ctx.strokeStyle = '#b2f2bb';
+        ctx.lineWidth = 1.3;
+        ctx.beginPath();
+        ctx.moveTo(-11, 5); ctx.lineTo(-1, -1);
+        ctx.moveTo(1, 2); ctx.lineTo(11, -4);
+        ctx.stroke();
+        break;
+      }
+      case 'starchoco': {
+        drawStar(0, 0, 5, 13.5, 6.4);
+        ctx.fillStyle = '#5c3317';
+        ctx.fill();
+        drawStar(0, 0, 5, 7.5, 3.6);
+        ctx.fillStyle = '#ffd43b';
+        ctx.fill();
+        break;
+      }
+      case 'heartcandy': {
+        drawHeart(0, 1, 16);
+        ctx.fillStyle = '#ff4d6d';
+        ctx.fill();
+        drawHeart(-2, -1, 8);
+        ctx.fillStyle = '#ffb3c6';
+        ctx.fill();
+        circle(-4, -3, 2.2);
+        ctx.fillStyle = '#ffffff';
+        ctx.fill();
+        break;
+      }
+      case 'macaron': {
+        ellipsePath(0, 5, 13, 5.5);
+        ctx.fillStyle = '#63e6be';
+        ctx.fill();
+        rRect(-12, -1, 24, 5, 2.5);
+        ctx.fillStyle = '#fff5f7';
+        ctx.fill();
+        ellipsePath(0, -4, 13, 6.2);
+        ctx.fillStyle = '#96f2d7';
+        ctx.fill();
+        ellipsePath(-4, -6, 4.5, 1.8, -0.2);
+        ctx.fillStyle = 'rgba(255,255,255,0.6)';
+        ctx.fill();
+        break;
+      }
+    }
+    ctx.restore();
+  }
+
+  // ---------------- Stage Configurations: (a) 朝, (b) 昼, (c) 夕方 ----------------
+  const STAGES = [
+    { // (a) Morning: 1 tier, Patissier watches more frequently!
+      id: 0,
+      tiers: 1,
+      holeRadius: 34,
+      maxHoles: 4,
+      watchDur: [2.2, 2.8],
+      awayDur: [3.6, 4.4],
+      walkSpeed: 115,
+      skyTop: '#8ce0ff',
+      skyBot: '#dff7ff',
+      roomTint: 'rgba(255, 250, 240, 0)'
+    },
+    { // (b) Noon: 2 tiers, busy Patissier looks away much longer!
+      id: 1,
+      tiers: 2,
+      holeRadius: 35,
+      maxHoles: 6,
+      watchDur: [1.4, 1.8],
+      awayDur: [5.8, 7.0],
+      walkSpeed: 225,
+      skyTop: '#4dabf7',
+      skyBot: '#fff9db',
+      roomTint: 'rgba(255, 235, 180, 0.06)'
+    },
+    { // (c) Evening: Grand 3-Tier Cake, BIG bite holes!
+      id: 2,
+      tiers: 3,
+      holeRadius: 46,
+      maxHoles: 9,
+      watchDur: [1.6, 2.1],
+      awayDur: [5.2, 6.2],
+      walkSpeed: 155,
+      skyTop: '#5f3dc4',
+      skyBot: '#ff922b',
+      roomTint: 'rgba(255, 145, 70, 0.12)'
+    }
+  ];
+
+  // ---------------- 6 Party Guests (客 6人) ----------------
+  const GUEST_DEFS = [
+    { skin: '#ffd8be', hair: '#adb5bd', shirt: '#3b5bdb', hat: 'tophat', acc: 'mustache' },
+    { skin: '#ffe3cc', hair: '#f08c00', shirt: '#f06595', hat: 'ribbon', acc: 'freckles' },
+    { skin: '#e8b490', hair: '#2b2d42', shirt: '#20c997', hat: 'party', acc: 'none' },
+    { skin: '#ffd8be', hair: '#845ef7', shirt: '#fcc419', hat: 'none', acc: 'pearls' },
+    { skin: '#f3c6a5', hair: '#5c3c24', shirt: '#fa5252', hat: 'beret', acc: 'glasses' },
+    { skin: '#ffe8d6', hair: '#343a40', shirt: '#4dabf7', hat: 'buns', acc: 'bowtie' }
+  ];
+
+  // ---------------- Global Persistent Game State ----------------
+  const state = {
+    mode: 'title', // 'title' | 'bakery' | 'delivering' | 'party'
+    time: 0,
+    idleTime: 0,
+    stageIdx: 0,
+
+    // Persistent Collections (溜まるもの 2種以上)
+    biteMarksTotal: 0,       // (1) かじった回数の歯形の絵
+    crownsEarned: [],        // (2a) バレずに済んだケーキの小さな冠コレクション ({ tiers, jewel })
+    bustedToysHistory: [],   // (2b) バレた時に出てきた変な物の絵
+
+    // Current Cake & Tier Growth Animation (夕方に3段に大きくなる演出)
+    tiersGeom: [],
+    biteGuideSpots: [],      // 上面・側面のかじれる薄い丸印
+    tierIntroAnim: 1,        // 0 -> 1 sequential stacking bounce!
+    tierSparklePlayed: 0,
+    holes: [],               // { x, y, r, tierIdx, onTop, toyId, toyRot, creamBlobs: [], garnishes: [], protrusion: 1 }
+    cakeGarnishes: [],
+    platterSlots: [],        // 16 distinct garnish slots
+
+    // Tools & Interaction
+    pipingEquipped: false,
+    selectedToyId: null,
+    selectedGarnishSlot: null,
+    drag: null,
+    sneakyHand: { active: false, x: 630, y: 540, timer: 0 },
+
+    // Patissier AI with clear Side-Profile & Gaze Direction
+    chef: {
+      x: 880,
+      targetX: 1050,
+      state: 'away', // 'away' | 'warn' | 'watch' | 'giggle'
+      timer: 3.4,
+      facing: 0,     // 0 = side profile looking away from cake, 1 = turned front looking down at cake
+      sideDir: 1,    // -1 = facing left (oven), +1 = facing right (stove/pot)
+      bob: 0
+    },
+
+    // Delivery & Party Scene State
+    cartX: 630,
+    partyTimer: 0,
+    guests: [],
+    partyJudgeOrder: [],
+    partyOrderPos: 0,
+    partyNextTick: 0,
+    partySpotlightGuest: -1,
+    partyFinished: false,
+    partyCrownPop: 0,
+    partyAnyBusted: false,
+
+    // Ambient World Particles (放置でも30秒以上動き続ける)
+    steam: [],
+    particles: [],
+    flyingBadges: [],
+    clouds: [
+      { x: 110, y: 140, s: 0.9, v: 9 },
+      { x: 260, y: 185, s: 0.65, v: 6.5 },
+      { x: 350, y: 125, s: 0.78, v: 11 }
+    ]
+  };
+
+  function buildPlatterSlots() {
+    state.platterSlots = [];
+    for (let i = 0; i < 16; i++) {
+      const col = i % 3;
+      const row = Math.floor(i / 3);
+      const isLastSingle = i === 15;
+      state.platterSlots.push({
+        idx: i,
+        kind: GARNISH_SLOTS_DEF[i],
+        x: isLastSingle ? 156 : (82 + col * 74),
+        y: 416 + row * 54,
+        present: true,
+        respawn: 0,
+        pop: 1
+      });
+    }
+  }
+
+  function buildCakeGeometry(stageIdx) {
+    const st = STAGES[stageIdx];
+    const tiers = [];
+    const baseY = 696;
+    if (st.tiers === 1) {
+      // (a) Morning: 1-tier cake with angled top ellipse clearly visible
+      tiers.push({ cx: 625, y: baseY - 148, w: 386, h: 148, topRy: 38 });
+    } else if (st.tiers === 2) {
+      // (b) Noon: 2-tier cake
+      tiers.push({ cx: 625, y: baseY - 126, w: 418, h: 126, topRy: 34 });
+      tiers.push({ cx: 625, y: baseY - 234, w: 284, h: 112, topRy: 29 });
+    } else {
+      // (c) Evening: Grand 3-Tier Tower Cake!
+      tiers.push({ cx: 625, y: baseY - 116, w: 462, h: 116, topRy: 32 });
+      tiers.push({ cx: 625, y: baseY - 216, w: 340, h: 104, topRy: 27 });
+      tiers.push({ cx: 625, y: baseY - 306, w: 226, h: 94, topRy: 24 });
+    }
+    state.tiersGeom = tiers;
+
+    // Build Bite Guide Circles (ケーキの上面と側面のかじれる薄い丸印)
+    const spots = [];
+    if (st.tiers === 1) {
+      const t0 = tiers[0];
+      // Top surface spots
+      spots.push({ x: t0.cx - 102, y: t0.y + 2, tierIdx: 0, onTop: true, r: 28 });
+      spots.push({ x: t0.cx,       y: t0.y - 6, tierIdx: 0, onTop: true, r: 28 });
+      spots.push({ x: t0.cx + 102, y: t0.y + 2, tierIdx: 0, onTop: true, r: 28 });
+      // Side surface spots
+      spots.push({ x: t0.cx - 120, y: t0.y + 84, tierIdx: 0, onTop: false, r: 30 });
+      spots.push({ x: t0.cx,       y: t0.y + 92, tierIdx: 0, onTop: false, r: 30 });
+      spots.push({ x: t0.cx + 120, y: t0.y + 84, tierIdx: 0, onTop: false, r: 30 });
+    } else if (st.tiers === 2) {
+      const t0 = tiers[0], t1 = tiers[1];
+      // Top tier top surface
+      spots.push({ x: t1.cx - 64, y: t1.y, tierIdx: 1, onTop: true, r: 25 });
+      spots.push({ x: t1.cx + 64, y: t1.y, tierIdx: 1, onTop: true, r: 25 });
+      // Top tier side
+      spots.push({ x: t1.cx - 72, y: t1.y + 64, tierIdx: 1, onTop: false, r: 27 });
+      spots.push({ x: t1.cx + 72, y: t1.y + 64, tierIdx: 1, onTop: false, r: 27 });
+      // Bottom tier ledge & side
+      spots.push({ x: t0.cx - 168, y: t0.y + 6, tierIdx: 0, onTop: true, r: 24 });
+      spots.push({ x: t0.cx + 168, y: t0.y + 6, tierIdx: 0, onTop: true, r: 24 });
+      spots.push({ x: t0.cx - 124, y: t0.y + 72, tierIdx: 0, onTop: false, r: 29 });
+      spots.push({ x: t0.cx,       y: t0.y + 78, tierIdx: 0, onTop: false, r: 29 });
+      spots.push({ x: t0.cx + 124, y: t0.y + 72, tierIdx: 0, onTop: false, r: 29 });
+    } else {
+      const t0 = tiers[0], t1 = tiers[1], t2 = tiers[2];
+      // Tier 3 (top) top & side
+      spots.push({ x: t2.cx - 48, y: t2.y, tierIdx: 2, onTop: true, r: 26 });
+      spots.push({ x: t2.cx + 48, y: t2.y, tierIdx: 2, onTop: true, r: 26 });
+      spots.push({ x: t2.cx,      y: t2.y + 54, tierIdx: 2, onTop: false, r: 30 });
+      // Tier 2 side & ledge
+      spots.push({ x: t1.cx - 95, y: t1.y + 58, tierIdx: 1, onTop: false, r: 33 });
+      spots.push({ x: t1.cx + 95, y: t1.y + 58, tierIdx: 1, onTop: false, r: 33 });
+      // Tier 1 ledge & huge bottom side
+      spots.push({ x: t0.cx - 188, y: t0.y + 6, tierIdx: 0, onTop: true, r: 26 });
+      spots.push({ x: t0.cx + 188, y: t0.y + 6, tierIdx: 0, onTop: true, r: 26 });
+      spots.push({ x: t0.cx - 138, y: t0.y + 66, tierIdx: 0, onTop: false, r: 35 });
+      spots.push({ x: t0.cx,       y: t0.y + 70, tierIdx: 0, onTop: false, r: 36 });
+      spots.push({ x: t0.cx + 138, y: t0.y + 66, tierIdx: 0, onTop: false, r: 35 });
+    }
+    state.biteGuideSpots = spots;
+  }
+
+  function randRange(a, b) {
+    return a + Math.random() * (b - a);
+  }
+
+  function setupBakeryRound(stageIdx) {
+    state.stageIdx = stageIdx % STAGES.length;
+    const st = STAGES[state.stageIdx];
+    state.mode = 'bakery';
+    state.holes = [];
+    state.cakeGarnishes = [];
+    state.pipingEquipped = false;
+    state.selectedToyId = null;
+    state.selectedGarnishSlot = null;
+    state.drag = null;
+    buildCakeGeometry(state.stageIdx);
+    buildPlatterSlots();
+
+    // Sequential cake tier stacking entrance (especially dramatic on 3-tier Evening!)
+    state.tierIntroAnim = st.tiers > 1 ? 0 : 0.7;
+    state.tierSparklePlayed = 0;
+
+    // Start Patissier clearly turned away in side profile at right stove
+    state.chef.x = 920;
+    state.chef.targetX = 1055;
+    state.chef.sideDir = 1;
+    state.chef.state = 'away';
+    state.chef.facing = 0;
+    state.chef.timer = randRange(st.awayDur[0], st.awayDur[1]);
+  }
+
+  buildCakeGeometry(0);
+  buildPlatterSlots();
+
+  // ---------------- Chain & Protrusion Computations ----------------
+  function calcHoleProtrusion(hole) {
+    if (hole.toyId === null) return 0;
+    const stageFactor = state.stageIdx === 2 ? 0.175 : 0.22;
+    const creamCover = hole.creamBlobs.length * stageFactor;
+    const garnishCover = hole.garnishes.length * 0.14;
+    return Math.max(0, Math.min(1, 1 - creamCover - garnishCover));
+  }
+
+  function updateAllProtrusions() {
+    for (const h of state.holes) {
+      h.protrusion = calcHoleProtrusion(h);
+    }
+  }
+
+  function getOverallProtrusion() {
+    const stuffed = state.holes.filter(h => h.toyId !== null);
+    if (stuffed.length === 0) return 0;
+    let maxP = 0;
+    let sumP = 0;
+    for (const h of stuffed) {
+      maxP = Math.max(maxP, h.protrusion);
+      sumP += h.protrusion;
+    }
+    return maxP * 0.65 + (sumP / stuffed.length) * 0.35;
+  }
+
+  function protrusionColor(p) {
+    if (p > 0.54) return '#ff4d6d'; // Coral-Red: clearly sticking out!
+    if (p > 0.22) return '#ffa928'; // Amber-Yellow: suspicious bulge!
+    return '#2fd482';               // Mint-Green: smoothly hidden!
+  }
+
+  function getActiveChainStep() {
+    // 0: Bite, 1: Hole opened, 2: Stuff toy, 3: Cream hide, 4: Cart transport, 5: Guest eats
+    if (state.mode === 'delivering') return 4;
+    if (state.mode === 'party') return 5;
+    if (state.holes.length === 0) return 0;
+    const emptyHole = state.holes.some(h => h.toyId === null);
+    const stuffedHoles = state.holes.filter(h => h.toyId !== null);
+    if (stuffedHoles.length === 0 || emptyHole) return 2;
+    const anyCreamed = stuffedHoles.some(h => h.creamBlobs.length > 0);
+    if (!anyCreamed) return 3;
+    const highProtrusion = stuffedHoles.some(h => h.protrusion > 0.24);
+    return highProtrusion ? 3 : 4;
+  }
+
+  // Ensure normal play reaches the Party Tasting scene naturally!
+  // Ready as soon as at least 1 hole has a toy stuffed inside (even if hidden hastily or thoroughly!)
+  function canServeCake() {
+    if (state.mode !== 'bakery') return false;
+    return state.holes.some(h => h.toyId !== null);
+  }
+
+  // ---------------- Particles & Visual Effects ----------------
+  function spawnBurst(x, y, colors, count = 14, speed = 180) {
+    for (let i = 0; i < count; i++) {
+      const a = Math.random() * Math.PI * 2;
+      const sp = (0.35 + Math.random() * 0.75) * speed;
+      state.particles.push({
+        x, y,
+        vx: Math.cos(a) * sp,
+        vy: Math.sin(a) * sp - 50,
+        r: 3.5 + Math.random() * 5,
+        color: colors[i % colors.length],
+        life: 0.55 + Math.random() * 0.35,
+        maxLife: 0.9,
+        star: i % 3 === 0
+      });
+    }
+  }
+
+  function triggerChefCaught(px, py) {
+    SFX.oopsGiggle();
+    state.chef.state = 'giggle';
+    state.chef.timer = 1.25;
+    state.sneakyHand.active = true;
+    state.sneakyHand.x = px;
+    state.sneakyHand.y = py;
+    state.sneakyHand.timer = 0.8;
+    spawnBurst(px, py, ['#ffe066', '#ff8787', '#ffffff'], 10, 140);
+  }
+
+  function isChefWatching() {
+    return state.chef.state === 'watch' || state.chef.state === 'giggle';
+  }
+
+  // ---------------- Cake Hit Testing (Includes Top Ellipse & Side Cylinder!) ----------------
+  function findCakeSurfaceAt(x, y) {
+    for (let i = state.tiersGeom.length - 1; i >= 0; i--) {
+      const t = state.tiersGeom[i];
+      const rx = t.w * 0.48;
+      // Check Top Ellipse first
+      const dxTop = (x - t.cx) / rx;
+      const dyTop = (y - (t.y + 4)) / (t.topRy * 1.15);
+      if (dxTop * dxTop + dyTop * dyTop <= 1.0) {
+        // Make sure upper tier isn't blocking center of lower tier's top
+        if (i + 1 < state.tiersGeom.length) {
+          const upper = state.tiersGeom[i + 1];
+          if (Math.abs(x - upper.cx) < upper.w * 0.46 && y < t.y + 12) {
+            continue;
+          }
+        }
+        return { tierIdx: i, onTop: true };
+      }
+      // Check Side Cylinder
+      if (x >= t.cx - rx && x <= t.cx + rx && y >= t.y + 4 && y <= t.y + t.h - 8) {
+        return { tierIdx: i, onTop: false };
+      }
+    }
+    return null;
+  }
+
+  // ---------------- Gameplay Actions ----------------
+  function tryBiteCake(x, y) {
+    if (state.tierIntroAnim < 0.85) return false;
+    const st = STAGES[state.stageIdx];
+
+    // Snap gently toward nearest available Bite Guide Circle if tapped nearby!
+    let snappedSpot = null;
+    let bestSpotDist = 52;
+    for (const sp of state.biteGuideSpots) {
+      const occupied = state.holes.some(h => Math.hypot(h.x - sp.x, h.y - sp.y) < (h.r + sp.r) * 0.7);
+      if (!occupied) {
+        const d = Math.hypot(x - sp.x, y - sp.y);
+        if (d < bestSpotDist) {
+          bestSpotDist = d;
+          snappedSpot = sp;
+        }
+      }
+    }
+
+    const surf = snappedSpot ? { tierIdx: snappedSpot.tierIdx, onTop: snappedSpot.onTop } : findCakeSurfaceAt(x, y);
+    if (!surf) return false;
+
+    if (isChefWatching()) {
+      triggerChefCaught(x, y);
+      return true;
+    }
+
+    if (state.holes.length >= st.maxHoles) {
+      spawnBurst(x, y, ['#ffd43b', '#74c0fc'], 8, 100);
+      return true;
+    }
+
+    const t = state.tiersGeom[surf.tierIdx];
+    const hr = surf.tierIdx === 2 ? st.holeRadius * 0.85 : st.holeRadius;
+    let hx = snappedSpot ? snappedSpot.x : x;
+    let hy = snappedSpot ? snappedSpot.y : y;
+
+    if (!snappedSpot) {
+      if (surf.onTop) {
+        hx = Math.max(t.cx - t.w * 0.36, Math.min(t.cx + t.w * 0.36, hx));
+        hy = Math.max(t.y - t.topRy * 0.45, Math.min(t.y + t.topRy * 0.5, hy));
+      } else {
+        hx = Math.max(t.cx - t.w * 0.37, Math.min(t.cx + t.w * 0.37, hx));
+        hy = Math.max(t.y + hr * 0.65 + 10, Math.min(t.y + t.h - hr * 0.75 - 8, hy));
+      }
+    }
+
+    // Prevent heavy overlap with existing holes
+    for (const oh of state.holes) {
+      if (Math.hypot(hx - oh.x, hy - oh.y) < (hr + oh.r) * 0.68) {
+        return false;
+      }
+    }
+
+    state.holes.push({
+      x: hx,
+      y: hy,
+      r: hr,
+      tierIdx: surf.tierIdx,
+      onTop: surf.onTop,
+      toyId: null,
+      toyRot: (Math.random() - 0.5) * 0.5,
+      creamBlobs: [],
+      garnishes: [],
+      protrusion: 0,
+      popAnim: 1
+    });
+
+    state.biteMarksTotal++;
+    SFX.bite();
+    spawnBurst(hx, hy, ['#f8d58c', '#fff3bf', '#ff8fab', '#e8a85a'], 18, 210);
+
+    // Flying tooth-mark badge up to the Single Slim Top Belt!
+    const beltTargetX = Math.min(358, 174 + ((state.biteMarksTotal - 1) % 10) * 19);
+    state.flyingBadges.push({
+      kind: 'tooth',
+      x: hx, y: hy,
+      tx: beltTargetX, ty: 29,
+      t: 0, dur: 0.52
+    });
+    return true;
+  }
+
+  function tryStuffToy(toyId, x, y) {
+    let best = null;
+    let bestD = 96;
+    for (const h of state.holes) {
+      if (h.toyId === null) {
+        const d = Math.hypot(x - h.x, y - h.y);
+        if (d < bestD) {
+          bestD = d;
+          best = h;
+        }
+      }
+    }
+    if (!best) return false;
+    if (isChefWatching()) {
+      triggerChefCaught(best.x, best.y);
+      return true;
+    }
+    best.toyId = toyId;
+    best.toyRot = (Math.random() - 0.5) * 0.45;
+    best.popAnim = 1;
+    updateAllProtrusions();
+    SFX.stuff();
+    spawnBurst(best.x, best.y, ['#74c0fc', '#ffd43b', '#ff8787', '#ffffff'], 15, 175);
+    return true;
+  }
+
+  let lastCreamTime = 0;
+  function tryApplyCreamAt(x, y) {
+    if (state.time - lastCreamTime < 0.085) return false;
+    let target = null;
+    let bestD = 72;
+    for (const h of state.holes) {
+      if (h.toyId !== null) {
+        const d = Math.hypot(x - h.x, y - h.y);
+        if (d < bestD) {
+          bestD = d;
+          target = h;
+        }
+      }
+    }
+    if (!target) return false;
+    if (isChefWatching()) {
+      lastCreamTime = state.time + 0.35;
+      triggerChefCaught(target.x, target.y);
+      return true;
+    }
+    if (target.creamBlobs.length >= 12) return false;
+
+    lastCreamTime = state.time;
+    const ox = Math.max(-target.r * 0.65, Math.min(target.r * 0.65, x - target.x + (Math.random() - 0.5) * 14));
+    const oy = Math.max(-target.r * 0.55, Math.min(target.r * 0.55, y - target.y + (Math.random() - 0.5) * 12));
+    target.creamBlobs.push({
+      ox, oy,
+      r: target.r * (0.47 + Math.random() * 0.16),
+      tint: target.creamBlobs.length % 4 === 3 ? '#fff0f5' : '#fffdf9'
+    });
+    updateAllProtrusions();
+    SFX.cream();
+    spawnBurst(target.x + ox, target.y + oy, ['#ffffff', '#fff0f6', '#ffd8e4'], 6, 95);
+    return true;
+  }
+
+  function tryPlaceGarnish(slotIdx, x, y) {
+    const slot = state.platterSlots[slotIdx];
+    if (!slot) return false;
+
+    let nearHole = null;
+    let bestD = 70;
+    for (const h of state.holes) {
+      if (h.toyId !== null) {
+        const d = Math.hypot(x - h.x, y - h.y);
+        if (d < bestD) {
+          bestD = d;
+          nearHole = h;
+        }
+      }
+    }
+
+    const surf = findCakeSurfaceAt(x, y);
+    if (!nearHole && !surf) return false;
+
+    if (isChefWatching()) {
+      triggerChefCaught(x, y);
+      return true;
+    }
+
+    if (nearHole) {
+      nearHole.garnishes.push({
+        kind: slot.kind,
+        ox: Math.max(-nearHole.r * 0.6, Math.min(nearHole.r * 0.6, x - nearHole.x)),
+        oy: Math.max(-nearHole.r * 0.5, Math.min(nearHole.r * 0.5, y - nearHole.y)),
+        rot: (Math.random() - 0.5) * 0.5
+      });
+      updateAllProtrusions();
+    } else {
+      state.cakeGarnishes.push({
+        kind: slot.kind,
+        x, y,
+        rot: (Math.random() - 0.5) * 0.5
+      });
+    }
+
+    slot.present = false;
+    slot.respawn = 1.6;
+    SFX.garnish(slotIdx);
+    spawnBurst(x, y, ['#ffe066', '#ff85a1', '#69db7c'], 10, 130);
+    return true;
+  }
+
+  // ---------------- Start Delivery & Party Tasting Scene (d) ----------------
+  function startDelivery() {
+    if (!canServeCake()) return;
+    state.mode = 'delivering';
+    state.pipingEquipped = false;
+    state.drag = null;
+    state.cartX = 625;
+    SFX.bellCart();
+    spawnBurst(1105, 645, ['#ffd43b', '#fff3bf', '#ff8787'], 24, 220);
+  }
+
+  function enterPartyHall() {
+    state.mode = 'party';
+    state.partyTimer = 0;
+    state.partyOrderPos = 0;
+    state.partyNextTick = 0.85;
+    state.partySpotlightGuest = -1;
+    state.partyFinished = false;
+    state.partyCrownPop = 0;
+    state.partyAnyBusted = false;
+
+    const stuffed = state.holes.filter(h => h.toyId !== null);
+    const indices = [0, 1, 2, 3, 4, 5];
+    for (let i = indices.length - 1; i > 0; i--) {
+      const j = Math.floor(Math.random() * (i + 1));
+      [indices[i], indices[j]] = [indices[j], indices[i]];
+    }
+
+    state.guests = GUEST_DEFS.map((def, idx) => ({
+      idx,
+      def,
+      x: 175 + idx * 186,
+      y: 470 + (idx === 0 || idx === 5 ? 24 : idx === 1 || idx === 4 ? 8 : 0),
+      phase: 'waiting', // 'waiting' | 'cutting' | 'chewing' | 'safe' | 'busted'
+      forkAnim: 0,
+      assignedHoles: [],
+      poppedToyId: null,
+      toyFlyY: 0,
+      toyVy: 0
+    }));
+
+    stuffed.forEach((h, i) => {
+      const gIdx = indices[i % 6];
+      state.guests[gIdx].assignedHoles.push(h);
+    });
+
+    // Prioritize guests holding hidden toys early in the tasting sequence so the suspenseful reveal ALWAYS shines!
+    const withToys = indices.filter(idx => state.guests[idx].assignedHoles.length > 0);
+    const withoutToys = indices.filter(idx => state.guests[idx].assignedHoles.length === 0);
+    state.partyJudgeOrder = [...withToys, ...withoutToys];
+  }
+
+  function judgeNextGuest() {
+    if (state.partyOrderPos >= state.partyJudgeOrder.length) {
+      state.partySpotlightGuest = -1;
+      finishPartyJudgment();
+      return;
+    }
+    const gIdx = state.partyJudgeOrder[state.partyOrderPos];
+    const g = state.guests[gIdx];
+    state.partySpotlightGuest = gIdx;
+
+    // Step 1: Fork cuts into the slice!
+    if (g.phase === 'waiting') {
+      g.phase = 'cutting';
+      g.forkAnim = 0;
+      SFX.forkCut();
+      state.partyNextTick = 0.55;
+      return;
+    }
+
+    // Step 2: Guest takes a big bite & chews with suspenseful "?" / "♡"ドキドキ!
+    if (g.phase === 'cutting') {
+      g.phase = 'chewing';
+      SFX.chew();
+      if (g.assignedHoles.length > 0) SFX.drumroll();
+      state.partyNextTick = g.assignedHoles.length > 0 ? 0.92 : 0.48;
+      return;
+    }
+
+    // Step 3: Moment of truth! Does a silly toy pop out of the cake slice?!
+    let bustedToy = null;
+    for (const h of g.assignedHoles) {
+      const p = h.protrusion;
+      const willBust = p >= 0.55 ? true : p <= 0.2 ? false : Math.random() < (p - 0.12) * 1.4;
+      if (willBust) {
+        bustedToy = h.toyId;
+        break;
+      }
+    }
+
+    if (bustedToy !== null) {
+      g.phase = 'busted';
+      g.poppedToyId = bustedToy;
+      g.toyFlyY = 0;
+      g.toyVy = -370;
+      state.partyAnyBusted = true;
+      SFX.popLaugh();
+      spawnBurst(g.x, g.y + 45, ['#ff6b6b', '#ffd43b', '#4dabf7', '#51cf66', '#f06595'], 32, 270);
+      state.flyingBadges.push({
+        kind: 'toy',
+        toyId: bustedToy,
+        x: g.x, y: g.y - 10,
+        tx: 572 + (bustedToy * 24), ty: 29,
+        t: 0, dur: 0.85,
+        onArrive: () => {
+          if (!state.bustedToysHistory.includes(bustedToy)) {
+            state.bustedToysHistory.push(bustedToy);
+          }
+        }
+      });
+      state.partyNextTick = 1.15;
+    } else {
+      g.phase = 'safe';
+      SFX.safeSparkle();
+      spawnBurst(g.x, g.y + 30, ['#ffe066', '#69db7c', '#ffffff'], 16, 160);
+      state.partyNextTick = g.assignedHoles.length > 0 ? 0.82 : 0.48;
+    }
+
+    state.partyOrderPos++;
+  }
+
+  function finishPartyJudgment() {
+    if (state.partyFinished) return;
+    state.partyFinished = true;
+
+    if (!state.partyAnyBusted) {
+      state.partyCrownPop = 1;
+      SFX.crown();
+      const crownColors = ['#ff6b8b', '#4dabf7', '#9775fa'];
+      const crownData = {
+        tiers: STAGES[state.stageIdx].tiers,
+        jewel: crownColors[state.stageIdx % 3]
+      };
+      spawnBurst(640, 260, ['#ffd43b', '#fff3bf', '#ff8787', '#74c0fc'], 42, 310);
+      state.flyingBadges.push({
+        kind: 'crown',
+        crown: crownData,
+        x: 640, y: 245,
+        tx: 406 + Math.min(7, state.crownsEarned.length) * 18, ty: 29,
+        t: 0, dur: 0.92,
+        onArrive: () => state.crownsEarned.push(crownData)
+      });
+    }
+  }
+
+  // ---------------- Pointer / Touch Input ----------------
+  function toLogical(e) {
+    const rect = canvas.getBoundingClientRect();
+    return {
+      x: ((e.clientX - rect.left) / rect.width) * W,
+      y: ((e.clientY - rect.top) / rect.height) * H
+    };
+  }
+
+  function getToyCardRect(idx) {
+    const cardW = 93;
+    const gap = 8;
+    const startX = 36;
+    return {
+      x: startX + idx * (cardW + gap),
+      y: 756,
+      w: cardW,
+      h: 124
+    };
+  }
+
+  const PIPING_RECT = { x: 968, y: 392, w: 276, h: 158 };
+  const SERVE_RECT = { x: 968, y: 566, w: 276, h: 158 };
+  const MUTE_RECT = { x: 1226, y: 8, w: 42, h: 42 };
+
+  function inRect(px, py, r) {
+    return px >= r.x && px <= r.x + r.w && py >= r.y && py <= r.y + r.h;
+  }
+
+  canvas.addEventListener('pointerdown', e => {
+    e.preventDefault();
+    ensureAudio();
+    state.idleTime = 0;
+    const p = toLogical(e);
+
+    // Sound toggle
+    if (inRect(p.x, p.y, MUTE_RECT)) {
+      muted = !muted;
+      if (!muted) SFX.garnish(2);
+      return;
+    }
+
+    // Title Screen Play Button
+    if (state.mode === 'title') {
+      if (Math.hypot(p.x - 640, p.y - 665) < 130 || (p.x > 290 && p.x < 990 && p.y > 210 && p.y < 820)) {
+        SFX.start();
+        setupBakeryRound(0);
+      }
+      return;
+    }
+
+    // Party Hall Interactions
+    if (state.mode === 'party') {
+      if (!state.partyFinished) {
+        // Gentle tap nudges next bite without skipping the visual animation
+        state.partyNextTick = Math.min(state.partyNextTick, 0.14);
+      } else {
+        // Next Round Button -> advances Morning (1-tier) -> Noon (2-tier) -> Evening (3-tier)!
+        if (Math.hypot(p.x - 640, p.y - 806) < 130 || p.y > 700) {
+          SFX.start();
+          setupBakeryRound((state.stageIdx + 1) % STAGES.length);
+        }
+      }
+      return;
+    }
+
+    if (state.mode !== 'bakery') return;
+
+    // Direct tap on top-left Morning / Noon / Evening stage sun icons (lets child jump straight to 3-tier Evening too!)
+    for (let s = 0; s < 3; s++) {
+      const sx = 28 + s * 32;
+      const sy = 29;
+      if (Math.hypot(p.x - sx, p.y - sy) < 16 && s !== state.stageIdx) {
+        SFX.garnish(s);
+        setupBakeryRound(s);
+        return;
+      }
+    }
+
+    // Serve Bell / Cart Button -> Rolls directly to Party Hall!
+    if (inRect(p.x, p.y, SERVE_RECT)) {
+      if (canServeCake()) {
+        startDelivery();
+      } else {
+        SFX.garnish(0);
+      }
+      return;
+    }
+
+    // Piping Bag Grab / Toggle
+    if (inRect(p.x, p.y, PIPING_RECT)) {
+      state.pipingEquipped = !state.pipingEquipped;
+      state.selectedToyId = null;
+      state.selectedGarnishSlot = null;
+      state.drag = { kind: 'piping', x: p.x, y: p.y, moved: false };
+      SFX.cream();
+      return;
+    }
+
+    // 12 Silly Toys Dock
+    for (let i = 0; i < 12; i++) {
+      const r = getToyCardRect(i);
+      if (inRect(p.x, p.y, r)) {
+        state.pipingEquipped = false;
+        state.selectedGarnishSlot = null;
+        state.selectedToyId = i;
+        state.drag = { kind: 'toy', toyId: i, x: p.x, y: p.y };
+        SFX.garnish(i);
+        return;
+      }
+    }
+
+    // 16 Unique Garnishes Stand
+    for (const slot of state.platterSlots) {
+      if (slot.present && Math.hypot(p.x - slot.x, p.y - slot.y) < 30) {
+        state.pipingEquipped = false;
+        state.selectedToyId = null;
+        state.selectedGarnishSlot = slot.idx;
+        state.drag = { kind: 'garnish', slotIdx: slot.idx, kindName: slot.kind, x: p.x, y: p.y };
+        SFX.garnish(slot.idx);
+        return;
+      }
+    }
+
+    // Tap-assist: If a toy was tapped first, tapping an open hole stuffs it!
+    if (state.selectedToyId !== null) {
+      if (tryStuffToy(state.selectedToyId, p.x, p.y)) {
+        state.selectedToyId = null;
+        return;
+      }
+    }
+
+    // Tap-assist: If a garnish was tapped first, tapping cake places it!
+    if (state.selectedGarnishSlot !== null) {
+      if (tryPlaceGarnish(state.selectedGarnishSlot, p.x, p.y)) {
+        state.selectedGarnishSlot = null;
+        return;
+      }
+    }
+
+    // Rubbing over a stuffed hole or when piping bag is equipped applies whipped cream!
+    const overStuffedHole = state.holes.some(h => h.toyId !== null && Math.hypot(p.x - h.x, p.y - h.y) < h.r + 16);
+    if (state.pipingEquipped || overStuffedHole) {
+      state.drag = { kind: 'rubCream', x: p.x, y: p.y };
+      tryApplyCreamAt(p.x, p.y);
+      return;
+    }
+
+    // Otherwise: Tap on cake top or side takes a BITE!
+    tryBiteCake(p.x, p.y);
+  });
+
+  canvas.addEventListener('pointermove', e => {
+    if (!state.drag) return;
+    e.preventDefault();
+    state.idleTime = 0;
+    const p = toLogical(e);
+    state.drag.x = p.x;
+    state.drag.y = p.y;
+    state.drag.moved = true;
+
+    if (state.mode === 'bakery' && (state.drag.kind === 'piping' || state.drag.kind === 'rubCream')) {
+      tryApplyCreamAt(p.x, p.y);
+    }
+  });
+
+  function endPointer(e) {
+    if (!state.drag) return;
+    const p = e.changedTouches ? toLogical(e.changedTouches[0]) : toLogical(e);
+    const d = state.drag;
+    state.drag = null;
+
+    if (state.mode !== 'bakery') return;
+
+    if (d.kind === 'toy') {
+      if (tryStuffToy(d.toyId, p.x, p.y)) {
+        state.selectedToyId = null;
+      }
+    } else if (d.kind === 'garnish') {
+      if (tryPlaceGarnish(d.slotIdx, p.x, p.y)) {
+        state.selectedGarnishSlot = null;
+      }
+    } else if (d.kind === 'piping' && d.moved) {
+      state.pipingEquipped = false;
+    }
+  }
+
+  canvas.addEventListener('pointerup', endPointer);
+  canvas.addEventListener('pointercancel', () => { state.drag = null; });
+
+  // ---------------- Update Loop (放置でも30秒以上ずっと世界が動く) ----------------
+  function update(dt) {
+    state.time += dt;
+    state.idleTime += dt;
+
+    // Tier Growth Entrance Animation (especially clear on 2-tier Noon & 3-tier Evening!)
+    if (state.mode === 'bakery' && state.tierIntroAnim < 1) {
+      state.tierIntroAnim = Math.min(1, state.tierIntroAnim + dt * (state.stageIdx === 2 ? 0.95 : 1.35));
+      const totalTiers = STAGES[state.stageIdx].tiers;
+      const curStep = Math.min(totalTiers, Math.floor(state.tierIntroAnim * totalTiers) + 1);
+      if (curStep > state.tierSparklePlayed) {
+        state.tierSparklePlayed = curStep;
+        const tg = state.tiersGeom[curStep - 1];
+        if (tg) {
+          SFX.tierStack(curStep - 1);
+          spawnBurst(tg.cx, tg.y + 10, ['#ffd43b', '#ff8fab', '#ffffff'], 16, 190);
+        }
+      }
+    }
+
+    // Ambient clouds outside window
+    for (const c of state.clouds) {
+      c.x += c.v * dt;
+      if (c.x > 450) c.x = 45;
+    }
+
+    // Continuous Oven & Pot Steam (オーブンの湯気)
+    if (Math.random() < dt * 7.5) {
+      const fromOven = Math.random() < 0.65;
+      state.steam.push({
+        x: fromOven ? 540 + (Math.random() - 0.5) * 34 : 1082 + (Math.random() - 0.5) * 20,
+        y: fromOven ? 162 : 230,
+        vx: (Math.random() - 0.5) * 14,
+        vy: -26 - Math.random() * 20,
+        r: fromOven ? 10 + Math.random() * 8 : 7 + Math.random() * 5,
+        life: 0,
+        maxLife: 2.2 + Math.random() * 1.1
+      });
+    }
+    for (let i = state.steam.length - 1; i >= 0; i--) {
+      const s = state.steam[i];
+      s.life += dt;
+      s.x += s.vx * dt + Math.sin(state.time * 2.2 + i) * 10 * dt;
+      s.y += s.vy * dt;
+      s.r += 7 * dt;
+      if (s.life >= s.maxLife) state.steam.splice(i, 1);
+    }
+
+    // Sparkle & Crumb Particles
+    for (let i = state.particles.length - 1; i >= 0; i--) {
+      const pt = state.particles[i];
+      pt.life -= dt;
+      pt.x += pt.vx * dt;
+      pt.y += pt.vy * dt;
+      pt.vy += 320 * dt;
+      if (pt.life <= 0) state.particles.splice(i, 1);
+    }
+
+    // Flying Collection Badges
+    for (let i = state.flyingBadges.length - 1; i >= 0; i--) {
+      const b = state.flyingBadges[i];
+      b.t += dt / b.dur;
+      if (b.t >= 1) {
+        if (b.onArrive) b.onArrive();
+        state.flyingBadges.splice(i, 1);
+      }
+    }
+
+    // Sneaky hand recoil
+    if (state.sneakyHand.active) {
+      state.sneakyHand.timer -= dt;
+      if (state.sneakyHand.timer <= 0) state.sneakyHand.active = false;
+    }
+
+    // Garnish Platter Respawn
+    for (const slot of state.platterSlots) {
+      if (!slot.present) {
+        slot.respawn -= dt;
+        if (slot.respawn <= 0) {
+          slot.present = true;
+          slot.pop = 0;
+        }
+      } else if (slot.pop < 1) {
+        slot.pop = Math.min(1, slot.pop + dt * 4);
+      }
+    }
+
+    for (const h of state.holes) {
+      if (h.popAnim > 0) h.popAnim = Math.max(0, h.popAnim - dt * 3.5);
+    }
+
+    // Patissier Autonomous Patrol with Clear Side-Profile & Gaze Direction!
+    if (state.mode === 'title' || state.mode === 'bakery') {
+      const st = STAGES[state.stageIdx];
+      const ch = state.chef;
+
+      const dx = ch.targetX - ch.x;
+      if (Math.abs(dx) > 4 && ch.state !== 'giggle') {
+        ch.x += Math.sign(dx) * Math.min(Math.abs(dx), st.walkSpeed * dt);
+        ch.bob += dt * (st.walkSpeed * 0.08);
+        if (ch.state === 'away') {
+          ch.sideDir = dx >= 0 ? 1 : -1;
+        }
+      } else if (ch.state === 'away') {
+        // When standing at left oven (x <= 560), face LEFT (-1) into oven; at right stove/mixer (x >= 800), face RIGHT (+1) away from cake!
+        ch.sideDir = ch.x < 640 ? -1 : 1;
+        if (Math.random() < dt * 0.75) {
+          // Pick a station clearly off to the left oven or right stove/mixer so Patissier walks sideways!
+          const awayStations = [495, 860, 1045];
+          ch.targetX = awayStations[Math.floor(Math.random() * awayStations.length)];
+        }
+      }
+
+      // Smooth head & torso turn: 0 = clear side profile looking away, 0.5 = mid-turn glancing over shoulder, 1 = facing front looking down at cake!
+      const wantFace = (ch.state === 'watch' || ch.state === 'giggle') ? 1 : ch.state === 'warn' ? 0.48 : 0;
+      ch.facing += (wantFace - ch.facing) * Math.min(1, dt * 8.5);
+
+      ch.timer -= dt;
+      if (ch.timer <= 0) {
+        if (ch.state === 'away') {
+          ch.state = 'warn';
+          ch.timer = 0.9;
+          if (state.mode === 'bakery') SFX.patissierWarn();
+        } else if (ch.state === 'warn') {
+          ch.state = 'watch';
+          ch.targetX = 635 + (Math.random() - 0.5) * 140;
+          ch.timer = randRange(st.watchDur[0], st.watchDur[1]);
+        } else {
+          ch.state = 'away';
+          const awayStations = ch.x > 640 ? [1045, 880, 495] : [495, 1045];
+          ch.targetX = awayStations[Math.floor(Math.random() * awayStations.length)];
+          ch.sideDir = ch.targetX >= ch.x ? 1 : -1;
+          ch.timer = randRange(st.awayDur[0], st.awayDur[1]);
+        }
+      }
+    }
+
+    // Cart Delivery Transition -> Party Hall
+    if (state.mode === 'delivering') {
+      state.cartX += 500 * dt;
+      if (Math.random() < dt * 18) {
+        spawnBurst(state.cartX - 110, 680, ['#ffe066', '#ffffff'], 2, 70);
+      }
+      if (state.cartX > W + 260) {
+        enterPartyHall();
+      }
+    }
+
+    // Party Hall Tasting Sequence
+    if (state.mode === 'party') {
+      state.partyTimer += dt;
+      for (const g of state.guests) {
+        if (g.phase === 'cutting') {
+          g.forkAnim = Math.min(1, g.forkAnim + dt * 2.2);
+        }
+        if (g.phase === 'busted') {
+          g.toyFlyY += g.toyVy * dt;
+          g.toyVy += 680 * dt;
+          if (g.toyFlyY > 0) {
+            g.toyFlyY = 0;
+            g.toyVy = -Math.abs(g.toyVy) * 0.38;
+            if (Math.abs(g.toyVy) < 35) g.toyVy = 0;
+          }
+        }
+      }
+      if (!state.partyFinished) {
+        state.partyNextTick -= dt;
+        if (state.partyNextTick <= 0) {
+          judgeNextGuest();
+        }
+      } else if (state.partyCrownPop > 0 && state.partyCrownPop < 2) {
+        state.partyCrownPop = Math.min(2, state.partyCrownPop + dt * 2.5);
+      }
+    }
+  }
+
+  // ---------------- Rendering: Living Bakery Background ----------------
+  function drawBakeryScene() {
+    const st = STAGES[state.stageIdx];
+
+    // Warm bakery wall (now starts cleanly right below the single 58px HUD!)
+    const wallGrad = ctx.createLinearGradient(0, HUD_H, 0, 500);
+    wallGrad.addColorStop(0, '#fff4e4');
+    wallGrad.addColorStop(1, '#f4dcc0');
+    ctx.fillStyle = wallGrad;
+    ctx.fillRect(0, HUD_H, W, 450);
+
+    // Subtle vertical wallpaper stripes
+    ctx.fillStyle = 'rgba(225, 185, 145, 0.22)';
+    for (let x = 20; x < W; x += 56) {
+      ctx.fillRect(x, HUD_H, 22, 445);
+    }
+
+    // ---- Large Window (Time of Day: Morning / Noon / Evening) ----
+    const wx = 68, wy = 94, ww = 334, wh = 232;
+    rRect(wx - 10, wy - 10, ww + 20, wh + 20, 16);
+    ctx.fillStyle = '#9c6644';
+    ctx.fill();
+
+    ctx.save();
+    rRect(wx, wy, ww, wh, 10);
+    ctx.clip();
+
+    const skyG = ctx.createLinearGradient(0, wy, 0, wy + wh);
+    skyG.addColorStop(0, st.skyTop);
+    skyG.addColorStop(1, st.skyBot);
+    ctx.fillStyle = skyG;
+    ctx.fillRect(wx, wy, ww, wh);
+
+    if (state.stageIdx === 0) {
+      circle(wx + 78, wy + 156, 34);
+      ctx.fillStyle = '#ffe066';
+      ctx.fill();
+      ctx.strokeStyle = '#335c67';
+      ctx.lineWidth = 2.2;
+      for (let b = 0; b < 2; b++) {
+        const bx = wx + ((state.time * 32 + b * 120) % (ww + 40)) - 20;
+        const by = wy + 58 + b * 26 + Math.sin(state.time * 5 + b) * 5;
+        ctx.beginPath();
+        ctx.arc(bx - 6, by, 6, Math.PI * 1.1, Math.PI * 1.9);
+        ctx.arc(bx + 6, by, 6, Math.PI * 1.1, Math.PI * 1.9);
+        ctx.stroke();
+      }
+    } else if (state.stageIdx === 1) {
+      const sx = wx + 170, sy = wy + 54;
+      ctx.save();
+      ctx.translate(sx, sy);
+      ctx.rotate(state.time * 0.35);
+      ctx.fillStyle = 'rgba(255, 243, 160, 0.45)';
+      for (let r = 0; r < 8; r++) {
+        ctx.rotate(Math.PI / 4);
+        rRect(-5, -52, 10, 18, 4);
+        ctx.fill();
+      }
+      ctx.restore();
+      circle(sx, sy, 30);
+      ctx.fillStyle = '#fff3bf';
+      ctx.fill();
+    } else {
+      circle(wx + 245, wy + 176, 44);
+      ctx.fillStyle = '#ff6b6b';
+      ctx.fill();
+      for (let i = 0; i < 6; i++) {
+        const sx = wx + 36 + i * 48;
+        const sy = wy + 34 + (i % 2) * 24;
+        const tw = 0.5 + 0.5 * Math.sin(state.time * 3.5 + i * 1.7);
+        drawStar(sx, sy, 4, 5 * tw + 2, 2);
+        ctx.fillStyle = '#fff9db';
+        ctx.fill();
+      }
+    }
+
+    for (const c of state.clouds) {
+      ctx.fillStyle = state.stageIdx === 2 ? 'rgba(255, 200, 185, 0.75)' : 'rgba(255, 255, 255, 0.88)';
+      circle(c.x, c.y, 18 * c.s);
+      ctx.fill();
+      circle(c.x + 16 * c.s, c.y - 5 * c.s, 22 * c.s);
+      ctx.fill();
+      circle(c.x + 34 * c.s, c.y, 16 * c.s);
+      ctx.fill();
+    }
+
+    ctx.fillStyle = state.stageIdx === 2 ? '#6c4675' : '#74c69d';
+    ellipsePath(wx + 95, wy + wh + 10, 140, 44);
+    ctx.fill();
+    ellipsePath(wx + 260, wy + wh + 12, 130, 38);
+    ctx.fill();
+
+    const curtainSway = Math.sin(state.time * 1.8) * 5;
+    ctx.fillStyle = 'rgba(255, 245, 247, 0.88)';
+    ctx.beginPath();
+    ctx.moveTo(wx, wy);
+    ctx.lineTo(wx + 58, wy);
+    ctx.quadraticCurveTo(wx + 42 + curtainSway, wy + wh * 0.5, wx + 22 + curtainSway, wy + wh);
+    ctx.lineTo(wx, wy + wh);
+    ctx.closePath();
+    ctx.fill();
+
+    ctx.beginPath();
+    ctx.moveTo(wx + ww, wy);
+    ctx.lineTo(wx + ww - 58, wy);
+    ctx.quadraticCurveTo(wx + ww - 42 - curtainSway, wy + wh * 0.5, wx + ww - 22 - curtainSway, wy + wh);
+    ctx.lineTo(wx + ww, wy + wh);
+    ctx.closePath();
+    ctx.fill();
+    ctx.restore();
+
+    ctx.strokeStyle = '#9c6644';
+    ctx.lineWidth = 7;
+    ctx.beginPath();
+    ctx.moveTo(wx + ww / 2, wy);
+    ctx.lineTo(wx + ww / 2, wy + wh);
+    ctx.moveTo(wx, wy + wh / 2);
+    ctx.lineTo(wx + ww, wy + wh / 2);
+    ctx.stroke();
+
+    // ---- Brick Oven on Left-Center (オーブン) ----
+    rRect(442, 166, 196, 206, 24);
+    ctx.fillStyle = '#c97a53';
+    ctx.fill();
+    rRect(514, 86, 52, 84, 6);
+    ctx.fillStyle = '#b06542';
+    ctx.fill();
+
+    rRect(476, 218, 128, 86, 40);
+    ctx.fillStyle = '#3d1e14';
+    ctx.fill();
+    const firePulse = 0.85 + Math.sin(state.time * 7) * 0.15;
+    ellipsePath(540, 273, 48 * firePulse, 24 * firePulse);
+    ctx.fillStyle = '#ff922b';
+    ctx.fill();
+    ellipsePath(540, 278, 32 * firePulse, 14 * firePulse);
+    ctx.fillStyle = '#ffe066';
+    ctx.fill();
+    ellipsePath(540, 272, 30, 14 + Math.sin(state.time * 2) * 1.5);
+    ctx.fillStyle = '#d9822b';
+    ctx.fill();
+
+    // ---- Kitchen Back Counter & Simmering Pot on Right ----
+    rRect(690, 266, 520, 118, 12);
+    ctx.fillStyle = '#b07d56';
+    ctx.fill();
+    rRect(684, 256, 532, 18, 8);
+    ctx.fillStyle = '#e6ccb2';
+    ctx.fill();
+
+    // Stand Mixer
+    rRect(755, 198, 58, 60, 12);
+    ctx.fillStyle = '#ff6b8b';
+    ctx.fill();
+    ellipsePath(776, 242, 22, 16);
+    ctx.fillStyle = '#dee2e6';
+    ctx.fill();
+    const whiskX = 776 + Math.sin(state.time * (state.stageIdx === 1 ? 26 : 10)) * 5;
+    ctx.strokeStyle = '#868e96';
+    ctx.lineWidth = 3;
+    ctx.beginPath();
+    ctx.moveTo(whiskX, 216);
+    ctx.lineTo(whiskX, 236);
+    ctx.stroke();
+
+    // Flour & Sugar Jars on shelf
+    rRect(865, 152, 175, 12, 5);
+    ctx.fillStyle = '#9c6644';
+    ctx.fill();
+    const jarColors = ['#fff3bf', '#ffc9c9', '#d0ebff'];
+    for (let j = 0; j < 3; j++) {
+      rRect(880 + j * 52, 114, 34, 38, 8);
+      ctx.fillStyle = jarColors[j];
+      ctx.fill();
+      rRect(884 + j * 52, 107, 26, 8, 4);
+      ctx.fillStyle = '#9c6644';
+      ctx.fill();
+    }
+
+    // Copper Pot on Right Stove
+    rRect(1048, 228, 68, 32, 8);
+    ctx.fillStyle = '#e87a3d';
+    ctx.fill();
+    ellipsePath(1082, 228, 34, 6);
+    ctx.fillStyle = '#ffd8a8';
+    ctx.fill();
+
+    // Rising Steam Particles
+    for (const s of state.steam) {
+      const a = Math.sin((s.life / s.maxLife) * Math.PI) * 0.42;
+      circle(s.x, s.y, s.r);
+      ctx.fillStyle = `rgba(255, 255, 255, ${a.toFixed(3)})`;
+      ctx.fill();
+    }
+
+    // ---- Swaying Hanging Bunting & Lamps ----
+    const buntingColors = ['#ff6b8b', '#ffd43b', '#4dabf7', '#69db7c', '#da77f2'];
+    for (let g = 0; g < 2; g++) {
+      const gx0 = g === 0 ? 45 : 675;
+      const gx1 = g === 0 ? 435 : 1225;
+      const sag = 24 + Math.sin(state.time * 2.1 + g) * 5;
+      ctx.strokeStyle = '#8d6e63';
+      ctx.lineWidth = 2.2;
+      ctx.beginPath();
+      ctx.moveTo(gx0, HUD_H + 4);
+      ctx.quadraticCurveTo((gx0 + gx1) / 2, HUD_H + 4 + sag, gx1, HUD_H + 4);
+      ctx.stroke();
+
+      const count = 8;
+      for (let i = 1; i < count; i++) {
+        const u = i / count;
+        const px = gx0 + (gx1 - gx0) * u;
+        const py = HUD_H + 4 + 4 * sag * u * (1 - u);
+        const swing = Math.sin(state.time * 2.6 + i * 0.7) * 0.16;
+        ctx.save();
+        ctx.translate(px, py);
+        ctx.rotate(swing);
+        ctx.fillStyle = buntingColors[(i + g * 2) % buntingColors.length];
+        ctx.beginPath();
+        ctx.moveTo(-13, 0);
+        ctx.lineTo(13, 0);
+        ctx.lineTo(0, 24);
+        ctx.closePath();
+        ctx.fill();
+        ctx.restore();
+      }
+    }
+
+    for (const lx of [495, 955]) {
+      const ang = Math.sin(state.time * 1.7 + lx * 0.01) * 0.08;
+      ctx.save();
+      ctx.translate(lx, HUD_H);
+      ctx.rotate(ang);
+      ctx.strokeStyle = '#5c4033';
+      ctx.lineWidth = 3;
+      ctx.beginPath();
+      ctx.moveTo(0, 0);
+      ctx.lineTo(0, 38);
+      ctx.stroke();
+      if (state.stageIdx === 2) {
+        circle(0, 56, 54);
+        ctx.fillStyle = 'rgba(255, 212, 96, 0.25)';
+        ctx.fill();
+      }
+      ctx.fillStyle = '#e07a5f';
+      ctx.beginPath();
+      ctx.arc(0, 46, 21, Math.PI, 0);
+      ctx.closePath();
+      ctx.fill();
+      circle(0, 48, 6.5);
+      ctx.fillStyle = '#fff3bf';
+      ctx.fill();
+      ctx.restore();
+    }
+
+    // ---- Draw Patissier with Unmistakable Side-Profile & Gaze Beam ----
+    drawPatissier();
+
+    if (st.roomTint) {
+      ctx.fillStyle = st.roomTint;
+      ctx.fillRect(0, HUD_H, W, 430);
+    }
+
+    // ---- Main Foreground Bakery Table ----
+    const tblG = ctx.createLinearGradient(0, 480, 0, H);
+    tblG.addColorStop(0, '#f7e5d2');
+    tblG.addColorStop(0.12, '#ebd0b3');
+    tblG.addColorStop(1, '#cfa47e');
+    ctx.fillStyle = tblG;
+    ctx.fillRect(0, 482, W, H - 482);
+    ctx.fillStyle = '#c08f65';
+    ctx.fillRect(0, 478, W, 8);
+  }
+
+  // ---------------- Clear Patissier Rendering: Side Profile vs Turning vs Front Watching ----------------
+  function drawPatissier() {
+    const ch = state.chef;
+    const x = ch.x;
+    const y = 352 + Math.abs(Math.sin(ch.bob)) * 6;
+    const f = ch.facing; // 0 = full side profile looking away, 0.48 = mid-turn glancing sideways, 1 = front watching cake
+    const dir = ch.sideDir >= 0 ? 1 : -1; // +1 = looking right, -1 = looking left
+
+    ctx.save();
+    ctx.translate(x, y);
+
+    // 1. CLEAR VISUAL GAZE CONE (視線の向きが絵で一目で分かる光線！)
+    if (f < 0.32) {
+      // AWAY: Soft blue-mint sight beam pointing horizontally AWAY toward oven or pot!
+      ctx.save();
+      const beamG = ctx.createLinearGradient(dir * 20, -40, dir * 185, -30);
+      beamG.addColorStop(0, 'rgba(77, 171, 247, 0.32)');
+      beamG.addColorStop(1, 'rgba(77, 171, 247, 0)');
+      ctx.fillStyle = beamG;
+      ctx.beginPath();
+      ctx.moveTo(dir * 24, -44);
+      ctx.lineTo(dir * 185, -82);
+      ctx.lineTo(dir * 185, 6);
+      ctx.closePath();
+      ctx.fill();
+
+      // Dotted sight-line arrows pointing away from cake
+      ctx.strokeStyle = 'rgba(56, 169, 255, 0.7)';
+      ctx.lineWidth = 2.6;
+      ctx.setLineDash([6, 6]);
+      ctx.beginPath();
+      ctx.moveTo(dir * 34, -42);
+      ctx.lineTo(dir * 126, -42);
+      ctx.stroke();
+      ctx.setLineDash([]);
+      ctx.fillStyle = 'rgba(56, 169, 255, 0.85)';
+      ctx.beginPath();
+      ctx.moveTo(dir * 134, -42);
+      ctx.lineTo(dir * 120, -49);
+      ctx.lineTo(dir * 120, -35);
+      ctx.closePath();
+      ctx.fill();
+      ctx.restore();
+    } else if (f < 0.78) {
+      // WARN (Turning head!): Sweeping amber sight cone swinging toward cake
+      const sweepX = dir * (1 - f) * 180;
+      const warnG = ctx.createLinearGradient(0, -36, sweepX, 140);
+      warnG.addColorStop(0, 'rgba(255, 192, 40, 0.34)');
+      warnG.addColorStop(1, 'rgba(255, 192, 40, 0)');
+      ctx.fillStyle = warnG;
+      ctx.beginPath();
+      ctx.moveTo(0, -36);
+      ctx.lineTo(sweepX - 110, 150);
+      ctx.lineTo(sweepX + 110, 150);
+      ctx.closePath();
+      ctx.fill();
+    } else {
+      // WATCHING CAKE: Distinct warm golden spotlight cone + dotted gaze lines aimed straight down at the cake!
+      const cakeDx = 625 - x;
+      const watchG = ctx.createRadialGradient(0, -20, 10, cakeDx * 0.6, 165, 250);
+      watchG.addColorStop(0, 'rgba(255, 185, 50, 0.36)');
+      watchG.addColorStop(1, 'rgba(255, 185, 50, 0)');
+      ctx.fillStyle = watchG;
+      ctx.beginPath();
+      ctx.moveTo(-24, -36);
+      ctx.lineTo(cakeDx - 200, 195);
+      ctx.lineTo(cakeDx + 200, 195);
+      ctx.lineTo(24, -36);
+      ctx.closePath();
+      ctx.fill();
+
+      ctx.strokeStyle = 'rgba(240, 140, 0, 0.55)';
+      ctx.lineWidth = 2.4;
+      ctx.setLineDash([7, 7]);
+      ctx.beginPath();
+      ctx.moveTo(-11, -38); ctx.lineTo(cakeDx * 0.45 - 35, 130);
+      ctx.moveTo(11, -38);  ctx.lineTo(cakeDx * 0.45 + 35, 130);
+      ctx.stroke();
+      ctx.setLineDash([]);
+    }
+
+    // 2. BODY & ARMS
+    if (f < 0.38) {
+      // ---- SIDE PROFILE TORSO & ARMS WORKING WITH SPOON/WHISK ----
+      rRect(-36, -12, 72, 132, 26);
+      ctx.fillStyle = '#ffffff';
+      ctx.fill();
+      ctx.strokeStyle = '#dee2e6';
+      ctx.lineWidth = 2.5;
+      ctx.stroke();
+
+      // Side neckerchief tail
+      ctx.fillStyle = '#ff5c77';
+      ctx.beginPath();
+      ctx.moveTo(dir * 6, -10);
+      ctx.lineTo(dir * 32, -4);
+      ctx.lineTo(dir * 18, 16);
+      ctx.closePath();
+      ctx.fill();
+
+      // Apron tie bow visible on back side (-dir)
+      ctx.fillStyle = '#ff85a1';
+      ctx.fillRect(-35, 44, 70, 9);
+      ellipsePath(-dir * 40, 48, 11, 7, dir * 0.35);
+      ctx.fill();
+
+      // Extended arm stirring with a wooden spoon in front of profile!
+      const stirX = Math.sin(state.time * 7.5) * 8;
+      const stirY = Math.cos(state.time * 7.5) * 5;
+      ctx.strokeStyle = '#9c6644';
+      ctx.lineWidth = 5;
+      ctx.beginPath();
+      ctx.moveTo(dir * (46 + stirX), 36 + stirY);
+      ctx.lineTo(dir * (62 + stirX), -2 + stirY);
+      ctx.stroke();
+      ellipsePath(dir * (64 + stirX), -7 + stirY, 7, 10, dir * 0.25);
+      ctx.fillStyle = '#b07d56';
+      ctx.fill();
+
+      // Chef sleeve & hand holding spoon
+      ctx.save();
+      ctx.translate(dir * 20, 22);
+      ctx.rotate(dir * -0.25);
+      rRect(-10, -10, dir * 36, 20, 10);
+      ctx.fillStyle = '#ffffff';
+      ctx.fill();
+      ctx.strokeStyle = '#dee2e6';
+      ctx.lineWidth = 2;
+      ctx.stroke();
+      circle(dir * 28, 0, 9);
+      ctx.fillStyle = '#ffd8be';
+      ctx.fill();
+      ctx.restore();
+    } else {
+      // ---- 3/4 TURN OR FRONT TORSO ----
+      const bodyW = 76 + f * 18;
+      rRect(-bodyW / 2, -12, bodyW, 132, 28);
+      ctx.fillStyle = '#ffffff';
+      ctx.fill();
+      ctx.strokeStyle = '#dee2e6';
+      ctx.lineWidth = 2.5;
+      ctx.stroke();
+
+      const shiftX = (1 - f) * dir * 14;
+      ctx.fillStyle = '#ff5c77';
+      ctx.beginPath();
+      ctx.moveTo(shiftX - 20, -8);
+      ctx.lineTo(shiftX + 20, -8);
+      ctx.lineTo(shiftX, 22);
+      ctx.closePath();
+      ctx.fill();
+
+      ctx.fillStyle = '#adb5bd';
+      for (const by of [30, 54, 78]) {
+        circle(shiftX - 13, by, 3.6); ctx.fill();
+        circle(shiftX + 13, by, 3.6); ctx.fill();
+      }
+
+      if (ch.state === 'giggle') {
+        const wag = Math.sin(state.time * 22) * 0.35;
+        ctx.save();
+        ctx.translate(54, 16);
+        ctx.rotate(wag);
+        rRect(-9, -24, 18, 28, 9);
+        ctx.fillStyle = '#fff';
+        ctx.fill();
+        circle(0, -28, 9);
+        ctx.fillStyle = '#ffd8be';
+        ctx.fill();
+        ctx.restore();
+      }
+    }
+
+    // 3. HEAD & FACE (Unmistakable Side Profile Nose/Eye/Mustache vs Turning vs Front Gaze!)
+    if (f < 0.35) {
+      // ---- DISTINCT SIDE PROFILE FACE (横顔：鼻・横目・口ひげが外側を向いている！) ----
+      circle(0, -38, 33);
+      ctx.fillStyle = '#ffd8be';
+      ctx.fill();
+
+      // Prominent profile nose sticking out in `dir`!
+      ctx.fillStyle = '#ffc9a8';
+      ctx.beginPath();
+      ctx.moveTo(dir * 29, -45);
+      ctx.quadraticCurveTo(dir * 44, -38, dir * 30, -31);
+      ctx.closePath();
+      ctx.fill();
+
+      // Hair covering the BACK half of the head (-dir) & sideburn
+      ctx.fillStyle = '#6c4a32';
+      ctx.beginPath();
+      if (dir > 0) {
+        ctx.arc(0, -39, 34, Math.PI * 0.52, Math.PI * 1.55);
+      } else {
+        ctx.arc(0, -39, 34, -Math.PI * 0.55, Math.PI * 0.48);
+      }
+      ctx.closePath();
+      ctx.fill();
+
+      // Ear in middle-back
+      circle(-dir * 4, -36, 6.5);
+      ctx.fillStyle = '#f8c2a0';
+      ctx.fill();
+
+      // Single profile eye looking clearly away in `dir`!
+      ellipsePath(dir * 19, -43, 5.5, 6.2);
+      ctx.fillStyle = '#ffffff';
+      ctx.fill();
+      circle(dir * 22, -43, 3.4);
+      ctx.fillStyle = '#212529';
+      ctx.fill();
+      circle(dir * 22.8, -44.5, 1.2);
+      ctx.fillStyle = '#ffffff';
+      ctx.fill();
+
+      // Rosy cheek & side-profile curly mustache + whistling smile
+      circle(dir * 15, -31, 5.5);
+      ctx.fillStyle = 'rgba(255, 135, 135, 0.55)';
+      ctx.fill();
+      ellipsePath(dir * 25, -28, 10, 4.5, -dir * 0.22);
+      ctx.fillStyle = '#6c4a32';
+      ctx.fill();
+      ctx.strokeStyle = '#c92a2a';
+      ctx.lineWidth = 2.2;
+      ctx.beginPath();
+      ctx.arc(dir * 21, -23, 5, 0.1, Math.PI * 0.8);
+      ctx.stroke();
+    } else if (f < 0.78) {
+      // ---- 3/4 TURNING HEAD (振り向き途中：横目でこちらをチラッと見始める！) ----
+      const hx = dir * 10 * (1 - f);
+      circle(0, -38, 34);
+      ctx.fillStyle = '#ffd8be';
+      ctx.fill();
+
+      // Partial hair on back side
+      ctx.fillStyle = '#6c4a32';
+      ctx.beginPath();
+      ctx.arc(-dir * 12, -42, 29, 0, Math.PI * 2);
+      ctx.fill();
+      circle(dir * 4, -37, 32);
+      ctx.fillStyle = '#ffd8be';
+      ctx.fill();
+
+      // Two eyes shifted to `dir`, pupils glancing DOWN toward cake!
+      for (const ex of [dir * 2 - 9, dir * 2 + 12]) {
+        circle(ex + hx, -41, 5.8);
+        ctx.fillStyle = '#ffffff';
+        ctx.fill();
+        circle(ex + hx - dir * 1.8, -39.5, 3.3);
+        ctx.fillStyle = '#212529';
+        ctx.fill();
+      }
+      // Small 3/4 nose & mustache
+      circle(dir * 6, -34, 4.5);
+      ctx.fillStyle = '#ffc09f';
+      ctx.fill();
+      ellipsePath(dir * 4 - 7, -27, 9, 4.2, -0.2);
+      ctx.fillStyle = '#6c4a32';
+      ctx.fill();
+      ellipsePath(dir * 4 + 8, -27, 9, 4.2, 0.2);
+      ctx.fill();
+    } else {
+      // ---- FULL FRONT FACE LOOKING AT CAKE (正面：大きな目がケーキをしっかり見ている！) ----
+      circle(0, -38, 34);
+      ctx.fillStyle = '#ffd8be';
+      ctx.fill();
+
+      const lookX = Math.max(-4, Math.min(4, (625 - x) * 0.015));
+      circle(-20, -30, 6);
+      ctx.fillStyle = '#ffa8a8';
+      ctx.fill();
+      circle(20, -30, 6);
+      ctx.fill();
+
+      if (ch.state === 'giggle') {
+        ctx.strokeStyle = '#343a40';
+        ctx.lineWidth = 3.2;
+        for (const ex of [-12, 12]) {
+          ctx.beginPath();
+          ctx.arc(ex, -40, 6.5, Math.PI * 1.15, Math.PI * 1.85);
+          ctx.stroke();
+        }
+      } else {
+        for (const ex of [-12, 12]) {
+          circle(ex, -42, 7.2);
+          ctx.fillStyle = '#ffffff';
+          ctx.fill();
+          ctx.strokeStyle = '#495057';
+          ctx.lineWidth = 1.6;
+          ctx.stroke();
+          // Pupils clearly looking down toward the cake!
+          circle(ex + lookX, -39.5, 4.1);
+          ctx.fillStyle = '#212529';
+          ctx.fill();
+          circle(ex + lookX - 1.4, -41, 1.5);
+          ctx.fillStyle = '#ffffff';
+          ctx.fill();
+        }
+      }
+
+      ctx.fillStyle = '#6c4a32';
+      ellipsePath(-9, -27, 11, 5, -0.2);
+      ctx.fill();
+      ellipsePath(9, -27, 11, 5, 0.2);
+      ctx.fill();
+      ctx.strokeStyle = '#c92a2a';
+      ctx.lineWidth = 2.5;
+      ctx.beginPath();
+      ctx.arc(0, -23, 7, 0.15, Math.PI - 0.15);
+      ctx.stroke();
+    }
+
+    // 4. TALL PUFFY CHEF TOQUE HAT
+    const hatTilt = Math.sin(state.time * 3 + x * 0.02) * 0.06 + (1 - f) * dir * 0.08;
+    ctx.save();
+    ctx.translate(0, -65);
+    ctx.rotate(hatTilt);
+    rRect(-28, -14, 56, 18, 5);
+    ctx.fillStyle = '#f8f9fa';
+    ctx.fill();
+    circle(-18, -28, 17);
+    ctx.fillStyle = '#ffffff';
+    ctx.fill();
+    circle(18, -28, 17);
+    ctx.fill();
+    circle(0, -34, 21);
+    ctx.fill();
+    ctx.restore();
+
+    // 5. PICTORIAL STATUS SIGN ABOVE HAT (文字ゼロ！見ていない時・振り向き前・見ている時が一目瞭然)
+    if (ch.state === 'away') {
+      // Green safe musical note + sideways arrow showing Patissier is absorbed in cooking!
+      const ny = -124 + Math.sin(state.time * 4.2) * 5;
+      drawNoteIcon(dir * 34, ny, 0.95, '#20c997');
+      drawNoteIcon(dir * 54, ny - 10, 0.72, '#38a9ff');
+    } else if (ch.state === 'warn') {
+      const pulse = 1 + Math.sin(state.time * 18) * 0.16;
+      ctx.save();
+      ctx.translate(0, -132);
+      ctx.scale(pulse, pulse);
+      circle(0, 0, 18);
+      ctx.fillStyle = '#ffd43b';
+      ctx.fill();
+      ctx.strokeStyle = '#7c4d00';
+      ctx.lineWidth = 3.4;
+      ctx.beginPath();
+      ctx.arc(0, 0, 9, -Math.PI * 0.8, Math.PI * 0.55);
+      ctx.stroke();
+      ctx.fillStyle = '#7c4d00';
+      ctx.beginPath();
+      ctx.moveTo(4, 11); ctx.lineTo(12, 7); ctx.lineTo(5, 2);
+      ctx.closePath();
+      ctx.fill();
+      ctx.restore();
+    } else if (ch.state === 'watch') {
+      ctx.save();
+      ctx.translate(0, -132);
+      rRect(-25, -14, 50, 28, 14);
+      ctx.fillStyle = '#ffe066';
+      ctx.fill();
+      ctx.strokeStyle = '#e67700';
+      ctx.lineWidth = 2.8;
+      ctx.stroke();
+      for (const ex of [-9, 9]) {
+        circle(ex, 0, 6.8);
+        ctx.fillStyle = '#fff';
+        ctx.fill();
+        circle(ex, 1.8, 3.5);
+        ctx.fillStyle = '#212529';
+        ctx.fill();
+      }
+      ctx.restore();
+    } else if (ch.state === 'giggle') {
+      drawNoteIcon(-42, -124, 1.0, '#ff6b8b');
+      drawNoteIcon(42, -128, 1.0, '#fab005');
+    }
+
+    ctx.restore();
+  }
+
+  // ---------------- Rendering: Cake (1/2/3 Tiers), Top/Side Bite Guides, Holes, Toys & Cream ----------------
+  function drawCakeAssembly(offsetX = 0, offsetY = 0, scale = 1, showGuides = false) {
+    ctx.save();
+    ctx.translate(offsetX, offsetY);
+    if (scale !== 1) {
+      ctx.translate(625, 696);
+      ctx.scale(scale, scale);
+      ctx.translate(-625, -696);
+    }
+
+    // Porcelain Pedestal Stand
+    ellipsePath(625, 732, 128, 18);
+    ctx.fillStyle = '#d8e2ec';
+    ctx.fill();
+    ctx.fillStyle = '#edf2f7';
+    ctx.beginPath();
+    ctx.moveTo(593, 698);
+    ctx.lineTo(657, 698);
+    ctx.lineTo(690, 730);
+    ctx.lineTo(560, 730);
+    ctx.closePath();
+    ctx.fill();
+    ellipsePath(625, 696, 268, 28);
+    ctx.fillStyle = '#cbd5e1';
+    ctx.fill();
+    ellipsePath(625, 691, 264, 25);
+    ctx.fillStyle = '#ffffff';
+    ctx.fill();
+
+    const totalTiers = state.tiersGeom.length;
+
+    // Cake Tiers (1, 2, or Dramatic 3-Tier Evening Tower!)
+    for (let i = 0; i < totalTiers; i++) {
+      const t = state.tiersGeom[i];
+      const rx = t.w / 2;
+
+      // Sequential bounce-in animation when advancing to 2-tier Noon or 3-tier Evening!
+      const tierStart = i * (0.65 / Math.max(1, totalTiers));
+      const localU = Math.max(0, Math.min(1, (state.tierIntroAnim - tierStart) / 0.35));
+      if (localU <= 0.01) continue;
+      const dropY = (1 - localU) * -140;
+      const squashX = localU < 1 ? 1 + Math.sin(localU * Math.PI) * 0.08 : 1;
+      const squashY = localU < 1 ? 1 - Math.sin(localU * Math.PI) * 0.06 : 1;
+
+      ctx.save();
+      ctx.translate(t.cx, t.y + t.h + dropY);
+      ctx.scale(squashX, squashY);
+      ctx.translate(-t.cx, -(t.y + t.h));
+
+      // Bottom frost trim
+      ellipsePath(t.cx, t.y + t.h, rx + 5, 17);
+      ctx.fillStyle = '#ffe3ec';
+      ctx.fill();
+
+      // Main frosted cylinder
+      const cg = ctx.createLinearGradient(t.cx - rx, 0, t.cx + rx, 0);
+      cg.addColorStop(0, '#fff2e2');
+      cg.addColorStop(0.35, '#fffdf9');
+      cg.addColorStop(0.8, '#f9e5ce');
+      cg.addColorStop(1, '#ebd0b3');
+      ctx.fillStyle = cg;
+      rRect(t.cx - rx, t.y, t.w, t.h, 14);
+      ctx.fill();
+
+      // Cute strawberry pink drip scallops along top rim
+      ctx.fillStyle = i === 2 ? '#ff6b8b' : '#ff8fab';
+      const drips = Math.floor(t.w / 30);
+      for (let d = 0; d < drips; d++) {
+        const dx = t.cx - rx + 18 + d * ((t.w - 36) / Math.max(1, drips - 1));
+        const dh = 14 + (d % 2) * 9;
+        rRect(dx - 9, t.y + t.topRy * 0.45, 18, dh, 9);
+        ctx.fill();
+      }
+
+      // Rich Warm Top Surface (Never flat blank white! Has rosy berry glaze rim + warm vanilla sponge sheen!)
+      ellipsePath(t.cx, t.y + 4, rx, t.topRy);
+      ctx.fillStyle = '#ff9ebb';
+      ctx.fill();
+
+      const topG = ctx.createRadialGradient(t.cx - rx * 0.2, t.y, 10, t.cx, t.y + 4, rx * 0.92);
+      topG.addColorStop(0, '#fffaf0');
+      topG.addColorStop(0.7, '#ffe8d6');
+      topG.addColorStop(1, '#ffd6e0');
+      ellipsePath(t.cx, t.y + 3, rx - 9, Math.max(8, t.topRy - 5));
+      ctx.fillStyle = topG;
+      ctx.fill();
+
+      // Delicate piped ring on top surface
+      ellipsePath(t.cx, t.y + 3, rx - 16, Math.max(6, t.topRy - 8));
+      ctx.strokeStyle = 'rgba(255, 143, 171, 0.45)';
+      ctx.lineWidth = 2.5;
+      ctx.stroke();
+
+      // Bottom pearl cream puffs
+      const pearls = Math.floor(t.w / 26);
+      for (let p = 0; p < pearls; p++) {
+        const px = t.cx - rx + 12 + p * ((t.w - 24) / Math.max(1, pearls - 1));
+        circle(px, t.y + t.h - 2, 9);
+        ctx.fillStyle = p % 2 === 0 ? '#ffffff' : '#ffd6e0';
+        ctx.fill();
+      }
+
+      ctx.restore();
+    }
+
+    // ---- Subtle Biteable Spot Circles on BOTH Top & Side of Cake (かじれる場所の薄い丸印) ----
+    if (showGuides && state.tierIntroAnim >= 0.95 && state.holes.length < STAGES[state.stageIdx].maxHoles) {
+      const safeNow = !isChefWatching();
+      const breathe = 1 + Math.sin(state.time * 3.8) * 0.06;
+
+      for (const sp of state.biteGuideSpots) {
+        const taken = state.holes.some(h => Math.hypot(h.x - sp.x, h.y - sp.y) < (h.r + sp.r) * 0.72);
+        if (taken) continue;
+
+        ctx.save();
+        ctx.translate(sp.x, sp.y);
+        ctx.scale(breathe, sp.onTop ? breathe * 0.72 : breathe);
+
+        // Soft translucent circular guide mark
+        circle(0, 0, sp.r * 0.76);
+        ctx.fillStyle = safeNow ? 'rgba(255, 143, 171, 0.16)' : 'rgba(180, 160, 150, 0.08)';
+        ctx.fill();
+
+        ctx.strokeStyle = safeNow ? 'rgba(232, 85, 122, 0.42)' : 'rgba(160, 140, 130, 0.2)';
+        ctx.lineWidth = 2.2;
+        ctx.setLineDash([6, 5]);
+        ctx.stroke();
+        ctx.setLineDash([]);
+
+        ctx.restore();
+      }
+    }
+
+    // ---- Draw Bite Holes, Stuffed Toys, Cream Puffs & Protrusion Aura ----
+    for (const h of state.holes) {
+      const popS = 1 + Math.sin(h.popAnim * Math.PI) * 0.22;
+      ctx.save();
+      ctx.translate(h.x, h.y);
+      ctx.scale(popS, h.onTop ? popS * 0.82 : popS);
+
+      // Scalloped Tooth-Mark Bite Hole Path
+      const teeth = 10;
+      ctx.beginPath();
+      for (let k = 0; k < teeth; k++) {
+        const a0 = (k / teeth) * Math.PI * 2;
+        const a1 = ((k + 1) / teeth) * Math.PI * 2;
+        const am = (a0 + a1) * 0.5;
+        const rIn = h.r * 0.82;
+        const rOut = h.r * 1.04;
+        if (k === 0) ctx.moveTo(Math.cos(a0) * rIn, Math.sin(a0) * rIn);
+        ctx.quadraticCurveTo(
+          Math.cos(am) * rOut, Math.sin(am) * rOut,
+          Math.cos(a1) * rIn, Math.sin(a1) * rIn
+        );
+      }
+      ctx.closePath();
+
+      // Sponge cake interior & jam stripe
+      ctx.save();
+      ctx.fillStyle = '#d99143';
+      ctx.fill();
+      ctx.clip();
+      circle(0, 5, h.r * 0.88);
+      ctx.fillStyle = '#efb366';
+      ctx.fill();
+      ctx.fillStyle = '#e63950';
+      ctx.fillRect(-h.r, -4, h.r * 2, 8);
+      ctx.restore();
+
+      ctx.strokeStyle = '#fff5eb';
+      ctx.lineWidth = 3.5;
+      ctx.stroke();
+
+      // Empty hole inviting ring
+      if (h.toyId === null && state.mode === 'bakery') {
+        const pulse = 1 + Math.sin(state.time * 5) * 0.07;
+        ctx.save();
+        ctx.scale(pulse, pulse);
+        circle(0, 0, h.r + 7);
+        ctx.strokeStyle = 'rgba(255, 180, 40, 0.8)';
+        ctx.lineWidth = 3;
+        ctx.setLineDash([7, 6]);
+        ctx.stroke();
+        ctx.restore();
+      }
+
+      // Stuffed Silly Toy inside hole (restore vertical aspect so toy isn't squashed on top surface)
+      if (h.toyId !== null) {
+        ctx.save();
+        if (h.onTop) ctx.scale(1, 1 / 0.82);
+
+        const wiggle = h.protrusion > 0.3 ? Math.sin(state.time * 7 + h.x) * 0.08 * h.protrusion : 0;
+        const toyScale = (h.r / 34) * (0.95 + h.protrusion * 0.22);
+        drawToy(h.toyId, 0, -4 * h.protrusion, toyScale, h.toyRot + wiggle);
+
+        // Piped Whipped Cream Blobs layered over the toy!
+        for (const b of h.creamBlobs) {
+          ctx.save();
+          ctx.translate(b.ox, b.oy);
+          circle(0, 2, b.r);
+          ctx.fillStyle = 'rgba(210, 185, 175, 0.45)';
+          ctx.fill();
+          circle(0, 0, b.r);
+          ctx.fillStyle = b.tint;
+          ctx.fill();
+          circle(-b.r * 0.26, -b.r * 0.26, b.r * 0.42);
+          ctx.fillStyle = '#ffffff';
+          ctx.fill();
+          ctx.strokeStyle = '#f3e5dc';
+          ctx.lineWidth = 2;
+          ctx.beginPath();
+          ctx.arc(0, 0, b.r * 0.55, 0.3, Math.PI * 1.45);
+          ctx.stroke();
+          ctx.restore();
+        }
+
+        // Sloppy hiding -> toy corner peeks out & color-coded protrusion halo!
+        if (h.protrusion > 0.24) {
+          ctx.save();
+          ctx.globalAlpha = Math.min(0.95, h.protrusion * 0.9);
+          drawToy(h.toyId, h.r * 0.32 * h.protrusion, -h.r * 0.28 * h.protrusion, (h.r / 34) * 0.58 * h.protrusion, h.toyRot + 0.35);
+          ctx.restore();
+        }
+
+        if (state.mode === 'bakery') {
+          const pCol = protrusionColor(h.protrusion);
+          circle(0, 0, h.r + 9);
+          ctx.strokeStyle = pCol;
+          ctx.lineWidth = h.protrusion > 0.24 ? 4.5 : 3;
+          ctx.globalAlpha = h.protrusion > 0.24 ? 0.85 : 0.48;
+          ctx.stroke();
+          ctx.globalAlpha = 1;
+        }
+
+        for (const g of h.garnishes) {
+          drawGarnish(g.kind, g.ox, g.oy, 1.05, g.rot);
+        }
+        ctx.restore();
+      }
+
+      ctx.restore();
+    }
+
+    // Free Garnishes placed on cake body
+    for (const fg of state.cakeGarnishes) {
+      drawGarnish(fg.kind, fg.x, fg.y, 1.05, fg.rot);
+    }
+
+    ctx.restore();
+  }
+
+  // ---------------- Rendering: Bakery Tools, 16-Unique Garnish Stand & 12-Toy Dock ----------------
+  function drawBakeryStations() {
+    // Left Garnish Platter Stand (16 unique, non-repeating fruits, flowers & sweets!)
+    rRect(24, 378, 264, 348, 24);
+    ctx.fillStyle = 'rgba(255, 250, 245, 0.95)';
+    ctx.fill();
+    ctx.strokeStyle = '#e6ccb2';
+    ctx.lineWidth = 4;
+    ctx.stroke();
+
+    for (const slot of state.platterSlots) {
+      circle(slot.x, slot.y + 4, 21);
+      ctx.fillStyle = '#f3e5d8';
+      ctx.fill();
+      if (slot.present) {
+        const isSel = state.selectedGarnishSlot === slot.idx;
+        if (isSel) {
+          circle(slot.x, slot.y, 25);
+          ctx.strokeStyle = '#40c057';
+          ctx.lineWidth = 3.5;
+          ctx.stroke();
+        }
+        drawGarnish(slot.kind, slot.x, slot.y, slot.pop * (isSel ? 1.18 : 1.02), 0);
+      }
+    }
+
+    // Right Top: Whipped Cream Piping Bag (絞り袋 + はみ出し量カラーリング付き)
+    const pipeGlow = state.pipingEquipped || getActiveChainStep() === 3;
+    const pVal = getOverallProtrusion();
+    const hasStuffed = state.holes.some(h => h.toyId !== null);
+
+    rRect(PIPING_RECT.x, PIPING_RECT.y, PIPING_RECT.w, PIPING_RECT.h, 24);
+    ctx.fillStyle = state.pipingEquipped ? '#fff0f6' : 'rgba(255, 250, 245, 0.95)';
+    ctx.fill();
+    ctx.strokeStyle = state.pipingEquipped ? '#ff4d6d' : pipeGlow ? '#ffa94d' : '#e6ccb2';
+    ctx.lineWidth = state.pipingEquipped ? 5 : 4;
+    ctx.stroke();
+
+    if (!(state.drag && state.drag.kind === 'piping')) {
+      const bob = pipeGlow ? Math.sin(state.time * 5) * 4 : 0;
+      drawPipingBagIcon(PIPING_RECT.x + 125, PIPING_RECT.y + 72 + bob, 1.24);
+    }
+
+    // Compact Color-Coded Protrusion Bar right inside Piping Card bottom (はみ出し量を色で明示)
+    rRect(PIPING_RECT.x + 24, PIPING_RECT.y + 126, PIPING_RECT.w - 48, 16, 8);
+    ctx.fillStyle = '#e9ecef';
+    ctx.fill();
+    if (hasStuffed) {
+      const pCol = protrusionColor(pVal);
+      const fillW = Math.max(24, (PIPING_RECT.w - 48) * Math.max(0.12, pVal));
+      rRect(PIPING_RECT.x + 24, PIPING_RECT.y + 126, fillW, 16, 8);
+      ctx.fillStyle = pCol;
+      ctx.fill();
+    }
+
+    // Right Bottom: Golden Serving Cart -> Party Guests Button!
+    // Lights up as soon as ANY toy is stuffed so normal play ALWAYS easily reaches the Party scene!
+    const ready = canServeCake();
+    const wellHidden = ready && pVal <= 0.24;
+    const servePulse = ready ? 1 + Math.sin(state.time * (wellHidden ? 7 : 4.5)) * 0.042 : 1;
+    ctx.save();
+    ctx.translate(SERVE_RECT.x + SERVE_RECT.w / 2, SERVE_RECT.y + SERVE_RECT.h / 2);
+    ctx.scale(servePulse, servePulse);
+    rRect(-SERVE_RECT.w / 2, -SERVE_RECT.h / 2, SERVE_RECT.w, SERVE_RECT.h, 24);
+    ctx.fillStyle = wellHidden ? '#40c057' : ready ? '#ffd43b' : 'rgba(235, 224, 212, 0.85)';
+    ctx.fill();
+    ctx.strokeStyle = wellHidden ? '#2b8a3e' : ready ? '#f08c00' : '#cbb8a6';
+    ctx.lineWidth = ready ? 5 : 3.5;
+    ctx.stroke();
+
+    ctx.globalAlpha = ready ? 1 : 0.45;
+    drawMiniCartIcon(-58, 10, 1.12);
+    // Arrow leading to smiling Party Guest eating cake!
+    ctx.fillStyle = wellHidden ? '#ffffff' : ready ? '#d9480f' : '#868e96';
+    ctx.beginPath();
+    ctx.moveTo(-4, -10);
+    ctx.lineTo(18, -10);
+    ctx.lineTo(18, -22);
+    ctx.lineTo(42, 0);
+    ctx.lineTo(18, 22);
+    ctx.lineTo(18, 10);
+    ctx.lineTo(-4, 10);
+    ctx.closePath();
+    ctx.fill();
+
+    // Smiling Party Guest icon on button so child knows tapping brings the cake to guests!
+    circle(84, -4, 22);
+    ctx.fillStyle = '#ffd8be';
+    ctx.fill();
+    ctx.fillStyle = '#ff6b8b';
+    ctx.beginPath();
+    ctx.moveTo(72, -23); ctx.lineTo(96, -23); ctx.lineTo(84, -46);
+    ctx.closePath();
+    ctx.fill();
+    circle(77, -7, 2.8); ctx.fillStyle = '#212529'; ctx.fill();
+    circle(91, -7, 2.8); ctx.fill();
+    ctx.strokeStyle = '#c92a2a';
+    ctx.lineWidth = 2.4;
+    ctx.beginPath();
+    ctx.arc(84, 0, 7, 0.15, Math.PI - 0.15);
+    ctx.stroke();
+
+    ctx.globalAlpha = 1;
+    ctx.restore();
+
+    // Bottom Dock: 12 Silly Toys Tray (変な物 12種)
+    rRect(20, 742, W - 40, 148, 24);
+    ctx.fillStyle = '#6c4632';
+    ctx.fill();
+    rRect(26, 748, W - 52, 136, 20);
+    ctx.fillStyle = '#8d5b3e';
+    ctx.fill();
+
+    const wantToy = getActiveChainStep() === 2;
+    for (let i = 0; i < 12; i++) {
+      const r = getToyCardRect(i);
+      const tDef = TOY_TYPES[i];
+      const isSel = state.selectedToyId === i;
+      const bob = wantToy ? Math.sin(state.time * 5 + i * 0.6) * 3 : 0;
+
+      ctx.save();
+      ctx.translate(0, bob);
+      rRect(r.x, r.y, r.w, r.h, 16);
+      ctx.fillStyle = tDef.bg;
+      ctx.fill();
+      ctx.strokeStyle = isSel ? '#ff4d6d' : tDef.accent;
+      ctx.lineWidth = isSel ? 5 : 2.8;
+      ctx.stroke();
+
+      drawToy(i, r.x + r.w / 2, r.y + r.h / 2, isSel ? 1.16 : 1.04, 0);
+      ctx.restore();
+    }
+
+    // Active Dragged Item Under Finger
+    if (state.drag) {
+      if (state.drag.kind === 'toy') {
+        drawToy(state.drag.toyId, state.drag.x, state.drag.y - 16, 1.38, -0.12);
+      } else if (state.drag.kind === 'garnish') {
+        drawGarnish(state.drag.kindName, state.drag.x, state.drag.y - 14, 1.45, 0);
+      } else if (state.drag.kind === 'piping') {
+        drawPipingBagIcon(state.drag.x + 28, state.drag.y - 26, 1.25);
+      }
+    }
+
+    // Sneaky Hand Recoil if spotted by Patissier!
+    if (state.sneakyHand.active) {
+      const u = 1 - state.sneakyHand.timer / 0.8;
+      const hx = state.sneakyHand.x;
+      const hy = state.sneakyHand.y + u * 180;
+      ctx.save();
+      ctx.globalAlpha = Math.max(0, 1 - u);
+      circle(hx, hy, 24);
+      ctx.fillStyle = '#ffd8be';
+      ctx.fill();
+      for (let f = -1.5; f <= 1.5; f++) {
+        circle(hx + f * 9, hy - 20, 6.5);
+        ctx.fill();
+      }
+      ctx.restore();
+    }
+
+    // Gentle Wordless Gesture Hint if idle for 4.5+ seconds
+    if (state.idleTime > 4.5 && !isChefWatching() && !state.drag) {
+      drawGentleFingerHint();
+    }
+  }
+
+  function drawPipingBagIcon(x, y, s = 1) {
+    ctx.save();
+    ctx.translate(x, y);
+    ctx.scale(s, s);
+    ctx.rotate(-0.55);
+
+    circle(-46, 0, 12);
+    ctx.fillStyle = '#ffffff';
+    ctx.fill();
+    circle(-38, -4, 9);
+    ctx.fill();
+
+    ctx.fillStyle = '#adb5bd';
+    ctx.beginPath();
+    ctx.moveTo(-36, -5);
+    ctx.lineTo(-20, -11);
+    ctx.lineTo(-20, 11);
+    ctx.lineTo(-36, 5);
+    ctx.closePath();
+    ctx.fill();
+
+    ctx.fillStyle = '#ff85a1';
+    ctx.beginPath();
+    ctx.moveTo(-20, -12);
+    ctx.lineTo(36, -30);
+    ctx.quadraticCurveTo(45, 0, 36, 30);
+    ctx.lineTo(-20, 12);
+    ctx.closePath();
+    ctx.fill();
+
+    ctx.strokeStyle = 'rgba(255,255,255,0.65)';
+    ctx.lineWidth = 5;
+    ctx.beginPath();
+    ctx.moveTo(-6, -12); ctx.lineTo(-6, 12);
+    ctx.moveTo(14, -20); ctx.lineTo(14, 20);
+    ctx.stroke();
+
+    ctx.restore();
+  }
+
+  function drawMiniCartIcon(x, y, s = 1) {
+    ctx.save();
+    ctx.translate(x, y);
+    ctx.scale(s, s);
+    rRect(-24, -30, 36, 18, 4);
+    ctx.fillStyle = '#fff5eb';
+    ctx.fill();
+    rRect(-24, -30, 36, 6, 3);
+    ctx.fillStyle = '#ff8fab';
+    ctx.fill();
+    circle(-6, -34, 4.5);
+    ctx.fillStyle = '#ff3b5c';
+    ctx.fill();
+    ctx.strokeStyle = '#9c6644';
+    ctx.lineWidth = 4;
+    ctx.beginPath();
+    ctx.moveTo(-34, -10);
+    ctx.lineTo(22, -10);
+    ctx.lineTo(30, -26);
+    ctx.moveTo(-26, -10);
+    ctx.lineTo(-26, 14);
+    ctx.lineTo(20, 14);
+    ctx.lineTo(20, -10);
+    ctx.stroke();
+    for (const wx of [-22, 16]) {
+      circle(wx, 20, 7);
+      ctx.fillStyle = '#495057';
+      ctx.fill();
+      circle(wx, 20, 3);
+      ctx.fillStyle = '#ffd43b';
+      ctx.fill();
+    }
+    ctx.restore();
+  }
+
+  function drawGentleFingerHint() {
+    const step = getActiveChainStep();
+    const u = (state.time * 0.75) % 1;
+    let fx = 625, fy = 580;
+    if (step === 0) {
+      const sp = state.biteGuideSpots[1] || { x: 625, y: 580 };
+      fx = sp.x;
+      fy = sp.y - Math.abs(Math.sin(state.time * 4)) * 16;
+    } else if (step === 2) {
+      const target = state.holes.find(h => h.toyId === null) || { x: 625, y: 580 };
+      const r = getToyCardRect(4);
+      fx = (r.x + 45) * (1 - u) + target.x * u;
+      fy = (r.y + 50) * (1 - u) + target.y * u;
+    } else if (step === 3) {
+      const target = state.holes.find(h => h.toyId !== null && h.protrusion > 0.24) || state.holes[0];
+      if (!target) return;
+      fx = target.x + Math.sin(state.time * 6) * 28;
+      fy = target.y + 10;
+    } else if (step === 4 && canServeCake()) {
+      fx = SERVE_RECT.x + 135;
+      fy = SERVE_RECT.y + 80 - Math.abs(Math.sin(state.time * 4)) * 16;
+    } else {
+      return;
+    }
+
+    ctx.save();
+    ctx.translate(fx, fy + 20);
+    ctx.globalAlpha = 0.72;
+    circle(0, -18, 16);
+    ctx.strokeStyle = '#ffd43b';
+    ctx.lineWidth = 3;
+    ctx.stroke();
+    rRect(-7, -18, 14, 26, 7);
+    ctx.fillStyle = '#ffffff';
+    ctx.fill();
+    circle(4, 10, 14);
+    ctx.fill();
+    ctx.restore();
+  }
+
+  // ---------------- Rendering: Cart Delivery Transition ----------------
+  function drawDeliveryScene() {
+    drawBakeryScene();
+    const cx = state.cartX;
+    ctx.save();
+    drawCakeAssembly(cx - 625, -26, 0.76, false);
+    rRect(cx - 210, 682, 420, 16, 8);
+    ctx.fillStyle = '#fab005';
+    ctx.fill();
+    ctx.strokeStyle = '#e67700';
+    ctx.lineWidth = 8;
+    ctx.beginPath();
+    ctx.moveTo(cx - 175, 696); ctx.lineTo(cx - 175, 795);
+    ctx.moveTo(cx + 175, 696); ctx.lineTo(cx + 175, 795);
+    ctx.moveTo(cx - 185, 760); ctx.lineTo(cx + 185, 760);
+    ctx.moveTo(cx - 210, 688); ctx.lineTo(cx - 245, 635);
+    ctx.stroke();
+    for (const wx of [cx - 165, cx + 165]) {
+      circle(wx, 812, 28);
+      ctx.fillStyle = '#343a40';
+      ctx.fill();
+      circle(wx, 812, 12);
+      ctx.fillStyle = '#ffd43b';
+      ctx.fill();
+    }
+    ctx.restore();
+  }
+
+  // ---------------- Rendering: Party Hall Scene (d) & Dramatic Bite Suspense ----------------
+  function drawPartyScene() {
+    // Festive Grand Party Hall Wallpaper
+    const bg = ctx.createLinearGradient(0, HUD_H, 0, H);
+    bg.addColorStop(0, '#3b245e');
+    bg.addColorStop(0.55, '#5f377a');
+    bg.addColorStop(1, '#3d224f');
+    ctx.fillStyle = bg;
+    ctx.fillRect(0, HUD_H, W, H - HUD_H);
+
+    // Velvet Stage Curtains
+    ctx.fillStyle = '#9e1946';
+    for (const side of [0, 1]) {
+      const sx = side === 0 ? 0 : W;
+      const dir = side === 0 ? 1 : -1;
+      const sway = Math.sin(state.time * 1.6 + side) * 6;
+      ctx.beginPath();
+      ctx.moveTo(sx, HUD_H);
+      ctx.lineTo(sx + dir * 128, HUD_H);
+      ctx.quadraticCurveTo(sx + dir * (92 + sway), 400, sx + dir * (62 + sway), H);
+      ctx.lineTo(sx, H);
+      ctx.closePath();
+      ctx.fill();
+    }
+
+    // Swaying Party Balloons
+    const balloonCols = ['#ff6b8b', '#ffd43b', '#4dabf7', '#51cf66', '#da77f2', '#ff922b'];
+    for (let b = 0; b < 8; b++) {
+      const bx = 135 + b * 144 + Math.sin(state.time * 1.8 + b) * 8;
+      const by = 148 + (b % 2) * 32 + Math.cos(state.time * 2.1 + b) * 7;
+      ctx.strokeStyle = 'rgba(255,255,255,0.45)';
+      ctx.lineWidth = 1.8;
+      ctx.beginPath();
+      ctx.moveTo(bx, by + 24);
+      ctx.quadraticCurveTo(bx + Math.sin(state.time * 3 + b) * 6, by + 50, bx, by + 74);
+      ctx.stroke();
+      ellipsePath(bx, by, 21, 26);
+      ctx.fillStyle = balloonCols[b % balloonCols.length];
+      ctx.fill();
+      ellipsePath(bx - 6, by - 8, 5, 8, -0.4);
+      ctx.fillStyle = 'rgba(255,255,255,0.4)';
+      ctx.fill();
+    }
+
+    // Warm Spotlight Cone on the Guest currently taking a bite!
+    if (state.partySpotlightGuest >= 0 && !state.partyFinished) {
+      const sg = state.guests[state.partySpotlightGuest];
+      if (sg) {
+        const spotG = ctx.createLinearGradient(sg.x, HUD_H, sg.x, sg.y + 130);
+        spotG.addColorStop(0, 'rgba(255, 243, 160, 0.35)');
+        spotG.addColorStop(1, 'rgba(255, 243, 160, 0.05)');
+        ctx.fillStyle = spotG;
+        ctx.beginPath();
+        ctx.moveTo(sg.x - 36, HUD_H);
+        ctx.lineTo(sg.x + 36, HUD_H);
+        ctx.lineTo(sg.x + 125, sg.y + 135);
+        ctx.lineTo(sg.x - 125, sg.y + 135);
+        ctx.closePath();
+        ctx.fill();
+      }
+    }
+
+    // ---- Draw 6 Expressive Party Guests ----
+    for (const g of state.guests) {
+      drawPartyGuest(g);
+    }
+
+    // Grand Banquet Table
+    ellipsePath(640, 628, 600, 152);
+    ctx.fillStyle = '#fff5f7';
+    ctx.fill();
+    ellipsePath(640, 620, 582, 138);
+    ctx.fillStyle = '#ffffff';
+    ctx.fill();
+    ctx.strokeStyle = '#ffc9d6';
+    ctx.lineWidth = 6;
+    ctx.stroke();
+
+    // Your Decorated Cake Displayed Center-Back on Party Table
+    drawCakeAssembly(15, -165, 0.44, false);
+
+    // Individual Plates, Large Slices, Fork Cutting & Popped-out Toys for all 6 Guests!
+    for (const g of state.guests) {
+      const px = g.x;
+      const py = g.y + 94;
+      ellipsePath(px, py, 60, 22);
+      ctx.fillStyle = '#e9ecef';
+      ctx.fill();
+      ellipsePath(px, py - 2, 50, 17);
+      ctx.fillStyle = '#ffffff';
+      ctx.fill();
+
+      const wobble = (g.phase === 'chewing' || g.phase === 'cutting') ? Math.sin(state.time * 30) * 4.5 : 0;
+      if (g.phase === 'waiting' || g.phase === 'cutting' || g.phase === 'chewing') {
+        ctx.save();
+        ctx.translate(px + wobble, py - 8);
+        // Large cake slice
+        ctx.fillStyle = '#edb462';
+        ctx.beginPath();
+        ctx.moveTo(-28, 8);
+        ctx.lineTo(28, 8);
+        ctx.lineTo(22, -20);
+        ctx.lineTo(-28, -5);
+        ctx.closePath();
+        ctx.fill();
+        ctx.fillStyle = '#e63950';
+        ctx.fillRect(-24, -1, 44, 3.5);
+        ctx.fillStyle = '#fffdf9';
+        ctx.beginPath();
+        ctx.moveTo(-29, -5);
+        ctx.lineTo(22, -21);
+        ctx.lineTo(28, -12);
+        ctx.lineTo(-20, 2);
+        ctx.closePath();
+        ctx.fill();
+        circle(10, -22, 7);
+        ctx.fillStyle = '#ff3b5c';
+        ctx.fill();
+
+        // Hint of peeking toy inside the slice right as the guest cuts/chews!
+        if (g.assignedHoles.length > 0 && (g.phase === 'cutting' || g.phase === 'chewing')) {
+          const h0 = g.assignedHoles[0];
+          if (h0.protrusion > 0.22) {
+            ctx.globalAlpha = 0.85;
+            drawToy(h0.toyId, 2, -4, 0.55, 0.2);
+            ctx.globalAlpha = 1;
+          }
+          // Thumping Heartbeat (ドキドキ演出！) above slice while chewing!
+          const beat = 1 + Math.abs(Math.sin(state.time * 16)) * 0.32;
+          ctx.save();
+          ctx.translate(0, -48);
+          ctx.scale(beat, beat);
+          drawHeart(0, 0, 14);
+          ctx.fillStyle = '#ff4d6d';
+          ctx.fill();
+          ctx.restore();
+        }
+
+        // Animated silver fork cutting down into the slice!
+        if (g.phase === 'cutting') {
+          const fy = -38 + g.forkAnim * 28;
+          ctx.strokeStyle = '#adb5bd';
+          ctx.lineWidth = 4;
+          ctx.beginPath();
+          ctx.moveTo(6, fy - 24);
+          ctx.lineTo(6, fy);
+          ctx.stroke();
+        }
+        ctx.restore();
+      } else if (g.phase === 'safe') {
+        for (const cx of [-12, 3, 14]) {
+          circle(px + cx, py - 3, 2.8);
+          ctx.fillStyle = '#e8a85a';
+          ctx.fill();
+        }
+        // Green sparkle secret-kept bubble showing the toy stayed safely hidden!
+        if (g.assignedHoles.length > 0) {
+          ctx.save();
+          ctx.translate(px + 34, py - 38);
+          circle(0, 0, 22);
+          ctx.fillStyle = 'rgba(47, 212, 130, 0.28)';
+          ctx.fill();
+          ctx.strokeStyle = '#2fd482';
+          ctx.lineWidth = 3;
+          ctx.stroke();
+          drawToy(g.assignedHoles[0].toyId, 0, 0, 0.62, 0);
+          ctx.restore();
+        }
+      } else if (g.phase === 'busted' && g.poppedToyId !== null) {
+        // Big Silly Toy springing out of the slice with joyful bounce!
+        const spin = g.toyFlyY < -5 ? state.time * 8 : 0.12;
+        // Soft glowing ring behind the popped toy
+        circle(px, py - 20 + g.toyFlyY, 34);
+        ctx.fillStyle = 'rgba(255, 224, 102, 0.45)';
+        ctx.fill();
+        drawToy(g.poppedToyId, px, py - 20 + g.toyFlyY, 1.48, spin);
+      }
+    }
+
+    // Grand Crown Celebration if ZERO toys busted!
+    if (state.partyFinished && !state.partyAnyBusted) {
+      const s = Math.min(1, state.partyCrownPop) * (1 + Math.sin(state.time * 5) * 0.05);
+      drawCakeCrown(640, 232, 2.2 * s, STAGES[state.stageIdx].tiers, ['#ff6b8b', '#4dabf7', '#9775fa'][state.stageIdx % 3]);
+    }
+
+    // Next Round Button showing the NEXT cake size (1-tier -> 2-tier -> 3-tier Evening!)
+    if (state.partyFinished) {
+      const nextStage = (state.stageIdx + 1) % STAGES.length;
+      const nextTiers = STAGES[nextStage].tiers;
+      const pulse = 1 + Math.sin(state.time * 5.5) * 0.05;
+      ctx.save();
+      ctx.translate(640, 804);
+      ctx.scale(pulse, pulse);
+      rRect(-135, -54, 270, 108, 54);
+      ctx.fillStyle = '#40c057';
+      ctx.fill();
+      ctx.strokeStyle = '#ffffff';
+      ctx.lineWidth = 6;
+      ctx.stroke();
+
+      // Preview icon of next stage's 1/2/3-tier cake right on the button!
+      for (let t = 0; t < nextTiers; t++) {
+        const tw = 46 - t * 12;
+        const ty = 14 - t * 13;
+        rRect(-62 - tw / 2, ty, tw, 12, 3);
+        ctx.fillStyle = '#fff5eb';
+        ctx.fill();
+        rRect(-62 - tw / 2, ty, tw, 4, 2);
+        ctx.fillStyle = '#ff8fab';
+        ctx.fill();
+      }
+
+      // Play Next Arrow
+      ctx.fillStyle = '#ffffff';
+      ctx.beginPath();
+      ctx.moveTo(4, -26);
+      ctx.lineTo(58, 0);
+      ctx.lineTo(4, 26);
+      ctx.closePath();
+      ctx.fill();
+      ctx.restore();
+    }
+  }
+
+  function drawPartyGuest(g) {
+    const anyBustedNow = state.partyAnyBusted;
+    const laughing = g.phase === 'busted' || (anyBustedNow && state.partyFinished);
+    const bounce = laughing
+      ? Math.abs(Math.sin(state.time * 13 + g.idx)) * 13
+      : (g.phase === 'chewing' || g.phase === 'cutting')
+      ? Math.sin(state.time * 20) * 3.5
+      : Math.sin(state.time * 2.2 + g.idx) * 3;
+
+    const x = g.x;
+    const y = g.y - bounce;
+    const d = g.def;
+
+    ctx.save();
+    ctx.translate(x, y);
+
+    rRect(-44, -2, 88, 94, 32);
+    ctx.fillStyle = d.shirt;
+    ctx.fill();
+
+    if (d.acc === 'pearls') {
+      ctx.fillStyle = '#fff9db';
+      for (let a = -2; a <= 2; a++) {
+        circle(a * 8, 8 + (4 - a * a) * 1.2, 3.5);
+        ctx.fill();
+      }
+    } else if (d.acc === 'bowtie') {
+      ctx.fillStyle = '#ff6b8b';
+      ctx.beginPath();
+      ctx.moveTo(0, 8); ctx.lineTo(-14, 0); ctx.lineTo(-14, 16); ctx.closePath();
+      ctx.moveTo(0, 8); ctx.lineTo(14, 0); ctx.lineTo(14, 16); ctx.closePath();
+      ctx.fill();
+    }
+
+    ctx.fillStyle = d.hair;
+    if (d.hat === 'buns') {
+      circle(-32, -56, 15); ctx.fill();
+      circle(32, -56, 15); ctx.fill();
+    }
+    circle(0, -40, 38);
+    ctx.fill();
+
+    circle(0, -35, 34);
+    ctx.fillStyle = d.skin;
+    ctx.fill();
+
+    ctx.fillStyle = d.hair;
+    ctx.beginPath();
+    ctx.arc(0, -43, 34, Math.PI * 1.08, Math.PI * 1.92);
+    ctx.closePath();
+    ctx.fill();
+
+    if (d.hat === 'party') {
+      ctx.fillStyle = '#ffd43b';
+      ctx.beginPath();
+      ctx.moveTo(-18, -66); ctx.lineTo(18, -66); ctx.lineTo(0, -108);
+      ctx.closePath();
+      ctx.fill();
+      circle(0, -109, 6);
+      ctx.fillStyle = '#ff6b8b';
+      ctx.fill();
+    } else if (d.hat === 'tophat') {
+      rRect(-28, -72, 56, 8, 4);
+      ctx.fillStyle = '#212529';
+      ctx.fill();
+      rRect(-20, -102, 40, 32, 5);
+      ctx.fill();
+    } else if (d.hat === 'ribbon') {
+      ctx.fillStyle = '#ff4d6d';
+      ellipsePath(-14, -72, 13, 8, -0.3); ctx.fill();
+      ellipsePath(14, -72, 13, 8, 0.3); ctx.fill();
+      circle(0, -72, 6); ctx.fill();
+    } else if (d.hat === 'beret') {
+      ellipsePath(4, -70, 28, 11, 0.15);
+      ctx.fillStyle = '#e03131';
+      ctx.fill();
+    }
+
+    circle(-20, -28, 6);
+    ctx.fillStyle = 'rgba(255, 107, 139, 0.55)';
+    ctx.fill();
+    circle(20, -28, 6);
+    ctx.fill();
+
+    // Expressions: Never angry or scary—only chewing suspense, happy sparkle, surprised giggle & big laugh!
+    if (laughing) {
+      ctx.strokeStyle = '#212529';
+      ctx.lineWidth = 3.2;
+      for (const ex of [-12, 12]) {
+        ctx.beginPath();
+        ctx.arc(ex, -38, 7, Math.PI * 1.12, Math.PI * 1.88);
+        ctx.stroke();
+      }
+      ctx.fillStyle = '#e03131';
+      ctx.beginPath();
+      ctx.arc(0, -24, 13, 0, Math.PI);
+      ctx.closePath();
+      ctx.fill();
+      drawNoteIcon(38, -74, 0.85, '#ffd43b');
+    } else if (g.phase === 'safe') {
+      for (const ex of [-12, 12]) {
+        drawStar(ex, -38, 4, 7, 3);
+        ctx.fillStyle = '#fab005';
+        ctx.fill();
+      }
+      ctx.strokeStyle = '#c92a2a';
+      ctx.lineWidth = 3;
+      ctx.beginPath();
+      ctx.arc(0, -26, 10, 0.15, Math.PI - 0.15);
+      ctx.stroke();
+    } else if (g.phase === 'chewing' || g.phase === 'cutting') {
+      for (const ex of [-12, 12]) {
+        circle(ex, -37, 5.2);
+        ctx.fillStyle = '#212529';
+        ctx.fill();
+      }
+      const puff = Math.sin(state.time * 22) * 3.5;
+      circle(11, -22, 6.5 + puff * 0.4);
+      ctx.fillStyle = d.skin;
+      ctx.fill();
+      ctx.strokeStyle = '#8d5524';
+      ctx.lineWidth = 2.6;
+      ctx.beginPath();
+      ctx.arc(0, -23, 6, 0.2, Math.PI - 0.2);
+      ctx.stroke();
+    } else {
+      const blink = Math.sin(state.time * 2.5 + g.idx * 1.9) > 0.96;
+      for (const ex of [-12, 12]) {
+        if (blink) {
+          ctx.strokeStyle = '#212529';
+          ctx.lineWidth = 2.8;
+          ctx.beginPath();
+          ctx.moveTo(ex - 5, -38); ctx.lineTo(ex + 5, -38);
+          ctx.stroke();
+        } else {
+          circle(ex, -38, 4.8);
+          ctx.fillStyle = '#212529';
+          ctx.fill();
+          circle(ex - 1.5, -39.5, 1.6);
+          ctx.fillStyle = '#fff';
+          ctx.fill();
+        }
+      }
+      ctx.strokeStyle = '#c92a2a';
+      ctx.lineWidth = 2.5;
+      ctx.beginPath();
+      ctx.arc(0, -26, 7, 0.2, Math.PI - 0.2);
+      ctx.stroke();
+    }
+
+    if (d.acc === 'mustache') {
+      ctx.fillStyle = d.hair;
+      ellipsePath(-8, -26, 9, 4, -0.2); ctx.fill();
+      ellipsePath(8, -26, 9, 4, 0.2); ctx.fill();
+    } else if (d.acc === 'glasses') {
+      ctx.strokeStyle = '#495057';
+      ctx.lineWidth = 2.2;
+      circle(-12, -38, 8.5); ctx.stroke();
+      circle(12, -38, 8.5); ctx.stroke();
+    }
+
+    if (laughing) {
+      const clap = Math.abs(Math.sin(state.time * 16 + g.idx)) * 10;
+      circle(-12 - clap, 32, 10);
+      ctx.fillStyle = d.skin;
+      ctx.fill();
+      circle(12 + clap, 32, 10);
+      ctx.fill();
+    } else {
+      circle(36, 26, 9);
+      ctx.fillStyle = d.skin;
+      ctx.fill();
+      ctx.strokeStyle = '#ced4da';
+      ctx.lineWidth = 3;
+      ctx.beginPath();
+      ctx.moveTo(36, 22); ctx.lineTo(36, -2);
+      ctx.moveTo(32, 2); ctx.lineTo(32, -5);
+      ctx.moveTo(40, 2); ctx.lineTo(40, -5);
+      ctx.stroke();
+    }
+
+    ctx.restore();
+  }
+
+  // ---------------- Rendering: SINGLE SLIM BRIGHT TOP BAR (1段の細い明るい帯に統合！) ----------------
+  function drawCakeCrown(x, y, s = 1, tiers = 1, jewel = '#ff6b8b') {
+    ctx.save();
+    ctx.translate(x, y);
+    ctx.scale(s, s);
+    ctx.fillStyle = '#ffd43b';
+    ctx.strokeStyle = '#e67700';
+    ctx.lineWidth = 2;
+    ctx.beginPath();
+    ctx.moveTo(-15, 9);
+    ctx.lineTo(-18, -7);
+    ctx.lineTo(-7, 1);
+    ctx.lineTo(0, -12);
+    ctx.lineTo(7, 1);
+    ctx.lineTo(18, -7);
+    ctx.lineTo(15, 9);
+    ctx.closePath();
+    ctx.fill();
+    ctx.stroke();
+    circle(0, 2, 3.5);
+    ctx.fillStyle = jewel;
+    ctx.fill();
+    for (let t = 0; t < tiers; t++) {
+      circle(-6 + t * 6, 6.5, 1.8);
+      ctx.fillStyle = '#ffffff';
+      ctx.fill();
+    }
+    ctx.restore();
+  }
+
+  function drawToothMarkIcon(x, y, s = 1, gold = false) {
+    ctx.save();
+    ctx.translate(x, y);
+    ctx.scale(s, s);
+    circle(0, 0, 9.5);
+    ctx.fillStyle = gold ? '#ffd43b' : '#f4a261';
+    ctx.fill();
+    for (let i = 0; i < 6; i++) {
+      const a = (i / 6) * Math.PI * 2;
+      circle(Math.cos(a) * 8, Math.sin(a) * 8, 3.1);
+      ctx.fillStyle = '#fff9f0';
+      ctx.fill();
+    }
+    circle(0, 0, 4.8);
+    ctx.fillStyle = gold ? '#f08c00' : '#e63950';
+    ctx.fill();
+    ctx.restore();
+  }
+
+  function drawHUD() {
+    // 1段の細い明るい帯 (58px tall warm cream bar — NO double stacked rows, NO dark purple box!)
+    const barG = ctx.createLinearGradient(0, 0, 0, HUD_H);
+    barG.addColorStop(0, '#fffaf2');
+    barG.addColorStop(1, '#f8ead8');
+    ctx.fillStyle = barG;
+    ctx.fillRect(0, 0, W, HUD_H);
+    ctx.fillStyle = '#e2c2a2';
+    ctx.fillRect(0, HUD_H - 3, W, 3);
+
+    // [A] Left (x: 12..136): 4 Stage Dots — (a)朝, (b)昼, (c)夕方(3段), (d)会場
+    const curSceneIdx = state.mode === 'party' ? 3 : state.stageIdx;
+    const stageCols = ['#74c0fc', '#ffd43b', '#ff922b', '#f06595'];
+    for (let s = 0; s < 4; s++) {
+      const sx = 28 + s * 32;
+      const sy = 29;
+      const active = curSceneIdx === s;
+      circle(sx, sy, active ? 14.5 : 11.5);
+      ctx.fillStyle = active ? stageCols[s] : '#efe3d5';
+      ctx.fill();
+      if (active) {
+        ctx.strokeStyle = '#d97706';
+        ctx.lineWidth = 2.4;
+        ctx.stroke();
+      }
+      if (s === 0) {
+        circle(sx, sy + 1, 5); ctx.fillStyle = '#fff3bf'; ctx.fill();
+        ctx.fillStyle = '#339af0'; ctx.fillRect(sx - 7, sy + 4, 14, 2.8);
+      } else if (s === 1) {
+        circle(sx, sy, 6); ctx.fillStyle = '#fff9db'; ctx.fill();
+      } else if (s === 2) {
+        // 3-tier mini cake silhouette on Evening badge!
+        ctx.fillStyle = active ? '#fff' : '#c97a53';
+        ctx.fillRect(sx - 7, sy + 2, 14, 4);
+        ctx.fillRect(sx - 5, sy - 2, 10, 4);
+        ctx.fillRect(sx - 3, sy - 6, 6, 4);
+      } else {
+        ellipsePath(sx, sy - 1, 4.5, 6); ctx.fillStyle = active ? '#fff' : '#da77f2'; ctx.fill();
+      }
+    }
+
+    // Subtle vertical divider
+    ctx.strokeStyle = '#e6ccb2';
+    ctx.lineWidth = 2;
+    ctx.beginPath();
+    ctx.moveTo(144, 11); ctx.lineTo(144, 47);
+    ctx.stroke();
+
+    // [B] Tooth-Mark Bite Strip (x: 152..372) — かじった回数の歯形
+    ctx.save();
+    ctx.translate(166, 29);
+    ellipsePath(0, 0, 11, 9);
+    ctx.fillStyle = '#ff5c77';
+    ctx.fill();
+    ctx.fillStyle = '#ffffff';
+    for (const tx of [-5, 0, 5]) {
+      rRect(tx - 2, -8, 4, 4.2, 1); ctx.fill();
+      rRect(tx - 2, 3.8, 4, 4.2, 1); ctx.fill();
+    }
+    ctx.restore();
+
+    const maxIcons = 10;
+    const megaCount = Math.floor(Math.max(0, state.biteMarksTotal - maxIcons) / 5);
+    const displayCount = Math.min(maxIcons, state.biteMarksTotal);
+    for (let i = 0; i < maxIcons; i++) {
+      const tx = 190 + i * 18.5;
+      if (i < displayCount) {
+        drawToothMarkIcon(tx, 29, 0.72, i < megaCount);
+      } else {
+        circle(tx, 29, 4.5);
+        ctx.fillStyle = 'rgba(210, 180, 150, 0.35)';
+        ctx.fill();
+      }
+    }
+
+    ctx.beginPath();
+    ctx.moveTo(378, 11); ctx.lineTo(378, 47);
+    ctx.stroke();
+
+    // [C] Small Bright Crown Row (x: 386..552) — 小さな冠を明るくコンパクトに並べる！
+    rRect(386, 9, 166, 40, 20);
+    ctx.fillStyle = '#fff3d6';
+    ctx.fill();
+    ctx.strokeStyle = '#ffd43b';
+    ctx.lineWidth = 2;
+    ctx.stroke();
+
+    drawCakeCrown(404, 29, 0.56, 1, '#adb5bd');
+    for (let i = 0; i < 7; i++) {
+      const cx = 427 + i * 17.5;
+      if (i < state.crownsEarned.length) {
+        const c = state.crownsEarned[state.crownsEarned.length - 1 - i];
+        drawCakeCrown(cx, 29, 0.55, c.tiers, c.jewel);
+      } else {
+        circle(cx, 30, 3.2);
+        ctx.fillStyle = 'rgba(230, 175, 60, 0.32)';
+        ctx.fill();
+      }
+    }
+
+    // [D] Popped-Out Silly Toys Mini Strip (x: 560..862) — バレた時に出てきた変な物の絵
+    rRect(560, 9, 302, 40, 20);
+    ctx.fillStyle = '#fff8eb';
+    ctx.fill();
+    ctx.strokeStyle = '#f3d9b1';
+    ctx.lineWidth = 2;
+    ctx.stroke();
+
+    const foundSet = new Set(state.bustedToysHistory);
+    for (let i = 0; i < 12; i++) {
+      const tx = 577 + i * 24.3;
+      const ty = 29;
+      if (foundSet.has(i)) {
+        circle(tx, ty, 10.5);
+        ctx.fillStyle = TOY_TYPES[i].bg;
+        ctx.fill();
+        drawToy(i, tx, ty, 0.42, 0);
+      } else {
+        circle(tx, ty, 4);
+        ctx.fillStyle = 'rgba(190, 165, 140, 0.32)';
+        ctx.fill();
+      }
+    }
+
+    // [E] Compact 6-Step Chain + Protrusion Color Dot (x: 870..1218) — 一続きの連鎖と蓄積色
+    rRect(870, 9, 348, 40, 20);
+    ctx.fillStyle = '#ffffff';
+    ctx.fill();
+    ctx.strokeStyle = '#ead4be';
+    ctx.lineWidth = 2;
+    ctx.stroke();
+
+    const activeChain = getActiveChainStep();
+    for (let c = 0; c < 6; c++) {
+      const cx = 894 + c * 50;
+      const cy = 29;
+      if (c < 5) {
+        ctx.strokeStyle = c < activeChain ? '#40c057' : '#dee2e6';
+        ctx.lineWidth = 2.6;
+        ctx.beginPath();
+        ctx.moveTo(cx + 13, cy);
+        ctx.lineTo(cx + 37, cy);
+        ctx.stroke();
+      }
+      const isCur = c === activeChain && state.mode !== 'title';
+      const pulse = isCur ? 1 + Math.sin(state.time * 7) * 0.12 : 1;
+      ctx.save();
+      ctx.translate(cx, cy);
+      ctx.scale(pulse, pulse);
+      circle(0, 0, 12.5);
+      ctx.fillStyle = isCur ? '#ffd43b' : c < activeChain ? '#d3f9d8' : '#f1f3f5';
+      ctx.fill();
+      ctx.strokeStyle = isCur ? '#f08c00' : c < activeChain ? '#40c057' : '#ced4da';
+      ctx.lineWidth = 2;
+      ctx.stroke();
+
+      if (c === 0) {
+        ellipsePath(0, 0, 6.5, 5); ctx.fillStyle = '#ff4d6d'; ctx.fill();
+        ctx.fillStyle = '#fff'; ctx.fillRect(-3.5, -4, 3, 2.8); ctx.fillRect(0.5, -4, 3, 2.8);
+      } else if (c === 1) {
+        drawToothMarkIcon(0, 0, 0.65, false);
+      } else if (c === 2) {
+        drawToy(4, 0, 0, 0.34, 0);
+      } else if (c === 3) {
+        circle(0, 2, 6); ctx.fillStyle = '#ffffff'; ctx.fill();
+        circle(0, -3, 3.8); ctx.fill();
+        circle(0, -6, 2); ctx.fillStyle = '#ff4d6d'; ctx.fill();
+      } else if (c === 4) {
+        drawMiniCartIcon(2, 2, 0.28);
+      } else {
+        circle(0, 0, 6.5); ctx.fillStyle = '#ffd8be'; ctx.fill();
+        ctx.strokeStyle = '#e03131'; ctx.lineWidth = 1.6;
+        ctx.beginPath(); ctx.arc(0, 1, 3.5, 0.1, Math.PI - 0.1); ctx.stroke();
+      }
+      ctx.restore();
+    }
+
+    // Protrusion Color Indicator Dot on right end of Chain Pill
+    const hasStuffed = state.holes.some(h => h.toyId !== null);
+    const pVal = getOverallProtrusion();
+    const pCol = hasStuffed ? protrusionColor(pVal) : '#dee2e6';
+    circle(1192, 29, 12);
+    ctx.fillStyle = pCol;
+    ctx.fill();
+    ctx.strokeStyle = '#ffffff';
+    ctx.lineWidth = 2.5;
+    ctx.stroke();
+
+    // [F] Sound Mute Toggle Button (x: 1226..1268)
+    rRect(MUTE_RECT.x, MUTE_RECT.y, MUTE_RECT.w, MUTE_RECT.h, 12);
+    ctx.fillStyle = '#ebd4bc';
+    ctx.fill();
+    ctx.fillStyle = '#6c4632';
+    ctx.beginPath();
+    ctx.moveTo(1236, 25);
+    ctx.lineTo(1243, 25);
+    ctx.lineTo(1251, 18);
+    ctx.lineTo(1251, 40);
+    ctx.lineTo(1243, 33);
+    ctx.lineTo(1236, 33);
+    ctx.closePath();
+    ctx.fill();
+    if (muted) {
+      ctx.strokeStyle = '#e03131';
+      ctx.lineWidth = 3;
+      ctx.beginPath();
+      ctx.moveTo(1254, 23); ctx.lineTo(1263, 35);
+      ctx.moveTo(1263, 23); ctx.lineTo(1254, 35);
+      ctx.stroke();
+    } else {
+      ctx.strokeStyle = '#f08c00';
+      ctx.lineWidth = 2.4;
+      ctx.beginPath();
+      ctx.arc(1252, 29, 7, -0.7, 0.7);
+      ctx.stroke();
+    }
+
+    // Flying Badges Animation Layer
+    for (const b of state.flyingBadges) {
+      const u = 1 - Math.pow(1 - b.t, 3);
+      const bx = b.x + (b.tx - b.x) * u;
+      const by = b.y + (b.ty - b.y) * u - Math.sin(u * Math.PI) * 85;
+      if (b.kind === 'tooth') drawToothMarkIcon(bx, by, 1.15, true);
+      else if (b.kind === 'toy') drawToy(b.toyId, bx, by, 1.0, u * 4);
+      else if (b.kind === 'crown') drawCakeCrown(bx, by, 1.15, b.crown.tiers, b.crown.jewel);
+    }
+  }
+
+  // ---------------- Rendering: Wordless Illustrated Title Overlay ----------------
+  function drawTitleOverlay() {
+    ctx.fillStyle = 'rgba(32, 18, 14, 0.45)';
+    ctx.fillRect(0, HUD_H, W, H - HUD_H);
+
+    const cardBob = Math.sin(state.time * 2.2) * 5;
+    ctx.save();
+    ctx.translate(640, 480 + cardBob);
+
+    rRect(-330, -250, 660, 500, 44);
+    ctx.fillStyle = '#fff8f0';
+    ctx.fill();
+    ctx.strokeStyle = '#ff8fab';
+    ctx.lineWidth = 10;
+    ctx.stroke();
+
+    ellipsePath(0, 62, 195, 24);
+    ctx.fillStyle = '#e2e8f0';
+    ctx.fill();
+    rRect(-155, -75, 310, 132, 18);
+    ctx.fillStyle = '#fff3e6';
+    ctx.fill();
+    ellipsePath(0, -72, 155, 26);
+    ctx.fillStyle = '#ffb3c6';
+    ctx.fill();
+    ellipsePath(0, -73, 142, 20);
+    ctx.fillStyle = '#ffe8d6';
+    ctx.fill();
+
+    drawGarnish('strawberry', -95, -82, 1.25, -0.1);
+    drawGarnish('kiwi', -35, -86, 1.15, 0.2);
+    drawGarnish('pansy', 35, -88, 1.2, 0);
+    drawGarnish('macaron', 95, -82, 1.2, 0.1);
+
+    circle(-18, -6, 48);
+    ctx.fillStyle = '#d99143';
+    ctx.fill();
+    drawToy(4, -28, -14 + Math.sin(state.time * 4) * 4, 1.35, -0.18);
+    drawToy(0, 22, -4 + Math.cos(state.time * 4) * 4, 1.15, 0.25);
+    circle(-4, 14, 24);
+    ctx.fillStyle = '#ffffff';
+    ctx.fill();
+    circle(22, 16, 20);
+    ctx.fill();
+    circle(-28, 18, 19);
+    ctx.fill();
+
+    drawPipingBagIcon(155, -55 + Math.sin(state.time * 3.5) * 8, 1.35);
+
+    const pScale = 1 + Math.sin(state.time * 5) * 0.06;
+    ctx.save();
+    ctx.translate(0, 168);
+    ctx.scale(pScale, pScale);
+    rRect(-125, -56, 250, 112, 56);
+    ctx.fillStyle = '#40c057';
+    ctx.fill();
+    ctx.strokeStyle = '#ffffff';
+    ctx.lineWidth = 7;
+    ctx.stroke();
+
+    ctx.fillStyle = '#ffffff';
+    ctx.beginPath();
+    ctx.moveTo(-22, -32);
+    ctx.lineTo(42, 0);
+    ctx.lineTo(-22, 32);
+    ctx.closePath();
+    ctx.fill();
+    ctx.restore();
+
+    ctx.restore();
+  }
+
+  function drawParticles() {
+    for (const pt of state.particles) {
+      ctx.save();
+      ctx.globalAlpha = Math.max(0, pt.life / pt.maxLife);
+      ctx.fillStyle = pt.color;
+      if (pt.star) {
+        drawStar(pt.x, pt.y, 5, pt.r * 1.5, pt.r * 0.7);
+      } else {
+        circle(pt.x, pt.y, pt.r);
+      }
+      ctx.fill();
+      ctx.restore();
+    }
+  }
+
+  // ---------------- Main Animation Loop ----------------
+  let lastTs = performance.now();
+  function frame(ts) {
+    const dt = Math.min(0.05, Math.max(0.001, (ts - lastTs) / 1000));
+    lastTs = ts;
+
+    update(dt);
+
+    ctx.save();
+    ctx.scale(dpr, dpr);
+    ctx.clearRect(0, 0, W, H);
+
+    if (state.mode === 'title') {
+      drawBakeryScene();
+      drawCakeAssembly(0, 0, 1, false);
+      drawHUD();
+      drawTitleOverlay();
+    } else if (state.mode === 'bakery') {
+      drawBakeryScene();
+      drawCakeAssembly(0, 0, 1, true);
+      drawBakeryStations();
+      drawParticles();
+      drawHUD();
+    } else if (state.mode === 'delivering') {
+      drawDeliveryScene();
+      drawParticles();
+      drawHUD();
+    } else if (state.mode === 'party') {
+      drawPartyScene();
+      drawParticles();
+      drawHUD();
+    }
+
+    ctx.restore();
+    requestAnimationFrame(frame);
+  }
+
+  requestAnimationFrame(frame);
+})();
+</script>
+</body>
+</html>
