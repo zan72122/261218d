@@ -1,0 +1,2876 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no">
+<title>つみきころし</title>
+<style>
+  * {
+    box-sizing: border-box;
+    margin: 0;
+    padding: 0;
+    -webkit-touch-callout: none;
+    -webkit-user-select: none;
+    user-select: none;
+  }
+  html, body {
+    width: 100%;
+    height: 100%;
+    overflow: hidden;
+    background: #221a16;
+    touch-action: none;
+  }
+  #wrap {
+    width: 100%;
+    height: 100%;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+  }
+  canvas {
+    display: block;
+    touch-action: none;
+    box-shadow: 0 12px 40px rgba(0,0,0,0.6);
+  }
+</style>
+</head>
+<body>
+<div id="wrap">
+  <canvas id="game"></canvas>
+</div>
+<script>
+(() => {
+  'use strict';
+
+  const W = 1280;
+  const H = 800;
+  // (3) 下のコレクション帯を大きく拡大（高さ152px確保し、126x120pxの大判写真を並べる）
+  const COLLECTION_Y = 648;
+  // 手前の広い床エリア（机の手前側に崩れた積み木とドミノの山が大きく広がり高く積み上がる）
+  const FORE_FLOOR_Y = 636;
+  const BACK_FLOOR_Y = 588;
+  // 中央の塔の土台（机）を少し高めに配置し、手前の床の山が机を隠さずダイナミックに盛り上がるレイアウト
+  const TABLE_X = 295;
+  const TABLE_W = 545;
+  const TABLE_RIGHT = TABLE_X + TABLE_W; // 840
+  const TABLE_Y = 486;
+
+  const canvas = document.getElementById('game');
+  const ctx = canvas.getContext('2d');
+
+  // 手前の床に蓄積した崩れ山の焼き付け用オフスクリーンCanvas（机やロボットより手前に描画）
+  const pileCanvas = document.createElement('canvas');
+  pileCanvas.width = W;
+  pileCanvas.height = H;
+  const pileCtx = pileCanvas.getContext('2d');
+
+  let dpr = Math.min(window.devicePixelRatio || 1, 2);
+
+  function resize() {
+    dpr = Math.min(window.devicePixelRatio || 1, 2);
+    const ww = window.innerWidth;
+    const wh = window.innerHeight;
+    const ratio = W / H;
+    let cw = ww;
+    let ch = ww / ratio;
+    if (ch > wh) {
+      ch = wh;
+      cw = wh * ratio;
+    }
+    canvas.style.width = cw + 'px';
+    canvas.style.height = ch + 'px';
+    canvas.width = Math.round(W * dpr);
+    canvas.height = Math.round(H * dpr);
+  }
+  window.addEventListener('resize', resize);
+  resize();
+
+  // ---------------- WebAudio 合成音 ----------------
+  let audioCtx = null;
+  let masterGain = null;
+  let lastClackTime = 0;
+  let dominoChainPitch = 0;
+
+  function ensureAudio() {
+    if (!audioCtx) {
+      const AC = window.AudioContext || window.webkitAudioContext;
+      if (!AC) return;
+      audioCtx = new AC();
+      masterGain = audioCtx.createGain();
+      masterGain.gain.value = 0.22;
+      masterGain.connect(audioCtx.destination);
+    }
+    if (audioCtx && audioCtx.state === 'suspended') {
+      audioCtx.resume();
+    }
+  }
+
+  function playTone(freq, endFreq, dur, type = 'sine', vol = 0.25, delay = 0) {
+    if (!audioCtx) return;
+    const t0 = audioCtx.currentTime + delay;
+    const osc = audioCtx.createOscillator();
+    const g = audioCtx.createGain();
+    osc.type = type;
+    osc.frequency.setValueAtTime(Math.max(30, freq), t0);
+    if (endFreq !== freq) {
+      osc.frequency.exponentialRampToValueAtTime(Math.max(30, endFreq), t0 + dur);
+    }
+    g.gain.setValueAtTime(0.001, t0);
+    g.gain.linearRampToValueAtTime(vol, t0 + 0.008);
+    g.gain.exponentialRampToValueAtTime(0.0008, t0 + dur);
+    osc.connect(g);
+    g.connect(masterGain);
+    osc.start(t0);
+    osc.stop(t0 + dur + 0.02);
+  }
+
+  function playNoise(dur, vol = 0.18, filterFreq = 900, delay = 0) {
+    if (!audioCtx) return;
+    const t0 = audioCtx.currentTime + delay;
+    const len = Math.max(1, Math.floor(audioCtx.sampleRate * dur));
+    const buf = audioCtx.createBuffer(1, len, audioCtx.sampleRate);
+    const data = buf.getChannelData(0);
+    for (let i = 0; i < len; i++) {
+      data[i] = (Math.random() * 2 - 1) * Math.exp(-i / (len * 0.45));
+    }
+    const src = audioCtx.createBufferSource();
+    src.buffer = buf;
+    const filt = audioCtx.createBiquadFilter();
+    filt.type = 'bandpass';
+    filt.frequency.value = filterFreq;
+    const g = audioCtx.createGain();
+    g.gain.setValueAtTime(vol, t0);
+    g.gain.exponentialRampToValueAtTime(0.001, t0 + dur);
+    src.connect(filt);
+    filt.connect(g);
+    g.connect(masterGain);
+    src.start(t0);
+  }
+
+  function sfxPlaceBlock() {
+    const base = 540 + Math.random() * 190;
+    playTone(base, base * 1.15, 0.06, 'triangle', 0.14);
+  }
+
+  function sfxGrabBall(kind) {
+    const f = kind === 0 ? 680 : kind === 1 ? 320 : 220;
+    playTone(f, f * 1.35, 0.085, 'sine', 0.24);
+  }
+
+  function sfxLaunchBall(kind) {
+    if (kind === 0) playTone(520, 880, 0.12, 'sine', 0.22);
+    else if (kind === 1) playTone(210, 95, 0.2, 'triangle', 0.32);
+    else playTone(150, 72, 0.25, 'sawtooth', 0.26);
+  }
+
+  function sfxRollTick(kind) {
+    const f = kind === 0 ? 360 : kind === 1 ? 150 : 115;
+    playTone(f, f * 0.85, 0.04, 'sine', 0.09);
+  }
+
+  function sfxWoodHit(intensity = 1, isDomino = false) {
+    if (!audioCtx) return;
+    const now = audioCtx.currentTime;
+    if (now - lastClackTime < 0.016) return;
+    lastClackTime = now;
+    if (isDomino) {
+      dominoChainPitch = Math.min(24, dominoChainPitch + 1);
+      const f = 430 * Math.pow(1.038, dominoChainPitch);
+      playTone(f, f * 0.85, 0.055, 'triangle', Math.min(0.28, 0.14 + intensity * 0.05));
+    } else {
+      const f = 230 + Math.random() * 260;
+      playTone(f, f * 0.65, 0.075, 'triangle', Math.min(0.3, 0.13 * intensity));
+      if (intensity > 1.25) playNoise(0.075, 0.13, 720);
+    }
+  }
+
+  function sfxHeavyThud(mass) {
+    playTone(125 - mass * 4, 46, 0.2, 'sine', 0.36);
+    playNoise(0.12, 0.19, 320);
+  }
+
+  function sfxRobotPanic() {
+    playTone(680, 300, 0.22, 'sawtooth', 0.18, 0.0);
+    playTone(520, 220, 0.26, 'sawtooth', 0.18, 0.13);
+    playTone(380, 165, 0.34, 'triangle', 0.20, 0.27);
+  }
+
+  function sfxCollectCard() {
+    playTone(587, 587, 0.09, 'sine', 0.22, 0);
+    playTone(880, 932, 0.19, 'sine', 0.24, 0.08);
+  }
+
+  function sfxFirework() {
+    playTone(320, 980, 0.18, 'sine', 0.18, 0);
+    playNoise(0.34, 0.28, 1450, 0.11);
+    playTone(1120, 600, 0.26, 'triangle', 0.16, 0.14);
+  }
+
+  // ---------------- パレット＆手前床の堆積山システム ----------------
+  const BLOCK_COLORS = [
+    '#E9574E', '#F4A63B', '#F5D042', '#52B765',
+    '#4AA3DF', '#8E6CE0', '#EE78A8', '#44C0B6'
+  ];
+  const WOOD_NATURAL = '#E6C294';
+
+  // 手前の床（x: 90 .. 1180）に広がる崩れ山の高さマップ
+  const HEIGHT_BINS = 128;
+  const floorHeights = new Float32Array(HEIGHT_BINS);
+  for (let i = 0; i < HEIGHT_BINS; i++) {
+    floorHeights[i] = FORE_FLOOR_Y - 6;
+  }
+
+  function getFloorAt(x) {
+    const idx = Math.max(0, Math.min(HEIGHT_BINS - 1, Math.floor((x / W) * HEIGHT_BINS)));
+    return floorHeights[idx];
+  }
+
+  function raiseFloorAt(x, amount) {
+    const idx = Math.max(3, Math.min(HEIGHT_BINS - 4, Math.floor((x / W) * HEIGHT_BINS)));
+    // 崩すたびに山が目に見えて高くなる（机の天板あたりまでダイナミックに盛り上がれる）
+    const maxMountainPeakY = TABLE_Y - 12;
+    const kernel = [0.22, 0.52, 0.82, 1.0, 0.82, 0.52, 0.22];
+    for (let k = -3; k <= 3; k++) {
+      const bi = idx + k;
+      if (bi >= 1 && bi < HEIGHT_BINS - 1) {
+        floorHeights[bi] = Math.max(maxMountainPeakY, floorHeights[bi] - amount * kernel[k + 3]);
+      }
+    }
+  }
+
+  // ---------------- ゲーム状態 ----------------
+  let gameTime = 0;
+  let stageLevel = 1;       // 1..4
+  let collapseCount = 0;
+  let eveningFactor = 0;    // 0:昼 〜 1:夕方＆明かり点灯
+  let targetEvening = 0;
+
+  let blueprint = [];
+  let towerPieces = [];
+  let fallingDebris = [];
+  let bakedDebrisCount = 0;
+  let supplyBlocks = [];
+  let conveyorBlocks = [];
+
+  let panicTimer = 0;
+  let bigPanicBannerTimer = 0; // (1) 崩れた時に画面に出る「頭を抱える大きなロボット絵」タイマー
+  let bigPanicColor = '#E85D56';
+  let bigPanicAccent = '#FFD166';
+  let rebuildCooldown = 0;
+  let collapseTriggered = false;
+  let currentStageSnapshotArmed = true;
+  let extraTopTimer = 0;
+  let extraTopCount = 0;
+
+  let particles = [];
+  let collectionCards = [];
+  let flyingCards = [];
+
+  // ---------------- 資材棚（常時26個）初期化 ----------------
+  function initSupplyShelf() {
+    supplyBlocks = [];
+    const shelves = [
+      { y: 300, count: 9, domino: false },
+      { y: 392, count: 9, domino: true },
+      { y: 478, count: 8, domino: false }
+    ];
+    let cIdx = 0;
+    for (const sh of shelves) {
+      for (let i = 0; i < sh.count; i++) {
+        const isDom = sh.domino || (i % 3 === 1);
+        const w = isDom ? 10 : 20;
+        const h = isDom ? 34 : 20;
+        supplyBlocks.push({
+          x: 28 + i * 21,
+          y: sh.y - h / 2,
+          w,
+          h,
+          color: BLOCK_COLORS[cIdx++ % BLOCK_COLORS.length],
+          isDomino: isDom,
+          flash: 0
+        });
+      }
+    }
+    conveyorBlocks = [
+      { x: 25, w: 22, h: 18, color: BLOCK_COLORS[0] },
+      { x: 85, w: 10, h: 32, color: BLOCK_COLORS[3] },
+      { x: 145, w: 20, h: 20, color: BLOCK_COLORS[5] }
+    ];
+  }
+
+  // ---------------- 4段階のブループリント生成 ----------------
+  let nextPieceId = 1;
+
+  function makeBP(x, y, w, h, type, color, stageReq = 1) {
+    return {
+      id: nextPieceId++,
+      tx: x,
+      ty: y,
+      w,
+      h,
+      type,
+      color,
+      stageReq,
+      placed: false,
+      pieceRef: null
+    };
+  }
+
+  function buildBlueprintForStage(targetStage) {
+    const list = [];
+    let ci = collapseCount * 3;
+    const col = () => BLOCK_COLORS[(ci++) % BLOCK_COLORS.length];
+
+    if (targetStage === 1) {
+      // (1) 小さな積み木の塔＋右端からの導入ドミノ列（44ピース）
+      for (let i = 0; i < 12; i++) {
+        list.push(makeBP(822 - i * 19, TABLE_Y - 21, 10, 42, 'domino', col(), 1));
+      }
+      const cx = 495;
+      for (let i = 0; i < 6; i++) {
+        list.push(makeBP(cx - 85 + i * 34, TABLE_Y - 23, 18, 46, 'pillar', col(), 1));
+      }
+      for (let i = 0; i < 3; i++) {
+        list.push(makeBP(cx - 68 + i * 68, TABLE_Y - 53, 64, 14, 'plank', WOOD_NATURAL, 1));
+      }
+      for (let i = 0; i < 5; i++) {
+        list.push(makeBP(cx - 68 + i * 34, TABLE_Y - 76, 22, 32, 'block', col(), 1));
+      }
+      for (let i = 0; i < 3; i++) {
+        list.push(makeBP(cx - 51 + i * 51, TABLE_Y - 100, 46, 14, 'plank', col(), 1));
+      }
+      for (let i = 0; i < 4; i++) {
+        list.push(makeBP(cx - 51 + i * 34, TABLE_Y - 126, 16, 38, 'pillar', col(), 1));
+      }
+      for (let i = 0; i < 2; i++) {
+        list.push(makeBP(cx - 34 + i * 68, TABLE_Y - 152, 62, 14, 'plank', WOOD_NATURAL, 1));
+      }
+      for (let i = 0; i < 3; i++) {
+        list.push(makeBP(cx - 34 + i * 34, TABLE_Y - 173, 24, 28, 'block', col(), 1));
+      }
+      list.push(makeBP(cx, TABLE_Y - 194, 76, 14, 'plank', col(), 1));
+      list.push(makeBP(cx - 22, TABLE_Y - 215, 22, 28, 'arch', col(), 1));
+      list.push(makeBP(cx + 22, TABLE_Y - 215, 22, 28, 'arch', col(), 1));
+      list.push(makeBP(cx, TABLE_Y - 236, 56, 14, 'plank', WOOD_NATURAL, 1));
+      list.push(makeBP(cx - 24, TABLE_Y - 256, 26, 28, 'roof', col(), 1));
+      list.push(makeBP(cx + 24, TABLE_Y - 256, 26, 28, 'roof', col(), 1));
+    } else if (targetStage === 2) {
+      // (2) ドミノがずらりと並ぶ中くらいの作（56ピース）
+      for (let i = 0; i < 19; i++) {
+        list.push(makeBP(824 - i * 18.5, TABLE_Y - 22, 10, 44, 'domino', col(), 2));
+      }
+      const cx = 425;
+      for (let i = 0; i < 6; i++) {
+        list.push(makeBP(cx - 80 + i * 32, TABLE_Y - 25, 16, 50, 'pillar', col(), 2));
+      }
+      for (let i = 0; i < 3; i++) {
+        list.push(makeBP(cx - 64 + i * 64, TABLE_Y - 57, 60, 14, 'plank', WOOD_NATURAL, 2));
+      }
+      for (let i = 0; i < 5; i++) {
+        list.push(makeBP(cx - 64 + i * 32, TABLE_Y - 87, 16, 46, 'pillar', col(), 2));
+      }
+      for (let i = 0; i < 2; i++) {
+        list.push(makeBP(cx - 38 + i * 76, TABLE_Y - 117, 72, 14, 'plank', col(), 2));
+      }
+      for (let i = 0; i < 6; i++) {
+        list.push(makeBP(cx + 62 - i * 24, TABLE_Y - 142, 9, 36, 'domino', col(), 2));
+      }
+      for (let i = 0; i < 3; i++) {
+        list.push(makeBP(cx - 36 + i * 36, TABLE_Y - 148, 18, 48, 'pillar', col(), 2));
+      }
+      list.push(makeBP(cx, TABLE_Y - 179, 96, 14, 'plank', WOOD_NATURAL, 2));
+      for (let i = 0; i < 3; i++) {
+        list.push(makeBP(cx - 30 + i * 30, TABLE_Y - 204, 20, 36, 'block', col(), 2));
+      }
+      list.push(makeBP(cx, TABLE_Y - 229, 80, 14, 'plank', col(), 2));
+      list.push(makeBP(cx - 18, TABLE_Y - 254, 18, 36, 'pillar', col(), 2));
+      list.push(makeBP(cx + 18, TABLE_Y - 254, 18, 36, 'pillar', col(), 2));
+      list.push(makeBP(cx, TABLE_Y - 279, 58, 14, 'plank', WOOD_NATURAL, 2));
+      list.push(makeBP(cx, TABLE_Y - 304, 36, 36, 'roof', col(), 2));
+      for (let i = 0; i < 5; i++) {
+        list.push(makeBP(316 + i * 16, TABLE_Y - 20, 9, 40, 'domino', col(), 2));
+      }
+    } else if (targetStage === 3) {
+      // (3) 高い塔と橋の大作（夕方になり明かりが灯る！ 70ピース）
+      for (let i = 0; i < 10; i++) {
+        list.push(makeBP(824 - i * 18, TABLE_Y - 22, 10, 44, 'domino', col(), 3));
+      }
+      const towers = [615, 405];
+      for (const tx of towers) {
+        for (let i = -1; i <= 1; i++) {
+          list.push(makeBP(tx + i * 32, TABLE_Y - 26, 16, 52, 'pillar', col(), 3));
+        }
+        list.push(makeBP(tx, TABLE_Y - 59, 88, 14, 'plank', WOOD_NATURAL, 3));
+        for (let i = -1; i <= 1; i++) {
+          list.push(makeBP(tx + i * 30, TABLE_Y - 91, 16, 50, 'pillar', col(), 3));
+        }
+        list.push(makeBP(tx, TABLE_Y - 123, 86, 14, 'plank', col(), 3));
+        list.push(makeBP(tx - 24, TABLE_Y - 154, 16, 48, 'pillar', col(), 3));
+        list.push(makeBP(tx + 24, TABLE_Y - 154, 16, 48, 'pillar', col(), 3));
+        list.push(makeBP(tx, TABLE_Y - 185, 76, 14, 'plank', WOOD_NATURAL, 3));
+      }
+      list.push(makeBP(510, TABLE_Y - 26, 22, 52, 'arch', col(), 3));
+      list.push(makeBP(510, TABLE_Y - 77, 18, 50, 'pillar', col(), 3));
+      list.push(makeBP(510, TABLE_Y - 109, 124, 14, 'plank', WOOD_NATURAL, 3));
+      list.push(makeBP(475, TABLE_Y - 147, 16, 62, 'pillar', col(), 3));
+      list.push(makeBP(545, TABLE_Y - 147, 16, 62, 'pillar', col(), 3));
+      list.push(makeBP(445, TABLE_Y - 199, 84, 14, 'plank', col(), 3));
+      list.push(makeBP(510, TABLE_Y - 199, 84, 14, 'plank', WOOD_NATURAL, 3));
+      list.push(makeBP(575, TABLE_Y - 199, 84, 14, 'plank', col(), 3));
+
+      for (let i = 0; i < 9; i++) {
+        list.push(makeBP(624 - i * 28, TABLE_Y - 224, 9, 36, 'domino', col(), 3));
+      }
+
+      const sx = 405;
+      list.push(makeBP(sx - 22, TABLE_Y - 229, 16, 48, 'pillar', col(), 3));
+      list.push(makeBP(sx + 22, TABLE_Y - 229, 16, 48, 'pillar', col(), 3));
+      list.push(makeBP(sx, TABLE_Y - 260, 68, 14, 'plank', col(), 3));
+      list.push(makeBP(sx - 18, TABLE_Y - 289, 16, 44, 'pillar', col(), 3));
+      list.push(makeBP(sx + 18, TABLE_Y - 289, 16, 44, 'pillar', col(), 3));
+      list.push(makeBP(sx, TABLE_Y - 318, 56, 14, 'plank', WOOD_NATURAL, 3));
+      list.push(makeBP(sx, TABLE_Y - 344, 26, 38, 'block', col(), 3));
+      list.push(makeBP(sx, TABLE_Y - 379, 36, 32, 'roof', col(), 3));
+
+      const rx = 615;
+      list.push(makeBP(rx - 18, TABLE_Y - 226, 16, 42, 'pillar', col(), 3));
+      list.push(makeBP(rx + 18, TABLE_Y - 226, 16, 42, 'pillar', col(), 3));
+      list.push(makeBP(rx, TABLE_Y - 254, 60, 14, 'plank', col(), 3));
+      list.push(makeBP(rx, TABLE_Y - 281, 34, 40, 'roof', col(), 3));
+
+      for (let i = 0; i < 8; i++) {
+        list.push(makeBP(570 - i * 18, TABLE_Y - 21, 9, 42, 'domino', col(), 3));
+      }
+    } else {
+      // (4) 夕方〜宵の明かり＋花火つきの巨大な塔（84ピース）
+      for (let i = 0; i < 9; i++) {
+        list.push(makeBP(824 - i * 17.5, TABLE_Y - 22, 10, 44, 'domino', col(), 4));
+      }
+      const bases = [645, 512, 380];
+      for (const bx of bases) {
+        for (let i = -1; i <= 1; i++) {
+          list.push(makeBP(bx + i * 34, TABLE_Y - 26, 16, 52, 'pillar', col(), 4));
+        }
+        list.push(makeBP(bx, TABLE_Y - 59, 96, 14, 'plank', WOOD_NATURAL, 4));
+        for (let i = -1; i <= 1; i++) {
+          list.push(makeBP(bx + i * 32, TABLE_Y - 91, 15, 50, 'pillar', col(), 4));
+        }
+        list.push(makeBP(bx, TABLE_Y - 123, 92, 14, 'plank', col(), 4));
+      }
+      list.push(makeBP(446, TABLE_Y - 137, 96, 14, 'plank', WOOD_NATURAL, 4));
+      list.push(makeBP(578, TABLE_Y - 137, 96, 14, 'plank', WOOD_NATURAL, 4));
+
+      for (const sideX of [380, 645]) {
+        list.push(makeBP(sideX - 22, TABLE_Y - 167, 15, 46, 'pillar', col(), 4));
+        list.push(makeBP(sideX + 22, TABLE_Y - 167, 15, 46, 'pillar', col(), 4));
+        list.push(makeBP(sideX, TABLE_Y - 197, 72, 14, 'plank', col(), 4));
+        list.push(makeBP(sideX, TABLE_Y - 223, 28, 38, 'arch', col(), 4));
+        list.push(makeBP(sideX, TABLE_Y - 260, 26, 38, 'firework', '#FF4D6D', 4));
+      }
+
+      const mx = 512;
+      for (let lv = 0; lv < 4; lv++) {
+        const baseY = TABLE_Y - 144 - lv * 58;
+        const span = 38 - lv * 4;
+        list.push(makeBP(mx - span, baseY - 22, 15, 44, 'pillar', col(), 4));
+        list.push(makeBP(mx, baseY - 22, 15, 44, 'pillar', col(), 4));
+        list.push(makeBP(mx + span, baseY - 22, 15, 44, 'pillar', col(), 4));
+        list.push(makeBP(mx, baseY - 51, span * 2 + 28, 14, 'plank', lv % 2 === 0 ? WOOD_NATURAL : col(), 4));
+      }
+      for (let i = 0; i < 7; i++) {
+        list.push(makeBP(620 - i * 16, TABLE_Y - 162, 8, 34, 'domino', col(), 4));
+        list.push(makeBP(476 - i * 16, TABLE_Y - 162, 8, 34, 'domino', col(), 4));
+      }
+      const topBase = TABLE_Y - 144 - 4 * 58; // y = 110
+      list.push(makeBP(mx - 18, topBase - 18, 18, 24, 'block', col(), 4));
+      list.push(makeBP(mx + 18, topBase - 18, 18, 24, 'block', col(), 4));
+      list.push(makeBP(mx, topBase - 37, 68, 14, 'plank', '#FFD166', 4));
+      list.push(makeBP(mx - 23, topBase - 64, 24, 42, 'firework', '#FFBE0B', 4));
+      list.push(makeBP(mx + 23, topBase - 64, 24, 42, 'firework', '#3A86FF', 4));
+      list.push(makeBP(mx, topBase - 70, 28, 50, 'firework', '#FF006E', 4));
+    }
+
+    list.sort((a, b) => b.ty - a.ty || a.tx - b.tx);
+    return list;
+  }
+
+  function createTowerPieceFromBP(bp) {
+    return {
+      id: bp.id,
+      bpRef: bp,
+      x: bp.tx,
+      y: bp.ty,
+      w: bp.w,
+      h: bp.h,
+      angle: 0,
+      vx: 0,
+      vy: 0,
+      va: 0,
+      type: bp.type,
+      color: bp.color,
+      awake: false,
+      wakeDelay: 0,
+      settledFrames: 0,
+      fireworkPopped: false,
+      hitCooldown: 0
+    };
+  }
+
+  // 短い遊びで段階4（夕方の花火つき巨大塔）へすぐ届くよう、ステージの初期構築率と進行をスピードアップ！
+  function startStage(lv, prefillRatio = 0.56) {
+    stageLevel = Math.min(4, Math.max(1, lv));
+    // 段階3でしっかり夕方になり明かりが灯り、段階4でさらに深い夕暮れ＋満開の花火塔になる
+    targetEvening = stageLevel === 1 ? 0.0 : stageLevel === 2 ? 0.25 : stageLevel === 3 ? 0.78 : 1.0;
+    blueprint = buildBlueprintForStage(stageLevel);
+    towerPieces = [];
+    collapseTriggered = false;
+    currentStageSnapshotArmed = true;
+    dominoChainPitch = 0;
+    extraTopTimer = 0;
+    extraTopCount = 0;
+
+    const prefillCount = Math.floor(blueprint.length * prefillRatio);
+    for (let i = 0; i < prefillCount; i++) {
+      const bp = blueprint[i];
+      bp.placed = true;
+      const p = createTowerPieceFromBP(bp);
+      bp.pieceRef = p;
+      towerPieces.push(p);
+    }
+  }
+
+  function upgradeStageNaturally() {
+    if (stageLevel >= 4) return;
+    stageLevel++;
+    targetEvening = stageLevel === 2 ? 0.25 : stageLevel === 3 ? 0.78 : 1.0;
+    const nextBP = buildBlueprintForStage(stageLevel);
+    const alreadyCount = Math.min(nextBP.length - 10, Math.floor(nextBP.length * 0.62));
+    towerPieces = [];
+    for (let i = 0; i < nextBP.length; i++) {
+      const bp = nextBP[i];
+      if (i < alreadyCount) {
+        bp.placed = true;
+        const p = createTowerPieceFromBP(bp);
+        bp.pieceRef = p;
+        towerPieces.push(p);
+      }
+    }
+    blueprint = nextBP;
+    for (let k = 0; k < 20; k++) {
+      spawnSparkle(360 + Math.random() * 440, TABLE_Y - 20 - Math.random() * 200, '#FFE066');
+    }
+  }
+
+  // ---------------- (1) 大きくしたロボット 6体（机のそばに集まり汗と震えが見える） ----------------
+  const ROBOT_DEFS = [
+    { color: '#E85D56', accent: '#FFD166', bodyType: 'box',   fly: false, speed: 250, workX: 315, pickX: 252, scale: 1.72 },
+    { color: '#4EA8DE', accent: '#A8DADC', bodyType: 'tall',  fly: false, speed: 240, workX: 375, pickX: 268, scale: 1.68 },
+    { color: '#F4B942', accent: '#FF6B6B', bodyType: 'round', fly: true,  speed: 285, workX: 345, pickX: 245, scale: 1.65 },
+    { color: '#6BCB77', accent: '#FFD93D', bodyType: 'track', fly: false, speed: 260, workX: 272, pickX: 225, scale: 1.72 },
+    { color: '#9B72CF', accent: '#F8EDEB', bodyType: 'tri',   fly: true,  speed: 275, workX: 595, pickX: 258, scale: 1.65 },
+    { color: '#F3834E', accent: '#FFE66D', bodyType: 'wheel', fly: false, speed: 265, workX: 665, pickX: 238, scale: 1.68 }
+  ];
+
+  let robots = [];
+
+  function initRobots() {
+    robots = ROBOT_DEFS.map((d, idx) => ({
+      id: idx,
+      ...d,
+      x: d.workX,
+      y: d.fly ? 340 - (idx % 2) * 55 : TABLE_Y,
+      vx: 0,
+      vy: 0,
+      facing: 1,
+      state: 'IDLE',
+      targetBP: null,
+      carryColor: BLOCK_COLORS[idx],
+      carryW: 22,
+      carryH: 22,
+      carryType: 'block',
+      animPhase: Math.random() * Math.PI * 2,
+      strainPhase: Math.random() * Math.PI * 2,
+      sweatPhase: Math.random(),
+      stateTimer: idx * 0.08
+    }));
+  }
+
+  function claimNextBlueprint(robot) {
+    for (let i = 0; i < blueprint.length; i++) {
+      const bp = blueprint[i];
+      if (!bp.placed && !bp.claimedBy) {
+        bp.claimedBy = robot;
+        return bp;
+      }
+    }
+    return null;
+  }
+
+  function updateRobots(dt) {
+    // 崩壊パニック中：机のそばで大きく頭を抱えてガタガタ震える
+    if (panicTimer > 0) {
+      for (const r of robots) {
+        r.state = 'PANIC';
+        r.animPhase += dt * 22;
+        r.strainPhase += dt * 55;
+        r.sweatPhase = (r.sweatPhase + dt * 2.8) % 1;
+        // 崩れている真ん中から机の両脇（そば）へ少し寄って頭を抱える
+        const panicSpotX = r.id % 2 === 0 ? 275 + (r.id * 16) : 765 - (r.id * 12);
+        r.x += (panicSpotX - r.x) * Math.min(1, dt * 3.5);
+        const groundY = r.x < TABLE_X - 6 ? BACK_FLOOR_Y : TABLE_Y;
+        if (!r.fly) {
+          r.y = groundY - Math.abs(Math.sin(r.animPhase)) * 18;
+        } else {
+          r.y = 300 + Math.sin(r.animPhase * 0.9) * 18;
+        }
+      }
+      return;
+    }
+
+    for (const r of robots) {
+      r.animPhase += dt * 10;
+      // 積んでいる最中も一生懸命でプルプル震え＆汗が出るアニメーション位相
+      r.strainPhase += dt * 42;
+      r.sweatPhase = (r.sweatPhase + dt * (1.5 + stageLevel * 0.35)) % 1;
+
+      if (r.state === 'PANIC') {
+        r.state = 'IDLE';
+        r.targetBP = null;
+      }
+
+      if (r.stateTimer > 0) {
+        r.stateTimer -= dt;
+        continue;
+      }
+
+      if (r.state === 'IDLE' || r.state === 'CHEER') {
+        const bp = claimNextBlueprint(r);
+        if (bp) {
+          r.targetBP = bp;
+          r.state = 'FETCH';
+        } else {
+          // 積み終わった後も机のすぐそば（左脇〜机上）に集まってハラハラ＆応援しながら見守る
+          r.state = 'CHEER';
+          const standX = r.workX;
+          const dx = standX - r.x;
+          if (Math.abs(dx) > 5) {
+            r.x += Math.sign(dx) * r.speed * 0.7 * dt;
+            r.facing = dx > 0 ? 1 : -1;
+          } else {
+            r.facing = standX < 500 ? 1 : -1;
+          }
+          const baseY = r.fly ? 280 + (r.id % 2) * 55 : (r.x < TABLE_X - 6 ? BACK_FLOOR_Y : TABLE_Y);
+          r.y += (baseY - r.y) * Math.min(1, dt * 8);
+        }
+      } else if (r.state === 'FETCH') {
+        // 遠くまで帰らず、机のすぐ左脇にある資材ワゴン（x: 225..270）でサッと受け取るから常に机のそばに密集！
+        const pickX = r.pickX;
+        const pickY = r.fly ? 320 : (pickX < TABLE_X - 6 ? BACK_FLOOR_Y : TABLE_Y);
+        const dx = pickX - r.x;
+        const dy = pickY - r.y;
+        r.facing = dx >= 0 ? 1 : -1;
+        const dist = r.fly ? Math.hypot(dx, dy) : Math.abs(dx);
+        const boost = 2.15;
+
+        if (dist < 22) {
+          if (r.targetBP) {
+            r.carryColor = r.targetBP.color;
+            r.carryW = r.targetBP.w;
+            r.carryH = r.targetBP.h;
+            r.carryType = r.targetBP.type;
+            r.state = 'CARRY';
+            const sb = supplyBlocks[Math.floor(Math.random() * supplyBlocks.length)];
+            if (sb) sb.flash = 1;
+          } else {
+            r.state = 'IDLE';
+          }
+        } else {
+          r.x += Math.sign(dx) * Math.min(Math.abs(dx), r.speed * boost * dt);
+          if (r.fly) {
+            r.y += (dy / Math.max(1, dist)) * r.speed * boost * dt;
+          } else {
+            const gy = r.x < TABLE_X - 6 ? BACK_FLOOR_Y : TABLE_Y;
+            r.y += (gy - r.y) * Math.min(1, dt * 14);
+          }
+        }
+      } else if (r.state === 'CARRY') {
+        const bp = r.targetBP;
+        if (!bp || bp.placed) {
+          r.targetBP = null;
+          r.state = 'IDLE';
+          continue;
+        }
+        const destX = Math.max(TABLE_X - 18, Math.min(TABLE_RIGHT - 35, bp.tx - 24));
+        const destY = r.fly ? Math.min(TABLE_Y - 35, bp.ty + 16) : TABLE_Y;
+        const dx = destX - r.x;
+        const dy = destY - r.y;
+        r.facing = bp.tx >= r.x ? 1 : -1;
+        const boost = 2.35;
+        const dist = r.fly ? Math.hypot(dx, dy) : Math.abs(dx);
+
+        if (dist < 22) {
+          bp.placed = true;
+          bp.claimedBy = null;
+          const p = createTowerPieceFromBP(bp);
+          bp.pieceRef = p;
+          towerPieces.push(p);
+          sfxPlaceBlock();
+          spawnSparkle(bp.tx, bp.ty, bp.color);
+          r.targetBP = null;
+          r.state = 'IDLE';
+          r.stateTimer = 0.04;
+        } else {
+          if (r.fly) {
+            const d = Math.max(1, Math.hypot(dx, dy));
+            r.x += (dx / d) * r.speed * boost * dt;
+            r.y += (dy / d) * r.speed * boost * dt;
+          } else {
+            r.x += Math.sign(dx) * r.speed * boost * dt;
+            const gy = r.x < TABLE_X - 6 ? BACK_FLOOR_Y : TABLE_Y;
+            r.y += (gy - r.y) * Math.min(1, dt * 15);
+          }
+        }
+      }
+    }
+  }
+
+  // ---------------- (2) 大きくした3種類の球＋坂を転がる明確な軌道 ----------------
+  // 球の半径を大幅に拡大（ビー玉:27, 鉄球:38, ボウリング球:48）
+  const BALL_SPECS = [
+    { kind: 0, slotX: 938,  r: 27, mass: 1.5, bounce: 0.35, label: 'marble'  },
+    { kind: 1, slotX: 1068, r: 38, mass: 5.2, bounce: 0.22, label: 'iron'    },
+    { kind: 2, slotX: 1212, r: 48, mass: 9.2, bounce: 0.16, label: 'bowling' }
+  ];
+
+  // 右の坂（x: TABLE_RIGHT=840 -> 1265 で高さが118px上がるはっきりしたスロープ）
+  function getRampSurfaceY(x) {
+    if (x <= TABLE_RIGHT) return TABLE_Y;
+    const t = Math.min(1, (x - TABLE_RIGHT) / (1265 - TABLE_RIGHT));
+    return TABLE_Y - t * 118;
+  }
+
+  let rackBalls = [];
+  let activeBalls = [];
+  let draggedBall = null;
+  let dragPointerId = null;
+  let pointerStart = { x: 0, y: 0 };
+  let pointerCurr = { x: 0, y: 0 };
+  let pointerHistory = [];
+
+  function createRackBall(spec) {
+    const sy = getRampSurfaceY(spec.slotX) - spec.r;
+    return {
+      ...spec,
+      slotY: sy,
+      x: spec.slotX,
+      y: sy,
+      vx: 0,
+      vy: 0,
+      angle: 0,
+      va: 0,
+      respawnTimer: 0,
+      available: true,
+      pulse: spec.kind * 0.9
+    };
+  }
+
+  function initBalls() {
+    rackBalls = BALL_SPECS.map(createRackBall);
+    activeBalls = [];
+  }
+
+  // 球をドラッグして離すと、必ず右の坂にしっかり着地してゴロゴロ回転しながら坂を駆け下り塔へ激突する！
+  function launchDraggedBall() {
+    if (!draggedBall) return;
+    const spec = BALL_SPECS[draggedBall.kind];
+
+    const now = performance.now();
+    let old = pointerHistory[0] || { x: pointerStart.x, y: pointerStart.y, t: now - 50 };
+    for (let i = pointerHistory.length - 1; i >= 0; i--) {
+      if (now - pointerHistory[i].t <= 110) {
+        old = pointerHistory[i];
+      }
+    }
+    const dtMs = Math.max(16, now - old.t);
+    const swipeVx = ((pointerCurr.x - old.x) / dtMs) * 1000;
+    const totalDx = pointerCurr.x - pointerStart.x;
+    const totalDy = pointerCurr.y - pointerStart.y;
+    const dragDist = Math.hypot(totalDx, totalDy);
+
+    // 坂の上の開始X位置を保証（最低でも x >= 905 の坂の上から転がり始めるので、坂を転がる動きがはっきり見える！）
+    const startX = Math.max(905, Math.min(1240, draggedBall.x));
+    const rampY = getRampSurfaceY(startX);
+    // 坂の表面にピタッと乗せる（高い位置で離してもすぐ坂に着地して転がる）
+    const startY = Math.min(rampY - spec.r, Math.max(rampY - spec.r - 35, draggedBall.y));
+
+    let rollSpeed = 520;
+    if (dragDist < 24 && Math.abs(swipeVx) < 180) {
+      // タップまたは軽く触って離しただけでも気持ちよく坂を加速して転がる
+      rollSpeed = 480 + (2 - spec.kind) * 65;
+    } else if (totalDx > 25 && swipeVx >= -100) {
+      // 右へ引っぱって離した場合：引っぱった距離に応じて力強く坂を駆け下りる
+      rollSpeed = Math.min(1080, Math.max(500, 380 + totalDx * 3.8));
+    } else {
+      // 左（矢印の方向）へ引っぱって／スワイプして離した場合
+      const pullPower = Math.max(Math.abs(totalDx) * 3.4, Math.abs(swipeVx) * 0.65);
+      rollSpeed = Math.min(1120, Math.max(480, 360 + pullPower));
+    }
+
+    activeBalls.push({
+      kind: spec.kind,
+      r: spec.r,
+      mass: spec.mass,
+      bounce: spec.bounce,
+      x: startX,
+      y: startY,
+      vx: -rollSpeed,
+      vy: 40, // 坂へ押し付ける下向き初速で浮き上がらず坂をゴロゴロ転がる
+      angle: draggedBall.angle || 0,
+      va: -rollSpeed / spec.r,
+      rollTickDist: 0,
+      trail: [],
+      life: 8.0
+    });
+
+    sfxLaunchBall(spec.kind);
+
+    const slot = rackBalls[draggedBall.kind];
+    slot.available = false;
+    slot.respawnTimer = 0.75;
+
+    draggedBall = null;
+    dragPointerId = null;
+    pointerHistory = [];
+  }
+
+  // ---------------- パーティクル＆花火 ----------------
+  function spawnSparkle(x, y, color) {
+    for (let i = 0; i < 5; i++) {
+      const a = Math.random() * Math.PI * 2;
+      const sp = 45 + Math.random() * 95;
+      particles.push({
+        x, y,
+        vx: Math.cos(a) * sp,
+        vy: Math.sin(a) * sp - 30,
+        r: 2.8 + Math.random() * 3.2,
+        color,
+        life: 0.45 + Math.random() * 0.25,
+        maxLife: 0.7,
+        gravity: 160
+      });
+    }
+  }
+
+  function spawnFireworkBurst(x, y, baseColor) {
+    sfxFirework();
+    const colors = [baseColor, '#FFE066', '#FF4D6D', '#4CC9F0', '#80ED99', '#FFFFFF'];
+    for (let i = 0; i < 52; i++) {
+      const a = (Math.PI * 2 * i) / 52 + (Math.random() - 0.5) * 0.15;
+      const sp = 120 + Math.random() * 280;
+      particles.push({
+        x, y,
+        vx: Math.cos(a) * sp,
+        vy: Math.sin(a) * sp - 45,
+        r: 3.5 + Math.random() * 5,
+        color: colors[i % colors.length],
+        life: 0.85 + Math.random() * 0.55,
+        maxLife: 1.4,
+        gravity: 200
+      });
+    }
+  }
+
+  // ---------------- (3) 大きく鮮明なコレクション写真生成 ----------------
+  function captureCollectionCard() {
+    // 大きく見やすいサイズ（136x124、高解像度2倍描画）で「崩した作の絵」と「頭を抱えるロボットの大きな顔」がはっきり判別できる！
+    const cw = 136;
+    const ch = 124;
+    const c = document.createElement('canvas');
+    c.width = cw * 2;
+    c.height = ch * 2;
+    const g = c.getContext('2d');
+    g.scale(2, 2);
+
+    // 写真の背景空（昼〜夕方・夜空）
+    const grad = g.createLinearGradient(0, 0, 0, ch);
+    if (eveningFactor > 0.6) {
+      grad.addColorStop(0, '#231942');
+      grad.addColorStop(0.6, '#BE5A57');
+      grad.addColorStop(1, '#F4A261');
+    } else if (eveningFactor > 0.2) {
+      grad.addColorStop(0, '#62A8E5');
+      grad.addColorStop(1, '#FDE29F');
+    } else {
+      grad.addColorStop(0, '#8AD4F8');
+      grad.addColorStop(1, '#E6F7FF');
+    }
+    g.fillStyle = grad;
+    g.fillRect(0, 0, cw, ch);
+
+    // 右側〜中央に「崩した大作のミニチュア絵」を大きくくっきり描画
+    g.fillStyle = '#8D5B3C';
+    g.fillRect(36, 102, cw - 42, 9);
+    g.strokeStyle = '#4E301D';
+    g.lineWidth = 1.5;
+    g.strokeRect(36, 102, cw - 42, 9);
+
+    const scaleMini = 0.195;
+    for (const p of towerPieces) {
+      const mx = 88 + (p.x - 535) * scaleMini;
+      const my = 102 + (p.y - TABLE_Y) * scaleMini;
+      if (mx < 28 || mx > cw - 4 || my < 4 || my > 108) continue;
+      g.save();
+      g.translate(mx, my);
+      g.rotate(p.angle);
+      const pw = Math.max(4, p.w * scaleMini);
+      const ph = Math.max(4, p.h * scaleMini);
+      g.fillStyle = p.color;
+      g.strokeStyle = 'rgba(35,20,12,0.7)';
+      g.lineWidth = 1.1;
+      if (p.type === 'roof') {
+        g.beginPath();
+        g.moveTo(0, -ph * 0.5);
+        g.lineTo(pw * 0.5, ph * 0.5);
+        g.lineTo(-pw * 0.5, ph * 0.5);
+        g.closePath();
+        g.fill();
+        g.stroke();
+      } else {
+        g.fillRect(-pw * 0.5, -ph * 0.5, pw, ph);
+        g.strokeRect(-pw * 0.5, -ph * 0.5, pw, ph);
+      }
+      g.restore();
+    }
+
+    // 花火段階なら写真にも華やかな大輪の花火を描く
+    if (stageLevel === 4) {
+      const fwCols = ['#FFE066', '#FF4D6D', '#4CC9F0'];
+      for (let f = 0; f < 3; f++) {
+        const fx = 62 + f * 26;
+        const fy = 22 + (f % 2) * 10;
+        g.fillStyle = fwCols[f];
+        for (let k = 0; k < 8; k++) {
+          const a = (k * Math.PI) / 4;
+          g.beginPath();
+          g.arc(fx + Math.cos(a) * 9, fy + Math.sin(a) * 9, 2.4, 0, Math.PI * 2);
+          g.fill();
+        }
+      }
+    }
+
+    // 左手前に「頭を抱えて絶望するロボットの大きな顔（半身アップ）」をくっきり描画！
+    const rDef = ROBOT_DEFS[collapseCount % ROBOT_DEFS.length];
+    drawPanicRobotPortrait(g, 34, 92, 0.92, rDef.color, rDef.accent);
+
+    flyingCards.push({
+      img: c,
+      x: 540,
+      y: 340,
+      scale: 1.45,
+      rot: -0.18,
+      t: 0
+    });
+  }
+
+  // 画面中央の大ポップアップ＆コレクション写真の共通「頭を抱えるロボット大顔」描画関数
+  function drawPanicRobotPortrait(g, cx, cy, scale, bodyColor, accentColor) {
+    g.save();
+    g.translate(cx, cy);
+    g.scale(scale, scale);
+
+    // 飛び散る大粒の汗
+    g.fillStyle = '#38BDF8';
+    g.strokeStyle = '#0284C7';
+    g.lineWidth = 1.5;
+    const drops = [[-34, -36, 5], [35, -34, 4.5], [-38, -18, 4], [38, -16, 4]];
+    for (const d of drops) {
+      g.beginPath();
+      g.moveTo(d[0], d[1] - d[2] * 1.4);
+      g.quadraticCurveTo(d[0] + d[2], d[1], d[0], d[1] + d[2]);
+      g.quadraticCurveTo(d[0] - d[2], d[1], d[0], d[1] - d[2] * 1.4);
+      g.fill();
+      g.stroke();
+    }
+
+    // 胴体上部
+    g.fillStyle = bodyColor;
+    g.strokeStyle = '#221A17';
+    g.lineWidth = 2.8;
+    roundRectPath(g, -20, 4, 40, 24, 7);
+    g.fill();
+    g.stroke();
+
+    // 大きな四角丸ロボット頭
+    roundRectPath(g, -26, -34, 52, 42, 10);
+    g.fill();
+    g.stroke();
+
+    // アンテナ
+    g.strokeStyle = '#221A17';
+    g.lineWidth = 3;
+    g.beginPath();
+    g.moveTo(0, -34);
+    g.lineTo(0, -45);
+    g.stroke();
+    g.fillStyle = accentColor;
+    g.beginPath();
+    g.arc(0, -47, 5.5, 0, Math.PI * 2);
+    g.fill();
+    g.stroke();
+
+    // 白いフェイスパネル
+    g.fillStyle = '#FFFDF9';
+    roundRectPath(g, -20, -27, 40, 28, 6);
+    g.fill();
+    g.strokeStyle = 'rgba(0,0,0,0.2)';
+    g.lineWidth = 1.5;
+    g.stroke();
+
+    // くっきり大きな「＞ ＜」絶望目
+    g.strokeStyle = '#1E1815';
+    g.lineWidth = 3.6;
+    g.lineCap = 'round';
+    g.lineJoin = 'round';
+    g.beginPath();
+    g.moveTo(-14, -20); g.lineTo(-5, -14); g.lineTo(-14, -8);
+    g.moveTo(14, -20);  g.lineTo(5, -14);  g.lineTo(14, -8);
+    g.stroke();
+
+    // ガタガタ波打つ悲鳴の口
+    g.fillStyle = '#3B1D1A';
+    g.beginPath();
+    g.ellipse(0, -2, 8.5, 4.8, 0, 0, Math.PI * 2);
+    g.fill();
+
+    // 頭を両脇からガシッと抱え込む太い両腕とハンド！
+    g.strokeStyle = '#3A322E';
+    g.lineWidth = 7;
+    g.lineCap = 'round';
+    g.beginPath();
+    g.moveTo(-20, 12);
+    g.quadraticCurveTo(-38, -8, -22, -32);
+    g.moveTo(20, 12);
+    g.quadraticCurveTo(38, -8, 22, -32);
+    g.stroke();
+
+    // 頭の上を押さえる丸いクランプ手
+    g.fillStyle = accentColor;
+    g.strokeStyle = '#221A17';
+    g.lineWidth = 2.4;
+    g.beginPath();
+    g.arc(-19, -33, 6.5, 0, Math.PI * 2);
+    g.fill();
+    g.stroke();
+    g.beginPath();
+    g.arc(19, -33, 6.5, 0, Math.PI * 2);
+    g.fill();
+    g.stroke();
+
+    g.restore();
+  }
+
+  // ---------------- 手前の床の山へのベイク描画（大きく広がり高く積み上がる） ----------------
+  function bakePieceToPile(p) {
+    // ピースを少し大きめ（1.14倍）に手前の床レイヤーへ焼き付け、色とりどりの山としての存在感を強調！
+    pileCtx.save();
+    pileCtx.translate(p.x, p.y);
+    pileCtx.rotate(p.angle);
+    pileCtx.scale(1.14, 1.14);
+    drawSinglePieceGraphic(pileCtx, p.w, p.h, p.type, p.color, true);
+    pileCtx.restore();
+    bakedDebrisCount++;
+    // 1個ごとに山の高さをしっかり持ち上げ、崩すたびに山が高くなる蓄積をはっきり可視化
+    raiseFloorAt(p.x, Math.min(5.2, 1.8 + (p.w * p.h) / 260));
+  }
+
+  // 崩れたピースを手前の広い床（x: 110 .. 1160）へ大きく散らばらせる移行ヘルパー
+  function sendPieceToForegroundMountain(p, boostSpread = 1) {
+    // 中央付近に偏りすぎないよう、横方向の散らばり速度を与えて手前の床いっぱいに広げる
+    const centerBias = p.x - 565;
+    const spreadVx = p.vx * 1.15 + centerBias * (0.45 + Math.random() * 0.55) * boostSpread + (Math.random() - 0.5) * 260 * boostSpread;
+    fallingDebris.push({
+      ...p,
+      vx: Math.max(-520, Math.min(520, spreadVx)),
+      vy: Math.min(60, p.vy - 35 - Math.random() * 70),
+      va: p.va + (Math.random() - 0.5) * 6,
+      // 手前の床の奥行き幅（上下18px）を持たせて分厚い山の裾野を作る
+      targetFloorOffset: (Math.random() - 0.35) * 18
+    });
+  }
+
+  // ---------------- 物理＆連鎖アップデート ----------------
+  function wakePiece(p, vx, vy, va) {
+    if (!p.awake) {
+      p.awake = true;
+      if (p.bpRef) {
+        p.bpRef.pieceRef = null;
+      }
+      if (p.type === 'firework' && !p.fireworkPopped) {
+        p.fireworkPopped = true;
+        spawnFireworkBurst(p.x, p.y - 10, p.color);
+        for (const other of towerPieces) {
+          if (other === p) continue;
+          const dx = other.x - p.x;
+          const dy = other.y - p.y;
+          const d = Math.hypot(dx, dy);
+          if (d < 165) {
+            const f = (1 - d / 165) * 350;
+            wakePiece(other, (dx / (d + 1)) * f, (dy / (d + 1)) * f - 150, (Math.random() - 0.5) * 9);
+          }
+        }
+      }
+    }
+    p.vx += vx;
+    p.vy += vy;
+    p.va += va;
+  }
+
+  function triggerMajorCollapse() {
+    if (collapseTriggered) return;
+    collapseTriggered = true;
+    collapseCount++;
+
+    const rDef = ROBOT_DEFS[collapseCount % ROBOT_DEFS.length];
+    bigPanicColor = rDef.color;
+    bigPanicAccent = rDef.accent;
+    // (1) 崩れた時、画面上部に頭を抱える大きなロボット絵がドーンと出る！
+    bigPanicBannerTimer = 2.15;
+
+    if (currentStageSnapshotArmed) {
+      currentStageSnapshotArmed = false;
+      captureCollectionCard();
+    }
+
+    panicTimer = 1.95;
+    rebuildCooldown = 2.1; // 短いテンポでどんどん次の大きな段階へ進む！
+    sfxRobotPanic();
+
+    for (const r of robots) {
+      if (r.targetBP) {
+        r.targetBP.claimedBy = null;
+        r.targetBP = null;
+      }
+    }
+  }
+
+  function updatePhysics(dt) {
+    const GRAVITY = 1020;
+
+    // 1. 坂の球のリスポーン管理
+    for (const rb of rackBalls) {
+      rb.pulse += dt * 3.4;
+      if (!rb.available) {
+        rb.respawnTimer -= dt;
+        if (rb.respawnTimer <= 0) {
+          rb.available = true;
+          rb.x = rb.slotX;
+          rb.y = rb.slotY - 40;
+          rb.vy = 0;
+        }
+      } else if (rb.y < rb.slotY) {
+        rb.vy += GRAVITY * dt;
+        rb.y = Math.min(rb.slotY, rb.y + rb.vy * dt);
+      }
+    }
+
+    // 2. 坂を転がって塔へ当たる球の物理（坂に沿ってしっかり回転・加速して走る！）
+    for (let bi = activeBalls.length - 1; bi >= 0; bi--) {
+      const b = activeBalls[bi];
+      b.life -= dt;
+
+      // 残像トレイル記録（転がる勢いが視覚的にはっきり見える）
+      b.trail.push({ x: b.x, y: b.y });
+      if (b.trail.length > 9) b.trail.shift();
+
+      b.vy += GRAVITY * dt;
+      b.x += b.vx * dt;
+      b.y += b.vy * dt;
+
+      // スロープおよび机天板の上を確実に転がる処理
+      if (b.x >= TABLE_X - b.r * 0.4 && b.x <= 1270) {
+        const surfY = getRampSurfaceY(b.x);
+        if (b.y + b.r >= surfY - 2 && b.y - b.r < surfY + 34 && b.vy >= -60) {
+          b.y = surfY - b.r;
+          if (b.vy > 190) {
+            sfxHeavyThud(b.mass * 0.45);
+          }
+          // 坂の上では跳ねすぎずピタッと坂を転がり降りる
+          b.vy = b.x > TABLE_RIGHT ? 0 : -b.vy * b.bounce * 0.4;
+          if (Math.abs(b.vy) < 40) b.vy = 0;
+
+          if (b.x > TABLE_RIGHT) {
+            // 坂の傾斜による左向き加速！
+            b.vx -= 420 * dt;
+          } else {
+            b.vx *= (1 - 0.12 * dt);
+          }
+          b.va = b.vx / b.r;
+
+          // ゴロゴロ転がる効果音刻み
+          b.rollTickDist += Math.abs(b.vx) * dt;
+          if (b.rollTickDist > 85) {
+            b.rollTickDist = 0;
+            sfxRollTick(b.kind);
+          }
+        }
+      } else {
+        const fy = getFloorAt(b.x);
+        if (b.y + b.r > fy) {
+          b.y = fy - b.r;
+          if (Math.abs(b.vy) > 150) sfxHeavyThud(b.mass * 0.55);
+          b.vy = -b.vy * b.bounce;
+          b.vx *= 0.94;
+          b.va = b.vx / b.r;
+        }
+      }
+
+      b.angle += b.va * dt;
+
+      // 塔のピースとの衝突
+      for (let pi = 0; pi < towerPieces.length; pi++) {
+        const p = towerPieces[pi];
+        if (p.hitCooldown > 0) continue;
+        const dx = b.x - p.x;
+        const dy = b.y - p.y;
+        const cos = Math.cos(-p.angle);
+        const sin = Math.sin(-p.angle);
+        const lx = dx * cos - dy * sin;
+        const ly = dx * sin + dy * cos;
+        const hw = p.w * 0.5;
+        const hh = p.h * 0.5;
+        const cx = Math.max(-hw, Math.min(hw, lx));
+        const cy = Math.max(-hh, Math.min(hh, ly));
+        const distSq = (lx - cx) * (lx - cx) + (ly - cy) * (ly - cy);
+
+        if (distSq <= b.r * b.r) {
+          p.hitCooldown = 0.06;
+          const isDom = p.type === 'domino';
+          const impactSpeed = Math.hypot(b.vx, b.vy);
+          const power = Math.max(160, impactSpeed) * (0.6 + b.mass * 0.15);
+
+          const dirX = b.vx <= 0 ? -1 : 1;
+          const hitOffsetRatio = (b.y - p.y) / Math.max(12, p.h * 0.5);
+          let spin = -hitOffsetRatio * dirX * 7.8;
+          if (isDom) {
+            spin = dirX * 7.2;
+          }
+
+          wakePiece(
+            p,
+            b.vx * (0.58 + b.mass * 0.06) + (Math.random() - 0.5) * 80,
+            b.vy * 0.3 - Math.min(240, power * 0.24),
+            spin + (Math.random() - 0.5) * 2.8
+          );
+
+          if (b.kind >= 1 && impactSpeed > 200) {
+            sfxHeavyThud(b.mass);
+          }
+          sfxWoodHit(Math.min(2.6, b.mass * 0.55), isDom);
+
+          const slowFactor = b.kind === 0 ? 0.68 : b.kind === 1 ? 0.90 : 0.96;
+          b.vx *= slowFactor;
+          if (b.kind === 0 && !isDom) {
+            b.vy -= 45;
+          }
+        }
+      }
+
+      if (b.x < -100 || b.x > W + 130 || b.life <= 0) {
+        activeBalls.splice(bi, 1);
+      }
+    }
+
+    // 3. 支えを失った上段ピースの連鎖崩壊
+    for (let i = 0; i < towerPieces.length; i++) {
+      const p = towerPieces[i];
+      if (p.awake) continue;
+      const bottomY = p.y + p.h * 0.5;
+      if (bottomY >= TABLE_Y - 3) continue;
+
+      let supported = false;
+      for (let j = 0; j < towerPieces.length; j++) {
+        if (i === j) continue;
+        const s = towerPieces[j];
+        if (s.awake) continue;
+        const sTop = s.y - s.h * 0.5;
+        if (Math.abs(sTop - bottomY) < 11) {
+          const overlap = Math.min(p.x + p.w * 0.5, s.x + s.w * 0.5) - Math.max(p.x - p.w * 0.5, s.x - s.w * 0.5);
+          if (overlap > 3) {
+            supported = true;
+            break;
+          }
+        }
+      }
+      if (!supported) {
+        p.wakeDelay += dt;
+        if (p.wakeDelay > 0.03) {
+          wakePiece(p, (Math.random() - 0.5) * 65, 25, (Math.random() - 0.5) * 3.2);
+        }
+      }
+    }
+
+    // 4. 動いているピースの連鎖衝突＆手前の床の山へのこぼれ落ち
+    let awakeCount = 0;
+    const spreadScale = 0.85 + stageLevel * 0.25; // 大作になるほど手前の床への散らかりが大きくなる！
+
+    for (let i = towerPieces.length - 1; i >= 0; i--) {
+      const p = towerPieces[i];
+      if (p.hitCooldown > 0) p.hitCooldown -= dt;
+      if (!p.awake) continue;
+      awakeCount++;
+
+      p.vy += GRAVITY * dt;
+      p.x += p.vx * dt;
+      p.y += p.vy * dt;
+      p.angle += p.va * dt;
+
+      const halfDiag = Math.max(p.w, p.h) * 0.46;
+      const effHalfH = Math.abs(Math.cos(p.angle)) * p.h * 0.5 + Math.abs(Math.sin(p.angle)) * p.w * 0.5;
+
+      for (let j = 0; j < towerPieces.length; j++) {
+        if (i === j) continue;
+        const q = towerPieces[j];
+        const dx = q.x - p.x;
+        const dy = q.y - p.y;
+        const reach = halfDiag + Math.max(q.w, q.h) * 0.46;
+        if (Math.abs(dx) > reach || Math.abs(dy) > reach) continue;
+
+        const tipX = p.x + Math.sin(p.angle) * (p.h * 0.42);
+        const tipY = p.y - Math.cos(p.angle) * (p.h * 0.42);
+
+        const hitCenter = Math.hypot(dx, dy) < (p.w + q.w) * 0.48 + 8 && Math.abs(dy) < (p.h + q.h) * 0.46;
+        const hitTip = Math.abs(tipX - q.x) < (q.w * 0.5 + 8) && Math.abs(tipY - q.y) < (q.h * 0.5 + 6);
+
+        if (hitCenter || hitTip) {
+          if (!q.awake) {
+            const pushDir = dx <= 0 ? -1 : 1;
+            const isQDom = q.type === 'domino';
+            const speed = Math.hypot(p.vx, p.vy) + Math.abs(p.va) * p.h * 0.4;
+            if (speed > 26 || Math.abs(p.angle) > 0.15) {
+              const pushVx = isQDom ? pushDir * 82 : pushDir * Math.min(260, 70 + speed * 0.48);
+              const pushVa = isQDom ? pushDir * 6.6 : pushDir * (2.8 + Math.random() * 2.4);
+              wakePiece(q, pushVx, -38, pushVa);
+              sfxWoodHit(0.95, isQDom);
+              p.vx *= 0.82;
+            }
+          } else {
+            const d = Math.max(1, Math.hypot(dx, dy));
+            const minD = (Math.min(p.w, p.h) + Math.min(q.w, q.h)) * 0.45;
+            if (d < minD) {
+              const nx = dx / d;
+              const ny = dy / d;
+              const sep = (minD - d) * 0.5;
+              p.x -= nx * sep;
+              p.y -= ny * sep;
+              q.x += nx * sep;
+              q.y += ny * sep;
+            }
+          }
+        }
+      }
+
+      // 机の上で一度バウンドしたら、机の手前の縁を越えて手前の広い床へザーッと滑り落ちていく！
+      if (p.x > TABLE_X + 10 && p.x < TABLE_RIGHT - 10 && p.y < TABLE_Y + 14) {
+        if (p.y + effHalfH > TABLE_Y && p.vy > 0) {
+          p.y = TABLE_Y - effHalfH;
+          p.vy = -p.vy * 0.28;
+          p.vx *= 0.88;
+          const tilt = Math.sin(p.angle * 2);
+          p.va += tilt * 15 * dt;
+          p.va *= 0.88;
+          p.settledFrames++;
+
+          // ドミノが隣のドミノを倒し終えたら（あるいは崩落が始まったら）すぐ手前の床の山へこぼれ落ちる
+          if (p.settledFrames > (p.type === 'domino' ? 10 : 7)) {
+            sendPieceToForegroundMountain(p, spreadScale);
+            towerPieces.splice(i, 1);
+            continue;
+          }
+        }
+      } else if (p.y > TABLE_Y + 8) {
+        sendPieceToForegroundMountain(p, spreadScale);
+        towerPieces.splice(i, 1);
+        continue;
+      }
+    }
+
+    const totalPlaced = towerPieces.length + fallingDebris.length;
+    if (!collapseTriggered && (awakeCount >= 5 || (awakeCount >= 3 && totalPlaced <= 9))) {
+      triggerMajorCollapse();
+      for (const p of towerPieces) {
+        if (!p.awake && Math.random() < 0.82) {
+          p.wakeDelay = 0.01;
+          wakePiece(p, (Math.random() - 0.5) * 160 * spreadScale, -45, (Math.random() - 0.5) * 5.5);
+        }
+      }
+    }
+
+    // 5. 手前の床へ落下中のピースを更新し、机の下ではなく手前の床一面に大きく広げて焼き付け保存！
+    for (let i = fallingDebris.length - 1; i >= 0; i--) {
+      const d = fallingDebris[i];
+      d.vy += GRAVITY * dt;
+      d.x += d.vx * dt;
+      d.y += d.vy * dt;
+      d.angle += d.va * dt;
+
+      // 手前の床の横幅いっぱい（x: 95 .. 1185）まで広がれる
+      if (d.x < 95) { d.x = 95; d.vx = Math.abs(d.vx) * 0.55; }
+      if (d.x > 1185) { d.x = 1185; d.vx = -Math.abs(d.vx) * 0.55; }
+
+      const fy = getFloorAt(d.x) + (d.targetFloorOffset || 0);
+      const effH = Math.abs(Math.cos(d.angle)) * d.h * 0.45 + Math.abs(Math.sin(d.angle)) * d.w * 0.45;
+      // 必ず机の天板より下（手前の床側）に着地して山を作る
+      if (d.y + effH >= fy && d.y > TABLE_Y - 30) {
+        d.y = Math.min(COLLECTION_Y - effH - 3, fy - effH);
+        if (Math.abs(d.vy) > 115) {
+          sfxWoodHit(0.7, d.type === 'domino');
+        }
+        d.vy = -d.vy * 0.24;
+        d.vx *= 0.78;
+        d.va *= 0.75;
+
+        if (Math.abs(d.vy) < 32 && Math.abs(d.vx) < 28) {
+          bakePieceToPile(d);
+          fallingDebris.splice(i, 1);
+        }
+      }
+    }
+  }
+
+  // ---------------- 時間進行・高速化した段階アップ・放置成長 ----------------
+  function updateProgression(dt) {
+    gameTime += dt;
+    eveningFactor += (targetEvening - eveningFactor) * Math.min(1, dt * 1.15);
+
+    for (const cb of conveyorBlocks) {
+      cb.x += 34 * dt;
+      if (cb.x > 205) cb.x = 18;
+    }
+    for (const sb of supplyBlocks) {
+      if (sb.flash > 0) sb.flash = Math.max(0, sb.flash - dt * 2.8);
+    }
+
+    if (panicTimer > 0) {
+      panicTimer = Math.max(0, panicTimer - dt);
+    }
+    if (bigPanicBannerTimer > 0) {
+      bigPanicBannerTimer = Math.max(0, bigPanicBannerTimer - dt);
+    }
+
+    // 崩壊後、短い待ち時間ですぐ次の段階（最大段階4の花火つき巨大塔）を高速建築開始！
+    if (collapseTriggered) {
+      rebuildCooldown -= dt;
+      if (rebuildCooldown <= 0) {
+        const spreadScale = 0.85 + stageLevel * 0.25;
+        for (const rem of towerPieces) {
+          sendPieceToForegroundMountain({ ...rem, awake: true }, spreadScale);
+        }
+        towerPieces = [];
+        const nextLv = Math.min(4, stageLevel + 1);
+        // 56%組まれた状態から6体の大ロボットが猛スピードで完成直前まで積み上げるので、数回の崩しや短い遊びですぐ段階4（夕方＋花火塔）へ到達！
+        startStage(nextLv, 0.56);
+      }
+      return;
+    }
+
+    // 放置していても短いテンポで次々と段階が上がり、段階4でもさらに高く積み増し＆花火の火花が散り続ける！
+    const allPlaced = blueprint.length > 0 && blueprint.every(b => b.placed);
+    if (allPlaced) {
+      extraTopTimer += dt;
+      if (stageLevel < 4) {
+        if (extraTopTimer > 1.7) {
+          extraTopTimer = 0;
+          upgradeStageNaturally();
+        }
+      } else {
+        if (extraTopTimer > 1.35 && extraTopCount < 32) {
+          extraTopTimer = 0;
+          extraTopCount++;
+          const col = BLOCK_COLORS[(extraTopCount + collapseCount) % BLOCK_COLORS.length];
+          const stackCol = extraTopCount % 3;
+          const bx = stackCol === 0 ? 512 + ((extraTopCount % 2) * 16 - 8) : stackCol === 1 ? 380 : 645;
+          let highestY = TABLE_Y;
+          for (const p of towerPieces) {
+            if (!p.awake && Math.abs(p.x - bx) < 38) {
+              highestY = Math.min(highestY, p.y - p.h * 0.5);
+            }
+          }
+          if (highestY > 48) {
+            const isFire = extraTopCount % 5 === 0;
+            const h = isFire ? 34 : 20;
+            const w = isFire ? 22 : 22;
+            const newBP = makeBP(bx, highestY - h * 0.5, w, h, isFire ? 'firework' : 'block', isFire ? '#FFBE0B' : col, 4);
+            blueprint.push(newBP);
+          } else {
+            spawnSparkle(512 + (Math.random() - 0.5) * 200, 80 + Math.random() * 60, '#FFE066');
+          }
+        }
+      }
+    }
+
+    for (let i = particles.length - 1; i >= 0; i--) {
+      const pt = particles[i];
+      pt.life -= dt;
+      pt.vy += pt.gravity * dt;
+      pt.x += pt.vx * dt;
+      pt.y += pt.vy * dt;
+      if (pt.life <= 0) particles.splice(i, 1);
+    }
+  }
+
+  function updateCards(dt) {
+    for (let i = flyingCards.length - 1; i >= 0; i--) {
+      const fc = flyingCards[i];
+      fc.t += dt * 1.85;
+      const slotPos = getCollectionSlotPos(collectionCards.length, collectionCards.length + 1);
+      const ease = 1 - Math.pow(1 - Math.min(1, fc.t), 3);
+      fc.x = 540 + (slotPos.x - 540) * ease;
+      fc.y = 330 + (slotPos.y - 330) * ease - Math.sin(Math.min(1, fc.t) * Math.PI) * 95;
+      fc.scale = 1.45 - 0.45 * ease;
+      fc.rot = -0.18 * (1 - ease);
+
+      if (fc.t >= 1) {
+        collectionCards.push({
+          img: fc.img,
+          bounce: 1.0,
+          tilt: (Math.random() - 0.5) * 0.055
+        });
+        sfxCollectCard();
+        flyingCards.splice(i, 1);
+      }
+    }
+
+    for (const c of collectionCards) {
+      if (c.bounce > 0) c.bounce = Math.max(0, c.bounce - dt * 4);
+    }
+  }
+
+  // (3) 大判コレクション写真（幅132px・高さ122px）のスロット位置計算
+  function getCollectionSlotPos(index, totalCountOverride) {
+    const count = Math.max(8, totalCountOverride || collectionCards.length);
+    const availW = W - 156;
+    const step = Math.min(144, availW / Math.max(1, count - 1));
+    return {
+      x: 78 + index * step,
+      y: COLLECTION_Y + 76,
+      step
+    };
+  }
+
+  // ---------------- 描画ヘルパー ----------------
+  function roundRectPath(g, x, y, w, h, r) {
+    const rr = Math.min(r, w * 0.5, h * 0.5);
+    g.beginPath();
+    g.moveTo(x + rr, y);
+    g.arcTo(x + w, y, x + w, y + h, rr);
+    g.arcTo(x + w, y + h, x, y + h, rr);
+    g.arcTo(x, y + h, x, y, rr);
+    g.arcTo(x, y, x + w, y, rr);
+    g.closePath();
+  }
+
+  function lerpColor(hex1, hex2, t) {
+    const c1 = parseInt(hex1.slice(1), 16);
+    const c2 = parseInt(hex2.slice(1), 16);
+    const r = Math.round(((c1 >> 16) & 255) * (1 - t) + ((c2 >> 16) & 255) * t);
+    const g = Math.round(((c1 >> 8) & 255) * (1 - t) + ((c2 >> 8) & 255) * t);
+    const b = Math.round((c1 & 255) * (1 - t) + (c2 & 255) * t);
+    return `rgb(${r},${g},${b})`;
+  }
+
+  // ---------------- 背景＆部屋の道具22個の描画 ----------------
+  function drawWorkshopRoom() {
+    const wallTop = lerpColor('#F3EAD8', '#3F2E46', eveningFactor);
+    const wallBot = lerpColor('#E2D2B8', '#2B1F2E', eveningFactor);
+    const wg = ctx.createLinearGradient(0, 0, 0, COLLECTION_Y);
+    wg.addColorStop(0, wallTop);
+    wg.addColorStop(1, wallBot);
+    ctx.fillStyle = wg;
+    ctx.fillRect(0, 0, W, COLLECTION_Y);
+
+    // 腰壁パネル
+    ctx.fillStyle = lerpColor('#C8A983', '#4B352C', eveningFactor);
+    ctx.fillRect(0, 460, W, BACK_FLOOR_Y - 460);
+    ctx.strokeStyle = 'rgba(0,0,0,0.12)';
+    ctx.lineWidth = 2;
+    for (let x = 0; x < W; x += 64) {
+      ctx.beginPath();
+      ctx.moveTo(x, 460);
+      ctx.lineTo(x, BACK_FLOOR_Y);
+      ctx.stroke();
+    }
+
+    // [道具1] 大きな格子窓（昼〜夕焼け〜一番星）
+    const wx = 44, wy = 56, ww = 200, wh = 152;
+    const skyG = ctx.createLinearGradient(0, wy, 0, wy + wh);
+    if (eveningFactor < 0.5) {
+      const t = eveningFactor * 2;
+      skyG.addColorStop(0, lerpColor('#82CFF7', '#5E8EDB', t));
+      skyG.addColorStop(1, lerpColor('#D9F3FF', '#FDE1A8', t));
+    } else {
+      const t = (eveningFactor - 0.5) * 2;
+      skyG.addColorStop(0, lerpColor('#5E8EDB', '#211842', t));
+      skyG.addColorStop(0.6, lerpColor('#F6B97A', '#D95D59', t));
+      skyG.addColorStop(1, lerpColor('#FDE1A8', '#F7A954', t));
+    }
+    ctx.fillStyle = skyG;
+    ctx.fillRect(wx, wy, ww, wh);
+
+    ctx.save();
+    ctx.beginPath();
+    ctx.rect(wx, wy, ww, wh);
+    ctx.clip();
+    const sunY = wy + 34 + eveningFactor * 96;
+    ctx.fillStyle = lerpColor('#FFF5B8', '#FF6B4A', eveningFactor);
+    ctx.beginPath();
+    ctx.arc(wx + 140, sunY, 21, 0, Math.PI * 2);
+    ctx.fill();
+
+    if (eveningFactor > 0.55) {
+      ctx.fillStyle = `rgba(255,255,220,${Math.min(1, (eveningFactor - 0.55) * 2.2)})`;
+      const stars = [[28, 24], [82, 38], [164, 26], [115, 20], [52, 56]];
+      for (const st of stars) {
+        ctx.beginPath();
+        ctx.arc(wx + st[0], wy + st[1], 2.2, 0, Math.PI * 2);
+        ctx.fill();
+      }
+    }
+    const cloudX = ((gameTime * 12) % (ww + 90)) - 45;
+    ctx.fillStyle = eveningFactor > 0.55 ? 'rgba(255,175,150,0.55)' : 'rgba(255,255,255,0.85)';
+    ctx.beginPath();
+    ctx.arc(wx + cloudX, wy + 66, 17, 0, Math.PI * 2);
+    ctx.arc(wx + cloudX + 16, wy + 62, 21, 0, Math.PI * 2);
+    ctx.arc(wx + cloudX + 33, wy + 67, 15, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.fillStyle = lerpColor('#8CCB7E', '#2A2038', eveningFactor);
+    ctx.beginPath();
+    ctx.moveTo(wx, wy + wh);
+    ctx.quadraticCurveTo(wx + 65, wy + wh - 32, wx + 135, wy + wh - 12);
+    ctx.quadraticCurveTo(wx + 175, wy + wh - 24, wx + ww, wy + wh - 10);
+    ctx.lineTo(wx + ww, wy + wh);
+    ctx.closePath();
+    ctx.fill();
+    ctx.restore();
+
+    ctx.strokeStyle = '#7A5438';
+    ctx.lineWidth = 8;
+    ctx.strokeRect(wx, wy, ww, wh);
+    ctx.lineWidth = 5;
+    ctx.beginPath();
+    ctx.moveTo(wx + ww / 2, wy); ctx.lineTo(wx + ww / 2, wy + wh);
+    ctx.moveTo(wx, wy + wh / 2); ctx.lineTo(wx + ww, wy + wh / 2);
+    ctx.stroke();
+
+    // [道具2, 3] 壁の回転歯車2個
+    drawGear(325, 108, 27, 10, gameTime * 0.4, lerpColor('#B59E84', '#6E5B5E', eveningFactor));
+    drawGear(368, 136, 18, 8, -gameTime * 0.5, lerpColor('#C48F65', '#7D5C54', eveningFactor));
+
+    // [道具4] 壁掛け丸時計（文字なし）
+    const clX = 760, clY = 104, clR = 30;
+    ctx.fillStyle = '#FFFDF7';
+    ctx.strokeStyle = '#6D4C3D';
+    ctx.lineWidth = 6;
+    ctx.beginPath();
+    ctx.arc(clX, clY, clR, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.stroke();
+    ctx.strokeStyle = '#888';
+    ctx.lineWidth = 2;
+    for (let k = 0; k < 12; k++) {
+      const a = (k * Math.PI) / 6;
+      ctx.beginPath();
+      ctx.moveTo(clX + Math.cos(a) * 21, clY + Math.sin(a) * 21);
+      ctx.lineTo(clX + Math.cos(a) * 25, clY + Math.sin(a) * 25);
+      ctx.stroke();
+    }
+    ctx.strokeStyle = '#333';
+    ctx.lineCap = 'round';
+    ctx.lineWidth = 3;
+    ctx.beginPath();
+    ctx.moveTo(clX, clY);
+    ctx.lineTo(clX + Math.cos(gameTime * 0.12 - 1.2) * 14, clY + Math.sin(gameTime * 0.12 - 1.2) * 14);
+    ctx.stroke();
+    ctx.lineWidth = 2;
+    ctx.strokeStyle = '#D9534F';
+    ctx.beginPath();
+    ctx.moveTo(clX, clY);
+    ctx.lineTo(clX + Math.cos(gameTime * 1.2) * 20, clY + Math.sin(gameTime * 1.2) * 20);
+    ctx.stroke();
+
+    // [道具5] ロボット用設計図ボード（文字なし・図形のみ）
+    const bpX = 595, bpY = 66, bpW = 120, bpH = 84;
+    ctx.fillStyle = '#3E6B9C';
+    ctx.strokeStyle = '#8A6240';
+    ctx.lineWidth = 5;
+    roundRectPath(ctx, bpX, bpY, bpW, bpH, 5);
+    ctx.fill();
+    ctx.stroke();
+    ctx.strokeStyle = 'rgba(255,255,255,0.78)';
+    ctx.lineWidth = 1.8;
+    ctx.beginPath();
+    ctx.moveTo(bpX + 16, bpY + 68); ctx.lineTo(bpX + bpW - 16, bpY + 68);
+    ctx.strokeRect(bpX + 42, bpY + 40, 36, 28);
+    if (stageLevel >= 2) {
+      for (let d = 0; d < 4; d++) ctx.strokeRect(bpX + 84 + d * 6, bpY + 54, 3, 14);
+    }
+    if (stageLevel >= 3) {
+      ctx.strokeRect(bpX + 24, bpY + 22, 20, 46);
+      ctx.strokeRect(bpX + 44, bpY + 32, 30, 6);
+    }
+    if (stageLevel >= 4) {
+      ctx.moveTo(bpX + 58, bpY + 40); ctx.lineTo(bpX + 58, bpY + 13);
+      ctx.arc(bpX + 58, bpY + 13, 5, 0, Math.PI * 2);
+    }
+    ctx.stroke();
+
+    // [道具6〜10] 工具ペグボード＋4つの工具
+    const pbX = 875, pbY = 76, pbW = 172, pbH = 104;
+    ctx.fillStyle = lerpColor('#C49A6C', '#694E3C', eveningFactor);
+    ctx.strokeStyle = '#5E402B';
+    ctx.lineWidth = 4;
+    roundRectPath(ctx, pbX, pbY, pbW, pbH, 6);
+    ctx.fill();
+    ctx.stroke();
+    ctx.strokeStyle = '#CBD5E1';
+    ctx.lineWidth = 6;
+    ctx.beginPath(); ctx.moveTo(pbX + 28, pbY + 24); ctx.lineTo(pbX + 28, pbY + 78); ctx.stroke();
+    ctx.beginPath(); ctx.arc(pbX + 28, pbY + 20, 8, 0.3, Math.PI * 2 - 0.3); ctx.stroke();
+    ctx.strokeStyle = '#8D5524';
+    ctx.lineWidth = 5;
+    ctx.beginPath(); ctx.moveTo(pbX + 68, pbY + 30); ctx.lineTo(pbX + 68, pbY + 82); ctx.stroke();
+    ctx.fillStyle = '#94A3B8';
+    ctx.fillRect(pbX + 54, pbY + 20, 28, 13);
+    ctx.fillStyle = '#D9534F';
+    roundRectPath(ctx, pbX + 104, pbY + 16, 18, 14, 3); ctx.fill();
+    ctx.fillStyle = '#CBD5E1';
+    ctx.beginPath();
+    ctx.moveTo(pbX + 106, pbY + 30); ctx.lineTo(pbX + 120, pbY + 30);
+    ctx.lineTo(pbX + 116, pbY + 84); ctx.lineTo(pbX + 107, pbY + 84);
+    ctx.closePath(); ctx.fill();
+    ctx.fillStyle = '#F4A261';
+    roundRectPath(ctx, pbX + 142, pbY + 18, 12, 24, 4); ctx.fill();
+    ctx.strokeStyle = '#CBD5E1';
+    ctx.lineWidth = 3;
+    ctx.beginPath(); ctx.moveTo(pbX + 148, pbY + 42); ctx.lineTo(pbX + 148, pbY + 78); ctx.stroke();
+
+    // [道具11] 天井クレーンレールと吊りフック
+    ctx.fillStyle = '#5C534E';
+    ctx.fillRect(0, 22, 460, 8);
+    const trolleyX = 160 + Math.sin(gameTime * 0.6) * 65;
+    ctx.fillStyle = '#E76F51';
+    ctx.fillRect(trolleyX - 18, 18, 36, 16);
+    ctx.strokeStyle = '#444';
+    ctx.lineWidth = 2.5;
+    ctx.beginPath();
+    ctx.moveTo(trolleyX, 34); ctx.lineTo(trolleyX, 74);
+    ctx.arc(trolleyX, 81, 7, -Math.PI * 0.5, Math.PI * 0.8);
+    ctx.stroke();
+
+    // [道具12] 左の資材棚（常時26個の積み木とドミノ）
+    ctx.fillStyle = '#7F5539';
+    ctx.fillRect(16, 300, 206, 10);
+    ctx.fillRect(16, 392, 206, 10);
+    ctx.fillRect(16, 478, 206, 12);
+    ctx.fillRect(20, 276, 8, 220);
+    ctx.fillRect(212, 276, 8, 220);
+    for (const sb of supplyBlocks) {
+      ctx.save();
+      ctx.translate(sb.x, sb.y);
+      drawSinglePieceGraphic(ctx, sb.w, sb.h, sb.isDomino ? 'domino' : 'block', sb.color, false);
+      if (sb.flash > 0) {
+        ctx.fillStyle = `rgba(255,255,255,${sb.flash * 0.65})`;
+        ctx.fillRect(-sb.w * 0.5, -sb.h * 0.5, sb.w, sb.h);
+      }
+      ctx.restore();
+    }
+
+    // [道具13] ベルトコンベア（机のすぐそばまで資材を供給）
+    const cvX = 14, cvY = 542, cvW = 225, cvH = 20;
+    ctx.fillStyle = '#4A4E69';
+    roundRectPath(ctx, cvX, cvY, cvW, cvH, 10);
+    ctx.fill();
+    ctx.fillStyle = '#3A3D52';
+    ctx.fillRect(cvX + 26, cvY + cvH, 12, 28);
+    ctx.fillRect(cvX + cvW - 38, cvY + cvH, 12, 28);
+    for (let r = 0; r < 6; r++) {
+      ctx.fillStyle = '#9A8C98';
+      ctx.beginPath();
+      ctx.arc(cvX + 20 + r * 37, cvY + 10, 5.5, 0, Math.PI * 2);
+      ctx.fill();
+    }
+    for (const cb of conveyorBlocks) {
+      ctx.save();
+      ctx.translate(cb.x, cvY - cb.h * 0.5);
+      drawSinglePieceGraphic(ctx, cb.w, cb.h, cb.h > 25 ? 'domino' : 'block', cb.color, false);
+      ctx.restore();
+    }
+
+    // [道具14] 机のすぐ左脇の踏み台ハシゴ
+    ctx.strokeStyle = '#9C6644';
+    ctx.lineWidth = 5;
+    ctx.beginPath();
+    ctx.moveTo(246, 584); ctx.lineTo(264, 486); ctx.lineTo(282, 584);
+    ctx.moveTo(251, 554); ctx.lineTo(277, 554);
+    ctx.moveTo(256, 522); ctx.lineTo(272, 522);
+    ctx.stroke();
+
+    // [道具15] 窓辺の丸サボテン鉢
+    ctx.fillStyle = '#C96A4B';
+    ctx.beginPath();
+    ctx.moveTo(218, 208); ctx.lineTo(244, 208); ctx.lineTo(239, 188); ctx.lineTo(223, 188);
+    ctx.closePath(); ctx.fill();
+    ctx.fillStyle = '#4F9D69';
+    ctx.beginPath();
+    ctx.ellipse(231, 176, 10, 15, 0, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.fillStyle = '#FF758F';
+    ctx.beginPath();
+    ctx.arc(231, 160, 4, 0, Math.PI * 2);
+    ctx.fill();
+
+    // [道具16] ペンキ缶3つ
+    const cans = [{ x: 1095, c: '#E63946' }, { x: 1126, c: '#FFB703' }, { x: 1157, c: '#219EBC' }];
+    for (const cn of cans) {
+      ctx.fillStyle = '#CED4DA';
+      ctx.fillRect(cn.x, 198, 24, 28);
+      ctx.fillStyle = cn.c;
+      ctx.fillRect(cn.x, 198, 24, 9);
+    }
+    ctx.fillStyle = '#7F5539';
+    ctx.fillRect(1082, 226, 160, 8);
+
+    // [道具17] 赤いオイル差し
+    ctx.fillStyle = '#D62828';
+    ctx.beginPath();
+    ctx.arc(1208, 218, 11, Math.PI, 0);
+    ctx.fillRect(1197, 218, 22, 8);
+    ctx.fill();
+    ctx.strokeStyle = '#D62828';
+    ctx.lineWidth = 3;
+    ctx.beginPath();
+    ctx.moveTo(1208, 208); ctx.lineTo(1226, 196);
+    ctx.stroke();
+
+    // [道具18] 壁に立てかけたホウキ
+    ctx.strokeStyle = '#8D5B4C';
+    ctx.lineWidth = 4.5;
+    ctx.beginPath();
+    ctx.moveTo(855, 476); ctx.lineTo(868, 578);
+    ctx.stroke();
+    ctx.fillStyle = '#E9C46A';
+    ctx.beginPath();
+    ctx.moveTo(859, 566); ctx.lineTo(879, 564); ctx.lineTo(885, 588); ctx.lineTo(853, 588);
+    ctx.closePath();
+    ctx.fill();
+
+    // [道具19] 右奥の木箱（クレート）
+    ctx.fillStyle = '#A67C52';
+    ctx.strokeStyle = '#6F4E37';
+    ctx.lineWidth = 3;
+    ctx.fillRect(1010, 532, 54, 54);
+    ctx.strokeRect(1010, 532, 54, 54);
+    ctx.beginPath();
+    ctx.moveTo(1010, 532); ctx.lineTo(1064, 586);
+    ctx.moveTo(1064, 532); ctx.lineTo(1010, 586);
+    ctx.stroke();
+
+    // [道具20, 21] 電球ガーランド＆ペンダントライト3灯（夕方になると暖かく光り輝く！）
+    ctx.strokeStyle = '#3B322C';
+    ctx.lineWidth = 2;
+    ctx.beginPath();
+    ctx.moveTo(280, 16);
+    ctx.quadraticCurveTo(580, 68, 880, 16);
+    ctx.quadraticCurveTo(1080, 56, 1270, 20);
+    ctx.stroke();
+
+    const bulbColors = ['#FFD166', '#FF8FA3', '#7BDFF2', '#B2F7EF', '#FFE66D'];
+    for (let i = 0; i < 13; i++) {
+      const t = (i + 0.5) / 13;
+      const bx = 290 + t * 960;
+      const by = t < 0.62
+        ? 16 + Math.sin((t / 0.62) * Math.PI) * 26
+        : 16 + Math.sin(((t - 0.62) / 0.38) * Math.PI) * 20;
+      if (eveningFactor > 0.2) {
+        const glow = (eveningFactor - 0.2) / 0.8;
+        const rg = ctx.createRadialGradient(bx, by + 5, 1, bx, by + 5, 24);
+        rg.addColorStop(0, `rgba(255,232,145,${0.8 * glow})`);
+        rg.addColorStop(1, 'rgba(255,200,90,0)');
+        ctx.fillStyle = rg;
+        ctx.beginPath();
+        ctx.arc(bx, by + 5, 24, 0, Math.PI * 2);
+        ctx.fill();
+      }
+      ctx.fillStyle = eveningFactor > 0.2 ? bulbColors[i % bulbColors.length] : '#D8E2DC';
+      ctx.beginPath();
+      ctx.arc(bx, by + 5, 4.8, 0, Math.PI * 2);
+      ctx.fill();
+    }
+
+    const lamps = [420, 635, 1030];
+    for (const lx of lamps) {
+      if (eveningFactor > 0.18) {
+        const alpha = ((eveningFactor - 0.18) / 0.82) * 0.28;
+        const cone = ctx.createLinearGradient(lx, 52, lx, 520);
+        cone.addColorStop(0, `rgba(255, 232, 155, ${alpha * 1.45})`);
+        cone.addColorStop(1, 'rgba(255, 220, 130, 0)');
+        ctx.fillStyle = cone;
+        ctx.beginPath();
+        ctx.moveTo(lx - 22, 54);
+        ctx.lineTo(lx + 22, 54);
+        ctx.lineTo(lx + 190, 520);
+        ctx.lineTo(lx - 190, 520);
+        ctx.closePath();
+        ctx.fill();
+      }
+      ctx.strokeStyle = '#333';
+      ctx.lineWidth = 3;
+      ctx.beginPath();
+      ctx.moveTo(lx, 0); ctx.lineTo(lx, 40);
+      ctx.stroke();
+      if (eveningFactor > 0.18) {
+        ctx.fillStyle = '#FFF3B0';
+        ctx.beginPath();
+        ctx.arc(lx, 56, 9, 0, Math.PI * 2);
+        ctx.fill();
+      }
+      ctx.fillStyle = '#3D5A80';
+      ctx.beginPath();
+      ctx.arc(lx, 54, 24, Math.PI, 0);
+      ctx.closePath();
+      ctx.fill();
+    }
+
+    // 奥〜手前に広がる作業場の広い木の床（この手前側に崩れた積み木とドミノの山が大きく広がって残る）
+    const floorG = ctx.createLinearGradient(0, BACK_FLOOR_Y - 8, 0, COLLECTION_Y);
+    floorG.addColorStop(0, lerpColor('#7F5732', '#3D281C', eveningFactor * 0.7));
+    floorG.addColorStop(1, lerpColor('#9E6F43', '#513626', eveningFactor * 0.7));
+    ctx.fillStyle = floorG;
+    ctx.fillRect(0, BACK_FLOOR_Y - 8, W, COLLECTION_Y - BACK_FLOOR_Y + 10);
+
+    // 床板の横目ライン
+    ctx.strokeStyle = 'rgba(0,0,0,0.14)';
+    ctx.lineWidth = 1.5;
+    ctx.beginPath();
+    ctx.moveTo(0, BACK_FLOOR_Y + 18); ctx.lineTo(W, BACK_FLOOR_Y + 18);
+    ctx.moveTo(0, BACK_FLOOR_Y + 42); ctx.lineTo(W, BACK_FLOOR_Y + 42);
+    ctx.stroke();
+  }
+
+  function drawGear(x, y, r, teeth, rot, color) {
+    ctx.save();
+    ctx.translate(x, y);
+    ctx.rotate(rot);
+    ctx.fillStyle = color;
+    for (let i = 0; i < teeth; i++) {
+      ctx.save();
+      ctx.rotate((i * Math.PI * 2) / teeth);
+      ctx.fillRect(-4, -r - 5, 8, 8);
+      ctx.restore();
+    }
+    ctx.beginPath();
+    ctx.arc(0, 0, r, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.fillStyle = 'rgba(0,0,0,0.18)';
+    ctx.beginPath();
+    ctx.arc(0, 0, r * 0.36, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.restore();
+  }
+
+  // ---------------- 中央の机と右の大きな坂（スロープ） ----------------
+  function drawTableAndRamp() {
+    // 机の脚（奥の床 BACK_FLOOR_Y に接地しているので、その手前の広い床に崩れ山が大きく広がる）
+    ctx.fillStyle = '#6F482A';
+    ctx.fillRect(TABLE_X + 26, TABLE_Y + 20, 24, BACK_FLOOR_Y - TABLE_Y - 16);
+    ctx.fillRect(TABLE_RIGHT - 50, TABLE_Y + 20, 24, BACK_FLOOR_Y - TABLE_Y - 16);
+    ctx.fillStyle = '#5C3A21';
+    ctx.fillRect(TABLE_X + 40, TABLE_Y + 62, TABLE_W - 80, 11);
+
+    // 机の天板
+    const tg = ctx.createLinearGradient(0, TABLE_Y, 0, TABLE_Y + 24);
+    tg.addColorStop(0, '#D8A775');
+    tg.addColorStop(1, '#9C6644');
+    ctx.fillStyle = tg;
+    roundRectPath(ctx, TABLE_X, TABLE_Y, TABLE_W, 24, 6);
+    ctx.fill();
+    ctx.strokeStyle = '#5C3A21';
+    ctx.lineWidth = 3;
+    ctx.stroke();
+
+    // [道具22] 右の大きなボール転がし坂（傾斜がはっきり見え、球が机へ真っすぐ滑り込む）
+    ctx.fillStyle = '#6F482A';
+    ctx.fillRect(945, 465, 22, BACK_FLOOR_Y - 465);
+    ctx.fillRect(1188, 398, 24, BACK_FLOOR_Y - 398);
+
+    // 坂の側面と上面レール
+    const rg = ctx.createLinearGradient(TABLE_RIGHT, TABLE_Y - 120, TABLE_RIGHT, TABLE_Y + 24);
+    rg.addColorStop(0, '#DFB07E');
+    rg.addColorStop(1, '#9E6B43');
+    ctx.fillStyle = rg;
+    ctx.strokeStyle = '#5C3A21';
+    ctx.lineWidth = 3.5;
+    ctx.beginPath();
+    ctx.moveTo(TABLE_RIGHT - 4, TABLE_Y);
+    ctx.lineTo(1265, TABLE_Y - 118);
+    ctx.lineTo(1272, TABLE_Y - 88);
+    ctx.lineTo(TABLE_RIGHT - 4, TABLE_Y + 24);
+    ctx.closePath();
+    ctx.fill();
+    ctx.stroke();
+
+    // 坂の表面に転がり方向を示す木目シェブロン模様（文字なし）
+    ctx.strokeStyle = 'rgba(255, 245, 215, 0.38)';
+    ctx.lineWidth = 3;
+    for (let k = 0; k < 6; k++) {
+      const rx = 890 + k * 60;
+      const ry = getRampSurfaceY(rx) + 10;
+      ctx.beginPath();
+      ctx.moveTo(rx + 12, ry - 7);
+      ctx.lineTo(rx, ry);
+      ctx.lineTo(rx + 12, ry + 5);
+      ctx.stroke();
+    }
+
+    // 坂の右端ストッパー
+    ctx.fillStyle = '#7F5539';
+    roundRectPath(ctx, 1256, TABLE_Y - 154, 18, 66, 5);
+    ctx.fill();
+    ctx.stroke();
+
+    // 3つのボール受け台座くぼみ
+    for (const sp of BALL_SPECS) {
+      const sy = getRampSurfaceY(sp.slotX);
+      ctx.fillStyle = 'rgba(55, 30, 14, 0.38)';
+      ctx.beginPath();
+      ctx.ellipse(sp.slotX, sy + 2, sp.r * 0.82, 6, -0.26, 0, Math.PI * 2);
+      ctx.fill();
+    }
+  }
+
+  // ---------------- 積み木・ドミノ・花火ピース描画 ----------------
+  function drawSinglePieceGraphic(g, w, h, type, color, isStaticPile) {
+    const hw = w * 0.5;
+    const hh = h * 0.5;
+    g.strokeStyle = 'rgba(40,25,18,0.6)';
+    g.lineWidth = 1.6;
+
+    if (type === 'roof') {
+      g.fillStyle = color;
+      g.beginPath();
+      g.moveTo(0, -hh);
+      g.lineTo(hw, hh);
+      g.lineTo(-hw, hh);
+      g.closePath();
+      g.fill();
+      g.stroke();
+      return;
+    }
+
+    if (type === 'firework') {
+      g.fillStyle = color;
+      roundRectPath(g, -hw, -hh, w, h, 4);
+      g.fill();
+      g.stroke();
+      g.fillStyle = 'rgba(255,255,255,0.78)';
+      g.fillRect(-hw + 2, -hh + 6, w - 4, 5);
+      g.fillRect(-hw + 2, hh - 12, w - 4, 5);
+      g.fillStyle = '#FFE066';
+      g.beginPath();
+      g.moveTo(0, -hh - 10);
+      g.lineTo(hw + 4, -hh + 2);
+      g.lineTo(-hw - 4, -hh + 2);
+      g.closePath();
+      g.fill();
+      g.stroke();
+      if (!isStaticPile) {
+        const spR = 3.5 + Math.sin(gameTime * 30) * 2.2;
+        g.fillStyle = '#FFF3B0';
+        g.beginPath();
+        g.arc(0, -hh - 13, spR, 0, Math.PI * 2);
+        g.fill();
+      }
+      return;
+    }
+
+    g.fillStyle = color;
+    roundRectPath(g, -hw, -hh, w, h, type === 'domino' ? 2.5 : 3.5);
+    g.fill();
+    g.stroke();
+
+    g.fillStyle = 'rgba(255,255,255,0.24)';
+    g.fillRect(-hw + 2, -hh + 2, Math.max(2, w * 0.28), h - 4);
+
+    if (type === 'domino') {
+      g.fillStyle = 'rgba(255,255,255,0.82)';
+      g.fillRect(-hw + 1.5, -1, w - 3, 2);
+      g.beginPath();
+      g.arc(0, -hh * 0.48, 1.8, 0, Math.PI * 2);
+      g.arc(0, hh * 0.48, 1.8, 0, Math.PI * 2);
+      g.fill();
+    } else if (type === 'arch') {
+      g.fillStyle = 'rgba(55,35,25,0.38)';
+      g.beginPath();
+      g.arc(0, hh, w * 0.28, Math.PI, 0);
+      g.fill();
+    }
+  }
+
+  function drawTowerPieces() {
+    const swayAmp = stageLevel >= 3 ? (stageLevel === 4 ? 0.013 : 0.007) : 0;
+
+    for (const p of towerPieces) {
+      ctx.save();
+      let drawX = p.x;
+      let drawAng = p.angle;
+      if (!p.awake && swayAmp > 0) {
+        const heightRatio = Math.max(0, (TABLE_Y - p.y) / 360);
+        const s = Math.sin(gameTime * 2.7 + p.x * 0.01) * swayAmp * heightRatio;
+        drawX += s * 140;
+        drawAng += s;
+      }
+      ctx.translate(drawX, p.y);
+      ctx.rotate(drawAng);
+      drawSinglePieceGraphic(ctx, p.w, p.h, p.type, p.color, false);
+      ctx.restore();
+    }
+  }
+
+  function drawForegroundDebrisAndMountain() {
+    // 手前の床に蓄積した山の下部にほんのり接地影を敷いて山の高さ・厚みを際立たせる
+    if (bakedDebrisCount > 0) {
+      ctx.save();
+      ctx.fillStyle = 'rgba(30, 16, 8, 0.22)';
+      ctx.beginPath();
+      ctx.moveTo(85, FORE_FLOOR_Y + 6);
+      for (let i = 6; i < HEIGHT_BINS - 6; i++) {
+        const hx = (i / HEIGHT_BINS) * W;
+        const hy = Math.min(FORE_FLOOR_Y + 6, floorHeights[i] + 10);
+        ctx.lineTo(hx, hy);
+      }
+      ctx.lineTo(1195, FORE_FLOOR_Y + 6);
+      ctx.closePath();
+      ctx.fill();
+      ctx.restore();
+    }
+
+    // 机の下ではなく手前の床レイヤーとして蓄積山を描画！
+    ctx.drawImage(pileCanvas, 0, 0);
+
+    // いま手前の床へ降り注いでいる最中のピースも最前面に描画
+    for (const d of fallingDebris) {
+      ctx.save();
+      ctx.translate(d.x, d.y);
+      ctx.rotate(d.angle);
+      ctx.scale(1.1, 1.1);
+      drawSinglePieceGraphic(ctx, d.w, d.h, d.type, d.color, false);
+      ctx.restore();
+    }
+  }
+
+  // ---------------- (1) 大きくしたロボット6体の描画（机のそばで汗と震えが見える） ----------------
+  function drawRobots() {
+    for (const r of robots) {
+      ctx.save();
+      // 積んでいる最中も大作を支えようとプルプル震える！パニック時はさらに大きくガタガタ震える！
+      const isStraining = r.state === 'CARRY' || r.state === 'FETCH' || r.state === 'CHEER';
+      const jitterAmp = r.state === 'PANIC' ? 3.8 : (isStraining ? 1.5 + stageLevel * 0.35 : 0.6);
+      const jx = Math.sin(r.strainPhase) * jitterAmp;
+      const jy = Math.cos(r.strainPhase * 1.3) * (jitterAmp * 0.45);
+
+      ctx.translate(r.x + jx, r.y + jy);
+      ctx.scale(r.scale, r.scale);
+
+      const walkBob = r.state === 'PANIC' ? 0 : Math.abs(Math.sin(r.animPhase)) * 3.5;
+      const bodyY = -22 - walkBob;
+
+      // 足元の影
+      if (!r.fly) {
+        ctx.fillStyle = 'rgba(0,0,0,0.22)';
+        ctx.beginPath();
+        ctx.ellipse(0, 0, 17, 4.5, 0, 0, Math.PI * 2);
+        ctx.fill();
+      }
+
+      // 頭上に運んでいる積み木
+      if (r.state === 'CARRY') {
+        ctx.save();
+        ctx.translate(0, bodyY - 30);
+        // 元のサイズ感に合わせて逆補正しつつ大きく見せる
+        ctx.scale(0.82, 0.82);
+        drawSinglePieceGraphic(ctx, r.carryW, r.carryH, r.carryType, r.carryColor, false);
+        ctx.restore();
+      }
+
+      // プロペラ / タイヤ / 足
+      ctx.strokeStyle = '#2B2523';
+      ctx.lineWidth = 2.2;
+      if (r.fly) {
+        ctx.fillStyle = '#FFE066';
+        ctx.beginPath();
+        ctx.ellipse(0, bodyY + 18, 6, 6 + Math.sin(gameTime * 40) * 3, 0, 0, Math.PI * 2);
+        ctx.fill();
+        const propW = 19 * Math.cos(gameTime * 30 + r.id);
+        ctx.strokeStyle = '#555';
+        ctx.lineWidth = 3;
+        ctx.beginPath();
+        ctx.moveTo(0, bodyY - 18); ctx.lineTo(0, bodyY - 25);
+        ctx.moveTo(-propW, bodyY - 25); ctx.lineTo(propW, bodyY - 25);
+        ctx.stroke();
+      } else if (r.bodyType === 'track' || r.bodyType === 'wheel') {
+        ctx.fillStyle = '#4A4E69';
+        roundRectPath(ctx, -14, -11, 28, 11, 5);
+        ctx.fill();
+        ctx.stroke();
+        ctx.fillStyle = '#DDD';
+        ctx.beginPath();
+        ctx.arc(-8, -5.5, 3, 0, Math.PI * 2);
+        ctx.arc(8, -5.5, 3, 0, Math.PI * 2);
+        ctx.fill();
+      } else {
+        const legSwing = Math.sin(r.animPhase) * 5;
+        ctx.strokeStyle = '#3D3532';
+        ctx.lineWidth = 4.2;
+        ctx.lineCap = 'round';
+        ctx.beginPath();
+        ctx.moveTo(-6, bodyY + 12); ctx.lineTo(-6 + legSwing, -2);
+        ctx.moveTo(6, bodyY + 12);  ctx.lineTo(6 - legSwing, -2);
+        ctx.stroke();
+      }
+
+      // ボディ＆頭
+      ctx.fillStyle = r.color;
+      ctx.strokeStyle = '#221B19';
+      ctx.lineWidth = 2.4;
+      if (r.bodyType === 'round') {
+        ctx.beginPath();
+        ctx.arc(0, bodyY, 16, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.stroke();
+      } else if (r.bodyType === 'tall') {
+        roundRectPath(ctx, -13, bodyY - 18, 26, 32, 6);
+        ctx.fill();
+        ctx.stroke();
+      } else {
+        roundRectPath(ctx, -15, bodyY - 14, 30, 27, 6);
+        ctx.fill();
+        ctx.stroke();
+      }
+
+      // ヘルメット／アンテナ
+      if (r.id === 0) {
+        ctx.fillStyle = r.accent;
+        ctx.beginPath();
+        ctx.arc(0, bodyY - 13, 15, Math.PI, 0);
+        ctx.fill();
+        ctx.stroke();
+      } else if (!r.fly) {
+        ctx.strokeStyle = '#3D3532';
+        ctx.lineWidth = 2.2;
+        ctx.beginPath();
+        ctx.moveTo(0, bodyY - 15); ctx.lineTo(0, bodyY - 23);
+        ctx.stroke();
+        ctx.fillStyle = r.accent;
+        ctx.beginPath();
+        ctx.arc(0, bodyY - 25, 3.8, 0, Math.PI * 2);
+        ctx.fill();
+      }
+
+      // 震え線（ロボットの左右に小さく出る「プルプル」震えマーク）
+      ctx.strokeStyle = r.state === 'PANIC' ? 'rgba(255, 90, 90, 0.85)' : 'rgba(255, 255, 255, 0.65)';
+      ctx.lineWidth = 1.6;
+      const vib = Math.sin(r.strainPhase * 0.8) * 1.5;
+      ctx.beginPath();
+      ctx.moveTo(-21 + vib, bodyY - 10); ctx.lineTo(-23 + vib, bodyY - 4); ctx.lineTo(-20 + vib, bodyY + 2);
+      ctx.moveTo(21 - vib, bodyY - 10);  ctx.lineTo(23 - vib, bodyY - 4);  ctx.lineTo(20 - vib, bodyY + 2);
+      ctx.stroke();
+
+      // 飛び散る汗粒（積んでいる最中も一生懸命に汗をかき、パニック時は大粒の汗が飛び散る！）
+      const sw = r.sweatPhase;
+      ctx.fillStyle = '#38BDF8';
+      ctx.strokeStyle = '#0369A1';
+      ctx.lineWidth = 1;
+      const dropSize = (r.state === 'PANIC' ? 3.8 : 2.8) * (1 - sw * 0.45);
+      const sx1 = -16 - sw * 11;
+      const sy1 = bodyY - 15 - Math.sin(sw * Math.PI) * 6 + sw * 8;
+      const sx2 = 16 + sw * 11;
+      const sy2 = bodyY - 13 - Math.sin(sw * Math.PI) * 6 + sw * 8;
+      for (const dp of [[sx1, sy1], [sx2, sy2]]) {
+        ctx.beginPath();
+        ctx.moveTo(dp[0], dp[1] - dropSize * 1.3);
+        ctx.quadraticCurveTo(dp[0] + dropSize, dp[1], dp[0], dp[1] + dropSize);
+        ctx.quadraticCurveTo(dp[0] - dropSize, dp[1], dp[0], dp[1] - dropSize * 1.3);
+        ctx.fill();
+        ctx.stroke();
+      }
+
+      // 表情と腕
+      const faceX = r.facing * 2.5;
+      if (r.state === 'PANIC') {
+        ctx.strokeStyle = '#1F1A18';
+        ctx.lineWidth = 2.4;
+        ctx.beginPath();
+        ctx.moveTo(faceX - 8, bodyY - 6); ctx.lineTo(faceX - 3, bodyY - 3); ctx.lineTo(faceX - 8, bodyY);
+        ctx.moveTo(faceX + 8, bodyY - 6); ctx.lineTo(faceX + 3, bodyY - 3); ctx.lineTo(faceX + 8, bodyY);
+        ctx.stroke();
+        ctx.fillStyle = '#2B2523';
+        ctx.beginPath();
+        ctx.ellipse(faceX, bodyY + 6, 4.8, 3.4, 0, 0, Math.PI * 2);
+        ctx.fill();
+
+        // 頭を抱える両腕
+        ctx.strokeStyle = '#3D3532';
+        ctx.lineWidth = 4.5;
+        ctx.lineCap = 'round';
+        ctx.beginPath();
+        ctx.moveTo(-14, bodyY + 4); ctx.quadraticCurveTo(-25, bodyY - 12, -10, bodyY - 16);
+        ctx.moveTo(14, bodyY + 4);  ctx.quadraticCurveTo(25, bodyY - 12, 10, bodyY - 16);
+        ctx.stroke();
+      } else {
+        ctx.fillStyle = '#FFFDF9';
+        roundRectPath(ctx, faceX - 10, bodyY - 8, 20, 12, 4);
+        ctx.fill();
+        // 一生懸命なハの字／キリッとした眉と目
+        ctx.fillStyle = '#222';
+        ctx.beginPath();
+        ctx.arc(faceX - 4.5, bodyY - 1.5, 2.5, 0, Math.PI * 2);
+        ctx.arc(faceX + 4.5, bodyY - 1.5, 2.5, 0, Math.PI * 2);
+        ctx.fill();
+        // 一生懸命に踏ん張る眉ライン
+        ctx.strokeStyle = '#222';
+        ctx.lineWidth = 1.6;
+        ctx.beginPath();
+        ctx.moveTo(faceX - 8, bodyY - 6); ctx.lineTo(faceX - 2, bodyY - 4.5);
+        ctx.moveTo(faceX + 8, bodyY - 6); ctx.lineTo(faceX + 2, bodyY - 4.5);
+        ctx.stroke();
+
+        ctx.strokeStyle = '#3D3532';
+        ctx.lineWidth = 4;
+        ctx.lineCap = 'round';
+        ctx.beginPath();
+        if (r.state === 'CARRY' || r.state === 'CHEER') {
+          const wave = r.state === 'CHEER' ? Math.sin(r.animPhase * 1.6) * 5 : 0;
+          ctx.moveTo(-14, bodyY + 2); ctx.lineTo(-17, bodyY - 16 + wave);
+          ctx.moveTo(14, bodyY + 2);  ctx.lineTo(17, bodyY - 16 - wave);
+        } else {
+          const swArm = Math.sin(r.animPhase) * 5;
+          ctx.moveTo(-14, bodyY + 2); ctx.lineTo(-16, bodyY + 11 + swArm);
+          ctx.moveTo(14, bodyY + 2);  ctx.lineTo(16, bodyY + 11 - swArm);
+        }
+        ctx.stroke();
+      }
+
+      ctx.restore();
+    }
+  }
+
+  // (1) 崩れた時に画面に大きく出る「頭を抱えるロボット」リアクション絵（文字なし）
+  function drawBigPanicOverlay() {
+    if (bigPanicBannerTimer <= 0) return;
+
+    const progress = 1 - (bigPanicBannerTimer / 2.15);
+    let popScale = 1;
+    if (progress < 0.14) {
+      popScale = 0.3 + (progress / 0.14) * 0.85;
+    } else if (progress < 0.25) {
+      popScale = 1.15 - ((progress - 0.14) / 0.11) * 0.15;
+    } else if (progress > 0.82) {
+      popScale = Math.max(0, 1 - (progress - 0.82) / 0.18);
+    }
+
+    const shakeX = Math.sin(gameTime * 58) * 6;
+    const shakeY = Math.cos(gameTime * 51) * 4;
+    const cx = 235 + shakeX;
+    const cy = 195 + shakeY;
+
+    ctx.save();
+    ctx.translate(cx, cy);
+    ctx.scale(popScale, popScale);
+
+    // ギザギザのコミック風ショック吹き出し（文字なし！）
+    const spikes = 16;
+    ctx.fillStyle = '#FFF3B0';
+    ctx.strokeStyle = '#E63946';
+    ctx.lineWidth = 6;
+    ctx.beginPath();
+    for (let i = 0; i < spikes * 2; i++) {
+      const a = (i * Math.PI) / spikes;
+      const rad = i % 2 === 0 ? 128 : 98;
+      const px = Math.cos(a) * rad * 1.08;
+      const py = Math.sin(a) * rad * 0.96;
+      if (i === 0) ctx.moveTo(px, py);
+      else ctx.lineTo(px, py);
+    }
+    ctx.closePath();
+    ctx.fill();
+    ctx.stroke();
+
+    // 内側の集中円
+    ctx.fillStyle = '#FFE5EC';
+    ctx.beginPath();
+    ctx.arc(0, 4, 82, 0, Math.PI * 2);
+    ctx.fill();
+
+    // 頭を抱えて絶望する大きなロボット絵！
+    drawPanicRobotPortrait(ctx, 0, 26, 1.85, bigPanicColor, bigPanicAccent);
+
+    ctx.restore();
+  }
+
+  // ---------------- (2) 大きな球＋常時表示の光る輪と太い引っぱり矢印 ----------------
+  function drawGlowingRingAndThickArrow(x, y, r, pulsePhase, isDragging) {
+    const pulse = 0.5 + 0.5 * Math.sin(pulsePhase);
+
+    ctx.save();
+    // 1. 球の周りの明るく光る二重リング（常時表示！）
+    const outerR = r + 11 + pulse * 5;
+    const glowGrad = ctx.createRadialGradient(x, y, r * 0.85, x, y, outerR + 12);
+    glowGrad.addColorStop(0, 'rgba(255, 240, 120, 0)');
+    glowGrad.addColorStop(0.55, `rgba(255, 230, 80, ${isDragging ? 0.65 : 0.45 + pulse * 0.25})`);
+    glowGrad.addColorStop(1, 'rgba(255, 200, 40, 0)');
+    ctx.fillStyle = glowGrad;
+    ctx.beginPath();
+    ctx.arc(x, y, outerR + 12, 0, Math.PI * 2);
+    ctx.fill();
+
+    ctx.strokeStyle = isDragging ? '#FFFFFF' : `rgba(255, 248, 175, ${0.78 + pulse * 0.22})`;
+    ctx.lineWidth = isDragging ? 5.5 : 4.5;
+    ctx.beginPath();
+    ctx.arc(x, y, r + 8 + pulse * 3, 0, Math.PI * 2);
+    ctx.stroke();
+
+    // 2. 引っぱる方向（坂を下る左下方向）の太く目立つ矢印（常時表示！）
+    let angle = Math.atan2(118, -425); // 坂を下って塔へ向かう角度（左下向き）
+    let arrowLen = 46 + pulse * 10;
+
+    if (isDragging) {
+      const dx = pointerCurr.x - pointerStart.x;
+      const dy = pointerCurr.y - pointerStart.y;
+      if (dx > 25) {
+        // 右へ引っぱっている時は坂の下（塔の方向）へ発射される力強い太矢印が伸びる
+        angle = Math.atan2(118, -425);
+        arrowLen = Math.min(95, 52 + dx * 0.4);
+      } else if (Math.hypot(dx, dy) > 18) {
+        angle = Math.atan2(118, -425);
+        arrowLen = Math.min(95, 52 + Math.hypot(dx, dy) * 0.35);
+      }
+    }
+
+    ctx.translate(x, y);
+    ctx.rotate(angle);
+
+    const startOffset = r + 15 + (isDragging ? 2 : pulse * 5);
+    const shaftW = 14;
+    const headLen = 24;
+    const headW = 32;
+
+    ctx.fillStyle = '#FFD60A';
+    ctx.strokeStyle = '#7C2D12';
+    ctx.lineWidth = 4;
+    ctx.lineJoin = 'round';
+
+    ctx.beginPath();
+    ctx.moveTo(startOffset, -shaftW * 0.5);
+    ctx.lineTo(startOffset + arrowLen - headLen, -shaftW * 0.5);
+    ctx.lineTo(startOffset + arrowLen - headLen, -headW * 0.5);
+    ctx.lineTo(startOffset + arrowLen, 0);
+    ctx.lineTo(startOffset + arrowLen - headLen, headW * 0.5);
+    ctx.lineTo(startOffset + arrowLen - headLen, shaftW * 0.5);
+    ctx.lineTo(startOffset, shaftW * 0.5);
+    ctx.closePath();
+    ctx.fill();
+    ctx.stroke();
+
+    // 矢印内部の白ハイライト
+    ctx.fillStyle = 'rgba(255,255,255,0.55)';
+    ctx.beginPath();
+    ctx.moveTo(startOffset + 4, -shaftW * 0.25);
+    ctx.lineTo(startOffset + arrowLen - headLen + 4, -shaftW * 0.25);
+    ctx.lineTo(startOffset + arrowLen - 7, 0);
+    ctx.lineTo(startOffset + arrowLen - headLen + 4, 0);
+    ctx.lineTo(startOffset + 4, 0);
+    ctx.closePath();
+    ctx.fill();
+
+    ctx.restore();
+  }
+
+  function drawBallGraphic(b, scale = 1) {
+    ctx.save();
+    ctx.translate(b.x, b.y);
+    ctx.scale(scale, scale);
+
+    const r = b.r;
+    if (b.kind === 0) {
+      // 1. 大きなビー玉（回転がはっきり見える鮮やかな渦巻きリボン入りガラス玉）
+      ctx.save();
+      ctx.rotate(b.angle || 0);
+      const g = ctx.createRadialGradient(-r * 0.3, -r * 0.3, r * 0.1, 0, 0, r);
+      g.addColorStop(0, '#E0FBFC');
+      g.addColorStop(0.55, '#48CAE4');
+      g.addColorStop(1, '#0077B6');
+      ctx.fillStyle = g;
+      ctx.beginPath();
+      ctx.arc(0, 0, r, 0, Math.PI * 2);
+      ctx.fill();
+
+      ctx.strokeStyle = 'rgba(255, 95, 109, 0.92)';
+      ctx.lineWidth = 6;
+      ctx.lineCap = 'round';
+      ctx.beginPath();
+      ctx.moveTo(-r * 0.62, -r * 0.2);
+      ctx.bezierCurveTo(-r * 0.12, -r * 0.68, r * 0.12, r * 0.68, r * 0.62, r * 0.2);
+      ctx.stroke();
+
+      ctx.strokeStyle = 'rgba(255, 230, 109, 0.92)';
+      ctx.lineWidth = 4.5;
+      ctx.beginPath();
+      ctx.moveTo(-r * 0.45, r * 0.38);
+      ctx.bezierCurveTo(0, r * 0.55, 0, -r * 0.55, r * 0.45, -r * 0.38);
+      ctx.stroke();
+      ctx.restore();
+
+      ctx.fillStyle = 'rgba(255,255,255,0.78)';
+      ctx.beginPath();
+      ctx.ellipse(-r * 0.34, -r * 0.36, r * 0.28, r * 0.16, -0.6, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.strokeStyle = 'rgba(10, 45, 75, 0.65)';
+      ctx.lineWidth = 2.6;
+      ctx.beginPath();
+      ctx.arc(0, 0, r, 0, Math.PI * 2);
+      ctx.stroke();
+    } else if (b.kind === 1) {
+      // 2. 大きな重い鉄球（回転が目立つ十字リベット＆黒鉄メタリック）
+      ctx.save();
+      ctx.rotate(b.angle || 0);
+      const g = ctx.createRadialGradient(-r * 0.32, -r * 0.35, r * 0.12, 0, 0, r);
+      g.addColorStop(0, '#B0B8C4');
+      g.addColorStop(0.45, '#4B5563');
+      g.addColorStop(1, '#1F2937');
+      ctx.fillStyle = g;
+      ctx.beginPath();
+      ctx.arc(0, 0, r, 0, Math.PI * 2);
+      ctx.fill();
+
+      ctx.strokeStyle = 'rgba(18,22,28,0.6)';
+      ctx.lineWidth = 2.8;
+      ctx.beginPath();
+      ctx.moveTo(-r * 0.9, 0);
+      ctx.quadraticCurveTo(0, r * 0.32, r * 0.9, 0);
+      ctx.stroke();
+      ctx.fillStyle = '#E5E7EB';
+      for (let k = -2; k <= 2; k++) {
+        ctx.beginPath();
+        ctx.arc(k * r * 0.3, -r * 0.22 + Math.abs(k) * 2.5, 3.2, 0, Math.PI * 2);
+        ctx.fill();
+      }
+      ctx.restore();
+
+      ctx.fillStyle = 'rgba(255,255,255,0.42)';
+      ctx.beginPath();
+      ctx.arc(-r * 0.35, -r * 0.35, r * 0.2, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.strokeStyle = '#111827';
+      ctx.lineWidth = 3;
+      ctx.beginPath();
+      ctx.arc(0, 0, r, 0, Math.PI * 2);
+      ctx.stroke();
+    } else {
+      // 3. 特大ボウリング球（3つの指穴がぐるぐる回って転がりが一目瞭然！）
+      ctx.save();
+      ctx.rotate(b.angle || 0);
+      const g = ctx.createRadialGradient(-r * 0.3, -r * 0.3, r * 0.1, 0, 0, r);
+      g.addColorStop(0, '#D08BFF');
+      g.addColorStop(0.5, '#7B2CBF');
+      g.addColorStop(1, '#3C096C');
+      ctx.fillStyle = g;
+      ctx.beginPath();
+      ctx.arc(0, 0, r, 0, Math.PI * 2);
+      ctx.fill();
+
+      ctx.strokeStyle = 'rgba(255, 165, 210, 0.38)';
+      ctx.lineWidth = 9;
+      ctx.beginPath();
+      ctx.arc(0, 0, r * 0.62, 0.4, 2.5);
+      ctx.stroke();
+
+      ctx.fillStyle = '#160428';
+      const holes = [[-11, -14], [9, -13], [-1, 4]];
+      for (const h of holes) {
+        ctx.beginPath();
+        ctx.arc(h[0], h[1], 6, 0, Math.PI * 2);
+        ctx.fill();
+      }
+      ctx.restore();
+
+      ctx.fillStyle = 'rgba(255,255,255,0.58)';
+      ctx.beginPath();
+      ctx.ellipse(-r * 0.36, -r * 0.38, r * 0.26, r * 0.13, -0.65, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.strokeStyle = '#240046';
+      ctx.lineWidth = 3.2;
+      ctx.beginPath();
+      ctx.arc(0, 0, r, 0, Math.PI * 2);
+      ctx.stroke();
+    }
+
+    ctx.restore();
+  }
+
+  function drawBallsAndAim() {
+    // 坂に置かれている全ての利用可能な球に、常時「光る輪」と「引っぱる方向の太い矢印」を表示！
+    for (const rb of rackBalls) {
+      if (!rb.available) continue;
+      if (draggedBall && draggedBall.kind === rb.kind) continue;
+      drawGlowingRingAndThickArrow(rb.x, rb.y, rb.r, rb.pulse, false);
+      drawBallGraphic(rb, 1);
+    }
+
+    // 坂をゴロゴロ転がって塔へ向かう球（スピード残像つきで動きがくっきり！）
+    for (const ab of activeBalls) {
+      if (ab.trail && ab.trail.length > 1) {
+        for (let i = 0; i < ab.trail.length; i++) {
+          const tr = ab.trail[i];
+          const alpha = ((i + 1) / ab.trail.length) * 0.28;
+          ctx.fillStyle = ab.kind === 0 ? `rgba(120,230,255,${alpha})` : ab.kind === 1 ? `rgba(180,190,205,${alpha})` : `rgba(210,140,255,${alpha})`;
+          ctx.beginPath();
+          ctx.arc(tr.x, tr.y, ab.r * (0.55 + (i / ab.trail.length) * 0.4), 0, Math.PI * 2);
+          ctx.fill();
+        }
+      }
+      drawBallGraphic(ab, 1);
+    }
+
+    // ドラッグ中の球にも光る輪＋太い矢印＋坂の上を転がる予測ドットラインを表示
+    if (draggedBall) {
+      const startX = Math.max(905, Math.min(1240, draggedBall.x));
+      for (let k = 0; k < 7; k++) {
+        const px = startX - k * 52;
+        const py = getRampSurfaceY(px) - draggedBall.r * 0.85;
+        ctx.fillStyle = `rgba(255, 245, 160, ${0.88 - k * 0.11})`;
+        ctx.beginPath();
+        ctx.arc(px, py, 8.5 - k * 0.8, 0, Math.PI * 2);
+        ctx.fill();
+      }
+      drawGlowingRingAndThickArrow(draggedBall.x, draggedBall.y, draggedBall.r, gameTime * 6, true);
+      drawBallGraphic(draggedBall, 1.08);
+    }
+  }
+
+  // ---------------- (3) 大きくしたコレクション帯（大判写真で塔とロボットの顔がくっきり） ----------------
+  function drawCollectionBand() {
+    const bg = ctx.createLinearGradient(0, COLLECTION_Y, 0, H);
+    bg.addColorStop(0, '#FFFDF7');
+    bg.addColorStop(1, '#F2E5C9');
+    ctx.fillStyle = bg;
+    ctx.fillRect(0, COLLECTION_Y, W, H - COLLECTION_Y);
+
+    ctx.fillStyle = '#C6985E';
+    ctx.fillRect(0, COLLECTION_Y, W, 7);
+    ctx.fillStyle = 'rgba(0,0,0,0.09)';
+    ctx.fillRect(0, COLLECTION_Y + 7, W, 3);
+
+    // 大判空きフレームガイド（幅132x高さ122）
+    if (collectionCards.length < 8) {
+      for (let i = collectionCards.length; i < 8; i++) {
+        const pos = getCollectionSlotPos(i, 8);
+        ctx.strokeStyle = 'rgba(175, 142, 100, 0.32)';
+        ctx.lineWidth = 2.5;
+        ctx.setLineDash([7, 6]);
+        roundRectPath(ctx, pos.x - 66, pos.y - 61, 132, 122, 10);
+        ctx.stroke();
+        ctx.setLineDash([]);
+      }
+    }
+
+    // 溜まった大判コレクション写真（崩した大作の絵とロボットの絶望顔がはっきり見える！）
+    for (let i = 0; i < collectionCards.length; i++) {
+      const card = collectionCards[i];
+      const pos = getCollectionSlotPos(i);
+      const sc = 1 + Math.sin(card.bounce * Math.PI) * 0.18;
+      ctx.save();
+      ctx.translate(pos.x, pos.y);
+      ctx.rotate(card.tilt);
+      ctx.scale(sc, sc);
+
+      // ドロップシャドウ
+      ctx.fillStyle = 'rgba(0,0,0,0.16)';
+      roundRectPath(ctx, -65, -58, 136, 124, 10);
+      ctx.fill();
+
+      // 白い厚手フォトフレーム
+      ctx.fillStyle = '#FFFFFF';
+      ctx.strokeStyle = '#D5C2A3';
+      ctx.lineWidth = 2.5;
+      roundRectPath(ctx, -68, -62, 136, 124, 10);
+      ctx.fill();
+      ctx.stroke();
+
+      // 高精細オフスクリーン写真を大きく描画（124x112px）
+      ctx.drawImage(card.img, -62, -56, 124, 112);
+      ctx.restore();
+    }
+
+    // 飛行中の新着大判写真
+    for (const fc of flyingCards) {
+      ctx.save();
+      ctx.translate(fc.x, fc.y);
+      ctx.rotate(fc.rot);
+      ctx.scale(fc.scale, fc.scale);
+      ctx.fillStyle = '#FFFFFF';
+      ctx.strokeStyle = '#FFB703';
+      ctx.lineWidth = 4;
+      roundRectPath(ctx, -70, -64, 140, 128, 11);
+      ctx.fill();
+      ctx.stroke();
+      ctx.drawImage(fc.img, -64, -58, 128, 116);
+      ctx.restore();
+    }
+  }
+
+  function drawParticles() {
+    for (const pt of particles) {
+      const a = Math.max(0, pt.life / pt.maxLife);
+      ctx.globalAlpha = a;
+      ctx.fillStyle = pt.color;
+      ctx.beginPath();
+      ctx.arc(pt.x, pt.y, pt.r, 0, Math.PI * 2);
+      ctx.fill();
+    }
+    ctx.globalAlpha = 1;
+  }
+
+  // ---------------- タップ＆ドラッグ入力処理 ----------------
+  function toGameCoords(e) {
+    const rect = canvas.getBoundingClientRect();
+    return {
+      x: ((e.clientX - rect.left) / rect.width) * W,
+      y: ((e.clientY - rect.top) / rect.height) * H
+    };
+  }
+
+  canvas.addEventListener('pointerdown', (e) => {
+    e.preventDefault();
+    ensureAudio();
+    const p = toGameCoords(e);
+
+    // 下のコレクション帯の大判写真をタップするとぷるんと跳ねてロボットの悲鳴が鳴る
+    if (p.y >= COLLECTION_Y) {
+      for (let i = collectionCards.length - 1; i >= 0; i--) {
+        const pos = getCollectionSlotPos(i);
+        if (Math.abs(p.x - pos.x) < 68 && Math.abs(p.y - pos.y) < 62) {
+          collectionCards[i].bounce = 1.0;
+          sfxRobotPanic();
+          return;
+        }
+      }
+    }
+
+    if (draggedBall) return;
+
+    // 大きくなった球をさらに掴みやすい広いヒット領域で判定
+    let best = null;
+    let bestDist = 125;
+    for (const rb of rackBalls) {
+      if (!rb.available) continue;
+      const d = Math.hypot(p.x - rb.x, p.y - rb.y);
+      if (d < rb.r + 58 && d < bestDist) {
+        bestDist = d;
+        best = rb;
+      }
+    }
+
+    if (best) {
+      dragPointerId = e.pointerId;
+      try { canvas.setPointerCapture(e.pointerId); } catch (_) {}
+      const clampedX = Math.max(890, Math.min(1245, p.x));
+      const rampY = getRampSurfaceY(clampedX);
+      draggedBall = {
+        kind: best.kind,
+        r: best.r,
+        x: clampedX,
+        y: Math.min(rampY - best.r, Math.max(120, p.y)),
+        angle: 0
+      };
+      pointerStart = { x: p.x, y: p.y };
+      pointerCurr = { x: p.x, y: p.y };
+      pointerHistory = [{ x: p.x, y: p.y, t: performance.now() }];
+      sfxGrabBall(best.kind);
+    }
+  }, { passive: false });
+
+  canvas.addEventListener('pointermove', (e) => {
+    if (!draggedBall || e.pointerId !== dragPointerId) return;
+    e.preventDefault();
+    const p = toGameCoords(e);
+    pointerCurr = { x: p.x, y: p.y };
+    pointerHistory.push({ x: p.x, y: p.y, t: performance.now() });
+    if (pointerHistory.length > 14) pointerHistory.shift();
+
+    // ドラッグ中は坂に沿って移動する感触が伝わるよう位置を追従し、坂の中腹(x < 885)まで引っぱったら自動で坂を転がり出す！
+    const cx = Math.max(885, Math.min(1248, p.x));
+    const rampY = getRampSurfaceY(cx);
+    draggedBall.x = cx;
+    draggedBall.y = Math.min(rampY - draggedBall.r, Math.max(rampY - draggedBall.r - 55, p.y));
+    draggedBall.angle = (cx - BALL_SPECS[draggedBall.kind].slotX) / draggedBall.r;
+
+    if (p.x < 885) {
+      launchDraggedBall();
+    }
+  }, { passive: false });
+
+  function onPointerEnd(e) {
+    if (!draggedBall || e.pointerId !== dragPointerId) return;
+    e.preventDefault();
+    const p = toGameCoords(e);
+    pointerCurr = { x: p.x, y: p.y };
+    pointerHistory.push({ x: p.x, y: p.y, t: performance.now() });
+    launchDraggedBall();
+  }
+
+  canvas.addEventListener('pointerup', onPointerEnd, { passive: false });
+  canvas.addEventListener('pointercancel', onPointerEnd, { passive: false });
+
+  // ---------------- メインループ ----------------
+  function initGame() {
+    initSupplyShelf();
+    initRobots();
+    initBalls();
+    // 最初からテンポよく遊べるよう段階1の70%組まれた状態でスタート（塔ピース30個＋資材棚26個＝計56個）
+    startStage(1, 0.70);
+  }
+
+  initGame();
+
+  let lastTime = performance.now();
+  function loop(now) {
+    const dt = Math.min(0.033, Math.max(0.001, (now - lastTime) / 1000));
+    lastTime = now;
+
+    updateProgression(dt);
+    updateRobots(dt);
+    updatePhysics(dt);
+    updateCards(dt);
+
+    ctx.save();
+    ctx.scale(dpr, dpr);
+
+    drawWorkshopRoom();
+    drawTableAndRamp();
+    drawTowerPieces();
+    drawRobots();
+    drawBallsAndAim();
+    // 机やロボットより手前の床に、崩れた積み木とドミノの山を大きく広げて高く積み上げる！
+    drawForegroundDebrisAndMountain();
+    drawParticles();
+    drawBigPanicOverlay();
+    drawCollectionBand();
+
+    ctx.restore();
+    requestAnimationFrame(loop);
+  }
+
+  requestAnimationFrame(loop);
+})();
+</script>
+</body>
+</html>
