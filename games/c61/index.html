@@ -1,0 +1,3163 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no, viewport-fit=cover">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<title>自動ドアをじらす</title>
+<style>
+  * {
+    box-sizing: border-box;
+    margin: 0;
+    padding: 0;
+    user-select: none;
+    -webkit-user-select: none;
+    -webkit-touch-callout: none;
+  }
+  html, body {
+    width: 100%;
+    height: 100%;
+    overflow: hidden;
+    background: #1b1d2e;
+    touch-action: none;
+  }
+  canvas {
+    display: block;
+    width: 100vw;
+    height: 100vh;
+    touch-action: none;
+  }
+</style>
+</head>
+<body>
+<canvas id="game"></canvas>
+<script>
+(() => {
+  'use strict';
+
+  const canvas = document.getElementById('game');
+  const ctx = canvas.getContext('2d');
+
+  const W = 1180;
+  const H = 820;
+  let viewScale = 1;
+  let viewOffsetX = 0;
+  let viewOffsetY = 0;
+  let dpr = Math.min(2, window.devicePixelRatio || 1);
+
+  function resize() {
+    dpr = Math.min(2, window.devicePixelRatio || 1);
+    const cw = window.innerWidth;
+    const ch = window.innerHeight;
+    canvas.width = Math.floor(cw * dpr);
+    canvas.height = Math.floor(ch * dpr);
+    viewScale = Math.min(cw / W, ch / H);
+    viewOffsetX = (cw - W * viewScale) * 0.5;
+    viewOffsetY = (ch - H * viewScale) * 0.5;
+  }
+  window.addEventListener('resize', resize);
+  resize();
+
+  function clientToWorld(clientX, clientY) {
+    return {
+      x: (clientX - viewOffsetX) / viewScale,
+      y: (clientY - viewOffsetY) / viewScale
+    };
+  }
+
+  // ==================== DETERMINISTIC PRNG ====================
+  function mulberry32(seed) {
+    let a = seed >>> 0;
+    return function() {
+      a |= 0;
+      a = (a + 0x6D2B79F5) | 0;
+      let t = Math.imul(a ^ (a >>> 15), 1 | a);
+      t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+      return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+    };
+  }
+  const rng = mulberry32(20261218);
+  function rand(min, max) { return min + (max - min) * rng(); }
+  function randInt(min, max) { return Math.floor(rand(min, max + 1)); }
+
+  // ==================== PROCEDURAL WEBAUDIO ====================
+  const Sound = {
+    ctx: null,
+    master: null,
+    lastJitterAt: 0,
+    lastSlideAt: 0,
+
+    init() {
+      if (!this.ctx) {
+        const AC = window.AudioContext || window.webkitAudioContext;
+        if (!AC) return;
+        this.ctx = new AC();
+        const comp = this.ctx.createDynamicsCompressor();
+        comp.threshold.value = -18;
+        comp.ratio.value = 4;
+        this.master = this.ctx.createGain();
+        this.master.gain.value = 0.42;
+        this.master.connect(comp);
+        comp.connect(this.ctx.destination);
+      }
+      if (this.ctx && this.ctx.state === 'suspended') {
+        this.ctx.resume();
+      }
+    },
+
+    tone(freq, endFreq, dur, type = 'sine', vol = 0.16, delay = 0) {
+      if (!this.ctx) return;
+      const t0 = this.ctx.currentTime + delay;
+      const osc = this.ctx.createOscillator();
+      const gain = this.ctx.createGain();
+      osc.type = type;
+      osc.frequency.setValueAtTime(Math.max(40, freq), t0);
+      if (endFreq && endFreq !== freq) {
+        osc.frequency.exponentialRampToValueAtTime(Math.max(40, endFreq), t0 + dur);
+      }
+      gain.gain.setValueAtTime(0.0001, t0);
+      gain.gain.linearRampToValueAtTime(vol, t0 + Math.min(0.025, dur * 0.25));
+      gain.gain.exponentialRampToValueAtTime(0.0001, t0 + dur);
+      osc.connect(gain);
+      gain.connect(this.master);
+      osc.start(t0);
+      osc.stop(t0 + dur + 0.02);
+    },
+
+    playDoorJitter(intensity = 1) {
+      if (!this.ctx) return;
+      const now = this.ctx.currentTime;
+      if (now - this.lastJitterAt < 0.12) return;
+      this.lastJitterAt = now;
+      const base = 245 + (intensity % 3) * 36;
+      this.tone(base, base * 1.18, 0.075, 'triangle', 0.11, 0);
+      this.tone(base * 0.84, base * 0.74, 0.065, 'sine', 0.09, 0.05);
+    },
+
+    playDoorSlide(opening = true) {
+      if (!this.ctx) return;
+      const now = this.ctx.currentTime;
+      if (now - this.lastSlideAt < 0.26) return;
+      this.lastSlideAt = now;
+      if (opening) {
+        this.tone(210, 390, 0.25, 'sine', 0.11, 0);
+      } else {
+        this.tone(280, 165, 0.24, 'sine', 0.07, 0);
+      }
+    },
+
+    playDoorFullOpen() {
+      if (!this.ctx) return;
+      this.tone(523.25, 523.25, 0.22, 'sine', 0.17, 0);
+      this.tone(659.25, 659.25, 0.26, 'sine', 0.17, 0.10);
+      this.tone(783.99, 783.99, 0.34, 'triangle', 0.15, 0.20);
+      this.tone(1046.5, 1046.5, 0.36, 'sine', 0.11, 0.30);
+    },
+
+    playSurprise(tier) {
+      if (!this.ctx) return;
+      if (tier === 1) {
+        this.tone(392, 540, 0.18, 'sine', 0.17, 0);
+        this.tone(540, 620, 0.16, 'triangle', 0.13, 0.12);
+      } else if (tier === 2) {
+        this.tone(330, 660, 0.19, 'triangle', 0.18, 0);
+        this.tone(587, 880, 0.22, 'sine', 0.16, 0.11);
+      } else {
+        this.tone(349, 740, 0.18, 'triangle', 0.19, 0);
+        this.tone(523, 987, 0.20, 'sine', 0.17, 0.09);
+        this.tone(784, 1174, 0.24, 'sine', 0.14, 0.18);
+      }
+    },
+
+    playItemDrop(delay = 0) {
+      this.tone(480, 260, 0.11, 'sine', 0.12, delay);
+      this.tone(360, 520, 0.09, 'triangle', 0.10, delay + 0.09);
+    },
+
+    playPolishSqueak(step) {
+      const f = step % 2 === 0 ? 780 : 940;
+      this.tone(f, f * 1.32, 0.12, 'sine', 0.13, 0);
+    },
+
+    playFanUpgrade() {
+      const notes = [523.25, 659.25, 783.99, 1046.5, 1318.5];
+      notes.forEach((n, i) => this.tone(n, n * 1.02, 0.28, 'triangle', 0.15, i * 0.075));
+    },
+
+    playBikeBell() {
+      this.tone(1318, 1318, 0.22, 'sine', 0.13, 0);
+      this.tone(1567, 1567, 0.28, 'sine', 0.13, 0.08);
+    },
+
+    playCatPurr() {
+      this.tone(340, 460, 0.18, 'triangle', 0.12, 0);
+      this.tone(460, 370, 0.22, 'sine', 0.12, 0.14);
+    },
+
+    playPop(pitch = 600) {
+      this.tone(pitch, pitch * 1.35, 0.1, 'sine', 0.12, 0);
+    }
+  };
+
+  // ==================== COLOR & LERP HELPERS ====================
+  function hexToRgb(hex) {
+    const n = parseInt(hex.slice(1), 16);
+    return [(n >> 16) & 255, (n >> 8) & 255, n & 255];
+  }
+  function lerp(a, b, t) { return a + (b - a) * t; }
+  function clamp(v, lo, hi) { return Math.max(lo, Math.min(hi, v)); }
+  function lerpColor(c1, c2, t) {
+    const a = hexToRgb(c1);
+    const b = hexToRgb(c2);
+    const r = Math.round(lerp(a[0], b[0], t));
+    const g = Math.round(lerp(a[1], b[1], t));
+    const bl = Math.round(lerp(a[2], b[2], t));
+    return `rgb(${r},${g},${bl})`;
+  }
+
+  // ==================== 4 TIME PHASES (FAST ENOUGH FOR NORMAL PLAY!) ====================
+  // 0: Morning (朝), 1: Noon (昼), 2: Evening (夕方), 3: Night (夜)
+  const PHASES = [
+    {
+      skyTop: '#8fd3fe', skyBot: '#ffe7c7',
+      sidewalk: '#ece4d8', road: '#d4ccc0',
+      wall: '#fff7ea', interiorBg: '#fff3d9',
+      windowGlow: 0.15, sensorAlpha: 0.45, nightFactor: 0,
+      targetOutdoor: 2
+    },
+    {
+      skyTop: '#4facfe', skyBot: '#ccf2ff',
+      sidewalk: '#f3ede2', road: '#dcd5c9',
+      wall: '#fffaf0', interiorBg: '#fff6e2',
+      windowGlow: 0.12, sensorAlpha: 0.42, nightFactor: 0,
+      targetOutdoor: 6
+    },
+    {
+      skyTop: '#ff7e5f', skyBot: '#feb47b',
+      sidewalk: '#e7ccb8', road: '#c8ad9b',
+      wall: '#ffe5cc', interiorBg: '#ffe9b8',
+      windowGlow: 0.58, sensorAlpha: 0.66, nightFactor: 0.35,
+      targetOutdoor: 4
+    },
+    {
+      skyTop: '#141938', skyBot: '#2f3c74',
+      sidewalk: '#8a90ad', road: '#686e8a',
+      wall: '#b4bce0', interiorBg: '#ffe8a4',
+      windowGlow: 0.98, sensorAlpha: 0.98, nightFactor: 1.0,
+      targetOutdoor: 3
+    }
+  ];
+
+  let worldTime = 0;
+  let phaseFloat = 0;
+  // 15s per phase -> full Morning -> Noon -> Evening -> Night cycle in 60s of normal play!
+  const PHASE_DURATION = 15.0;
+
+  function getCurrentPhaseInfo() {
+    const idx = Math.floor(phaseFloat) % 4;
+    const nextIdx = (idx + 1) % 4;
+    const frac = phaseFloat - Math.floor(phaseFloat);
+    const blend = frac > 0.74 ? (frac - 0.74) / 0.26 : 0;
+    const A = PHASES[idx];
+    const B = PHASES[nextIdx];
+    return {
+      idx,
+      frac,
+      skyTop: lerpColor(A.skyTop, B.skyTop, blend),
+      skyBot: lerpColor(A.skyBot, B.skyBot, blend),
+      sidewalk: lerpColor(A.sidewalk, B.sidewalk, blend),
+      road: lerpColor(A.road, B.road, blend),
+      wall: lerpColor(A.wall, B.wall, blend),
+      interiorBg: lerpColor(A.interiorBg, B.interiorBg, blend),
+      windowGlow: lerp(A.windowGlow, B.windowGlow, blend),
+      sensorAlpha: lerp(A.sensorAlpha, B.sensorAlpha, blend),
+      nightFactor: lerp(A.nightFactor, B.nightFactor, blend),
+      targetOutdoor: A.targetOutdoor
+    };
+  }
+
+  // ==================== STORE GEOMETRY & 40 INDOOR PRODUCTS ====================
+  const DOOR_CX = 590;
+  const DOOR_TOP = 246;
+  const DOOR_BOT = 542;
+  const DOOR_HALF_W = 150; // Total wide doorway 300px (440..740) for dramatic full-open contrast!
+  const FAN_CX = 590;
+  const FAN_CY = 554;
+  const BASE_FAN_RX = 160;
+  const BASE_FAN_RY = 128;
+
+  // Celestial orb placed cleanly right & below top ribbons so they never overlap
+  const ORB_X = 1084;
+  const ORB_Y = 98;
+
+  const indoorProducts = [
+    // Left window upper shelf (x: 155..295, y: 332)
+    { x: 168, y: 332, kind: 'milk', color: '#56b4f9' },
+    { x: 192, y: 332, kind: 'milk', color: '#ff8fab' },
+    { x: 216, y: 332, kind: 'milk', color: '#7bd389' },
+    { x: 244, y: 332, kind: 'jam', color: '#e63946' },
+    { x: 266, y: 332, kind: 'jam', color: '#f4a261' },
+    { x: 288, y: 332, kind: 'jam', color: '#9d4edd' },
+    // Left window middle shelf (y: 392)
+    { x: 174, y: 392, kind: 'bread', color: '#e09f3e' },
+    { x: 208, y: 392, kind: 'bread', color: '#d48c2a' },
+    { x: 244, y: 392, kind: 'cheese', color: '#ffd166' },
+    { x: 278, y: 392, kind: 'cheese', color: '#fcbf49' },
+    // Left window lower shelf (y: 452)
+    { x: 172, y: 452, kind: 'cereal', color: '#ff6b6b' },
+    { x: 204, y: 452, kind: 'cereal', color: '#4ecdc4' },
+    { x: 238, y: 452, kind: 'tin', color: '#ffd166' },
+    { x: 272, y: 452, kind: 'tin', color: '#a8dadc' },
+    // Left produce island (x: 320..410, y: 430)
+    { x: 334, y: 418, kind: 'applePile', color: '#ef476f' },
+    { x: 368, y: 418, kind: 'melon', color: '#8ac926' },
+    { x: 398, y: 418, kind: 'melon', color: '#99d98c' },
+    { x: 340, y: 462, kind: 'banana', color: '#ffd60a' },
+    { x: 386, y: 462, kind: 'orangePile', color: '#fb8500' },
+
+    // Center interior display rack (x: 505..675 — revealed dramatically when doors open wide!)
+    { x: 520, y: 348, kind: 'cake', color: '#ff758f' },
+    { x: 562, y: 348, kind: 'pudding', color: '#ffbe0b' },
+    { x: 590, y: 348, kind: 'pudding', color: '#ffbe0b' },
+    { x: 618, y: 348, kind: 'honey', color: '#f77f00' },
+    { x: 652, y: 348, kind: 'honey', color: '#fcbf49' },
+    { x: 522, y: 412, kind: 'tin', color: '#cdb4db' },
+    { x: 560, y: 412, kind: 'cereal', color: '#52b788' },
+    { x: 600, y: 412, kind: 'bread', color: '#e09f3e' },
+    { x: 646, y: 412, kind: 'applePile', color: '#e63946' },
+
+    // Right window upper shelf (x: 775..912, y: 332)
+    { x: 786, y: 332, kind: 'juice', color: '#ff9f1c' },
+    { x: 810, y: 332, kind: 'juice', color: '#9b5de5' },
+    { x: 834, y: 332, kind: 'juice', color: '#ef476f' },
+    { x: 858, y: 332, kind: 'juice', color: '#06d6a0' },
+    { x: 890, y: 332, kind: 'donutBox', color: '#ff85a1' },
+    // Right window middle shelf (y: 392)
+    { x: 790, y: 392, kind: 'donutBox', color: '#ffd166' },
+    { x: 832, y: 392, kind: 'watermelon', color: '#38b000' },
+    { x: 874, y: 392, kind: 'watermelon', color: '#2b9348' },
+    // Right window lower flower stand & counter (y: 452)
+    { x: 788, y: 452, kind: 'bouquet', color: '#ff5d8f' },
+    { x: 826, y: 452, kind: 'bouquet', color: '#ffb703' },
+    { x: 864, y: 452, kind: 'bouquet', color: '#8338ec' },
+    { x: 968, y: 422, kind: 'register', color: '#5c677d' }
+  ];
+
+  const indoorShoppers = [
+    { x: 240, targetX: 375, y: 492, speed: 34, color: '#ff8fab', hair: '#5c3c24', dir: 1, pause: 0 },
+    { x: 580, targetX: 530, y: 486, speed: 28, color: '#72efdd', hair: '#3d348b', dir: -1, pause: 1.2 },
+    { x: 830, targetX: 910, y: 494, speed: 32, color: '#ffd166', hair: '#6c584c', dir: 1, pause: 0.5 }
+  ];
+
+  // ==================== 14 OUTDOOR PROPS ====================
+  const propsState = {
+    bikeRing: 0,
+    signBounce: 0,
+    plantLeftSway: 0,
+    plantRightSway: 0,
+    gachaSpin: 0,
+    vendingPulse: 0,
+    catPurr: 0,
+    flagBoost: 0
+  };
+
+  const clouds = [
+    { x: 140, y: 78, s: 1.0, v: 11 },
+    { x: 470, y: 60, s: 0.82, v: 8 },
+    { x: 810, y: 88, s: 1.12, v: 13 },
+    { x: 1040, y: 72, s: 0.72, v: 9 }
+  ];
+  const nightStars = Array.from({ length: 34 }, () => ({
+    x: rand(20, W - 20),
+    y: rand(46, 162),
+    r: rand(1.4, 3.2),
+    twinkle: rand(0, Math.PI * 2)
+  }));
+  const butterflies = [
+    { x: 320, y: 515, vx: 35, phase: 0, color: '#ffd166' }
+  ];
+
+  // ==================== COLLECTIONS, SENSOR, DOOR & CLERK ====================
+  let doorOpen = 0;           // 0 = closed, ~0.16 = trembling narrow crack, 1.0 = wide open!
+  let doorTarget = 0;
+  let doorJitterAmt = 0;
+  let doorWideGlow = 0;       // Bright welcoming light burst when wide open
+  let doorLatchedForStar = false;
+  let ghostDoorTimer = 5.0;
+
+  let sensorScale = 1.0;          // Smoothly animated live scale
+  let targetSensorScale = 1.0;    // Target scale after clerk wipes
+  let prevSensorScale = 1.0;      // Previous scale shown as dotted ring during expansion!
+  let fanExpandAnim = 0;          // 1.0 -> 0.0 vivid outward expansion wave + arrows
+  let sensorPolishLevel = 0;
+  const FACES_PER_POLISH = 2;     // Every 2 surprised faces -> clerk comes out to wipe sensor!
+
+  let chainStage = 0;             // Escalates: 1(head-tilt) -> 2(jump) -> 3+(drop bag items)
+  let chainCoolTimer = 0;
+
+  const collectedStars = [];
+  const collectedFaces = [];
+  const flyingRewards = [];
+  const droppedItems = [];
+  const sparkles = [];
+  const soapBubbles = [];
+  const floorRipples = [];
+
+  let pendingPolishes = 0;
+  const clerk = {
+    state: 'inside', // 'inside' | 'walkOut' | 'climbUp' | 'wipe' | 'celebrate' | 'walkIn'
+    x: DOOR_CX,
+    y: 486,
+    timer: 0,
+    wipeCount: 0,
+    stoolAlpha: 0
+  };
+
+  // ==================== 8 LARGE CHARACTER ARCHETYPES ====================
+  // Enlarged significantly (~1.36x) so 5-year-old fingers can easily grab and drag!
+  const PERSON_GLOBAL_SCALE = 1.36;
+
+  const CHAR_TYPES = [
+    {
+      id: 0, skin: '#ffe0c8', coat: '#b5838d', trim: '#f4acb7', hair: '#d9d9e3',
+      hat: 'bun', glasses: true, bagKind: 'basket', scale: 0.96, speed: 54,
+      groceries: ['apple', 'radish', 'orange']
+    },
+    {
+      id: 1, skin: '#ffe3cc', coat: '#4ea8de', trim: '#ffd166', hair: '#4a3525',
+      hat: 'tulip', glasses: false, bagKind: 'starBag', scale: 0.85, speed: 74,
+      groceries: ['pudding', 'duck', 'apple']
+    },
+    {
+      id: 2, skin: '#f7cfa8', coat: '#2b59c3', trim: '#4cc9f0', hair: '#2b2d42',
+      hat: 'cap', glasses: false, bagKind: 'parcels', scale: 1.04, speed: 70,
+      groceries: ['gift', 'orange', 'milkBox']
+    },
+    {
+      id: 3, skin: '#ffdcc2', coat: '#ffffff', trim: '#ef476f', hair: '#5e3a24',
+      hat: 'chef', glasses: false, bagKind: 'bakeryBag', scale: 1.05, speed: 62,
+      groceries: ['baguette', 'apple', 'pudding']
+    },
+    {
+      id: 4, skin: '#ffe5d4', coat: '#ff758f', trim: '#fff0f3', hair: '#6f4518',
+      hat: 'sunhat', glasses: false, bagKind: 'flowerTote', scale: 1.0, speed: 64,
+      groceries: ['flower', 'apple', 'gift']
+    },
+    {
+      id: 5, skin: '#f6d1b8', coat: '#588157', trim: '#dad7cd', hair: '#e5e5e5',
+      hat: 'bowler', mustache: true, bagKind: 'giftBag', scale: 1.03, speed: 56,
+      groceries: ['gift', 'baguette', 'orange']
+    },
+    {
+      id: 6, skin: '#ffd9b8', coat: '#ff9f1c', trim: '#ffffff', hair: '#3b2818',
+      hat: 'backCap', balloon: '#ff4d6d', bagKind: 'meshFruit', scale: 0.88, speed: 78,
+      groceries: ['orange', 'duck', 'apple']
+    },
+    {
+      id: 7, skin: '#ffe4cf', coat: '#a9714b', trim: '#f3d5b5', hair: '#432818',
+      hat: 'bearHood', glasses: false, bagKind: 'mintTote', scale: 0.95, speed: 66,
+      groceries: ['pudding', 'milkBox', 'flower']
+    }
+  ];
+
+  let nextTypeCursor = 0;
+  const people = [];
+  let spawnTimer = 0.8;
+  let exitSpawnTimer = 2.0;
+
+  function createPerson(opts = {}) {
+    const type = CHAR_TYPES[nextTypeCursor % CHAR_TYPES.length];
+    nextTypeCursor++;
+    const fromInside = !!opts.fromInside;
+    const fromLeft = opts.fromLeft !== undefined ? opts.fromLeft : (rng() < 0.5);
+
+    let startX, startY, goalX, dir;
+    if (fromInside) {
+      startX = DOOR_CX + rand(-30, 30);
+      startY = 508;
+      dir = rng() < 0.5 ? -1 : 1;
+      goalX = dir < 0 ? -110 : W + 110;
+    } else {
+      startX = opts.x !== undefined ? opts.x : (fromLeft ? -85 : W + 85);
+      startY = opts.y !== undefined ? opts.y : rand(618, 768);
+      dir = startX < DOOR_CX ? 1 : -1;
+      goalX = dir > 0 ? W + 115 : -115;
+    }
+
+    return {
+      uid: Math.floor(rng() * 1e9),
+      type,
+      x: startX,
+      y: startY,
+      vx: 0,
+      vy: 0,
+      jumpZ: 0,
+      jumpVz: 0,
+      dir,
+      goalX,
+      state: fromInside ? 'exitingStore' : (opts.wantShop ? 'approachingDoor' : 'strolling'),
+      queueSlot: -1,
+      walkPhase: rand(0, Math.PI * 2),
+      haloPhase: rand(0, Math.PI * 2),
+      zone: 'out',
+      prevZone: 'out',
+      edgeHoldTimer: 0,
+      lastEdgeX: startX,
+      lastEdgeY: startY,
+      teaseTicks: 0,
+      centerHoldTimer: 0,
+      reactionCooldown: 0,
+      reactionTier: 0,
+      reactionTimer: 0,
+      headTilt: 0,
+      hatPop: 0,
+      curiousLean: 0,
+      happyEnter: 0,
+      alpha: 1,
+      autoPauseDone: false
+    };
+  }
+
+  people.push(createPerson({ x: 300, y: 668, wantShop: false }));
+  people.push(createPerson({ x: 865, y: 685, wantShop: true }));
+
+  // ==================== SENSOR ZONE EVALUATION ====================
+  function getFanRadii(scaleVal = sensorScale) {
+    return {
+      rx: BASE_FAN_RX * scaleVal,
+      ry: BASE_FAN_RY * scaleVal
+    };
+  }
+
+  function evaluateSensorZone(px, py) {
+    if (py < 512 || py > 805) return { zone: 'out', norm: 9 };
+    const { rx, ry } = getFanRadii();
+    const dx = px - FAN_CX;
+    const dy = Math.max(0, py - (FAN_CY - 22));
+    const norm = Math.hypot(dx / rx, dy / ry);
+    // Distinct center core (< 0.50) vs outer tease rim (0.50 .. 1.06)
+    if (norm < 0.50) return { zone: 'center', norm };
+    if (norm <= 1.06) return { zone: 'edge', norm };
+    return { zone: 'out', norm };
+  }
+
+  // ==================== TOP RIBBON GEOMETRY (SLIM, CLIPPED, SUN-SAFE!) ====================
+  const LEFT_RIBBON = { x: 18, y: 10, w: 454, h: 34, r: 17 };
+  const RIGHT_RIBBON = { x: 488, y: 10, w: 504, h: 34, r: 17 };
+  // Right ribbon ends at x=992, y=44; Sun/Moon is at x=1084, y=98 (rays x:1040..1128, y:54..142) -> ZERO overlap!
+
+  // ==================== REWARDS & SURPRISE TRIGGERS ====================
+  function awardDoorStar() {
+    const starIdx = collectedStars.length;
+    const isBig = (starIdx + 1) % 5 === 0;
+    const visibleSlot = Math.min(starIdx, 15);
+    const targetX = LEFT_RIBBON.x + 56 + visibleSlot * 24.5;
+    const targetY = LEFT_RIBBON.y + LEFT_RIBBON.h * 0.5;
+    flyingRewards.push({
+      kind: 'star',
+      x: DOOR_CX,
+      y: DOOR_TOP + 28,
+      tx: targetX,
+      ty: targetY,
+      t: 0,
+      dur: 0.60,
+      isBig
+    });
+    for (let i = 0; i < 12; i++) {
+      const ang = rand(0, Math.PI * 2);
+      const spd = rand(60, 165);
+      sparkles.push({
+        x: DOOR_CX + rand(-70, 70),
+        y: DOOR_TOP + 36,
+        vx: Math.cos(ang) * spd,
+        vy: Math.sin(ang) * spd - 30,
+        life: 0.68,
+        maxLife: 0.68,
+        size: rand(5, 10),
+        color: isBig ? '#ff66b3' : '#ffd166'
+      });
+    }
+  }
+
+  function spawnDroppedGroceries(person) {
+    const items = person.type.groceries;
+    for (let i = 0; i < 3; i++) {
+      const kind = items[i % items.length];
+      const angle = rand(-Math.PI * 0.85, -Math.PI * 0.15);
+      const dist = rand(50, 110);
+      droppedItems.push({
+        kind,
+        x: person.x + person.dir * 24,
+        y: person.y + 4,
+        z: 48,
+        vx: Math.cos(angle) * dist * 1.9 + rand(-35, 35),
+        vy: rand(12, 48),
+        vz: rand(160, 245),
+        rot: rand(-0.4, 0.4),
+        vrot: rand(-5, 5),
+        settled: false
+      });
+      Sound.playItemDrop(0.14 + i * 0.07);
+    }
+    while (droppedItems.length > 42) {
+      droppedItems.shift();
+    }
+  }
+
+  function triggerSurprise(person) {
+    if (person.reactionCooldown > 0) return;
+
+    chainStage = Math.min(6, chainStage + 1);
+    chainCoolTimer = 18.0;
+
+    // Chain escalation: 1 -> head-tilt, 2 -> jump, 3+ -> jump & drop groceries on floor!
+    const tier = chainStage === 1 ? 1 : (chainStage === 2 ? 2 : 3);
+
+    person.reactionTier = tier;
+    person.reactionTimer = tier === 1 ? 1.25 : 1.55;
+    person.reactionCooldown = 0.82;
+    person.teaseTicks = 0;
+
+    if (tier === 2) {
+      person.jumpVz = 245;
+      person.hatPop = 1.0;
+    } else if (tier >= 3) {
+      person.jumpVz = 295;
+      person.hatPop = 1.35;
+      spawnDroppedGroceries(person);
+    }
+
+    Sound.playSurprise(tier);
+
+    const pCount = tier * 6;
+    for (let i = 0; i < pCount; i++) {
+      const a = rand(0, Math.PI * 2);
+      const s = rand(50, 150);
+      sparkles.push({
+        x: person.x,
+        y: person.y - 80,
+        vx: Math.cos(a) * s,
+        vy: Math.sin(a) * s - 40,
+        life: 0.62,
+        maxLife: 0.62,
+        size: rand(5, 10),
+        color: tier === 1 ? '#72efdd' : (tier === 2 ? '#ffd166' : '#ff5d8f')
+      });
+    }
+
+    const visibleSlot = Math.min(collectedFaces.length, 14);
+    const tx = RIGHT_RIBBON.x + 74 + visibleSlot * 28.5;
+    const ty = RIGHT_RIBBON.y + RIGHT_RIBBON.h * 0.5;
+    flyingRewards.push({
+      kind: 'face',
+      x: person.x,
+      y: person.y - 88,
+      tx,
+      ty,
+      t: 0,
+      dur: 0.64,
+      charType: person.type,
+      tier
+    });
+  }
+
+  // ==================== POINTER / TOUCH INPUT ====================
+  let draggedPerson = null;
+  let activePointerId = null;
+  let dragOffsetX = 0;
+  let dragOffsetY = 0;
+  let dragTargetX = 0;
+  let dragTargetY = 0;
+
+  function tryTapEnvironment(wx, wy) {
+    for (let i = droppedItems.length - 1; i >= 0; i--) {
+      const it = droppedItems[i];
+      if (Math.hypot(wx - it.x, wy - (it.y - it.z)) < 34) {
+        it.settled = false;
+        it.vz = 185;
+        it.vx = rand(-35, 35);
+        it.vrot = rand(-6, 6);
+        Sound.playPop(rand(520, 760));
+        return true;
+      }
+    }
+    if (Math.hypot(wx - 198, wy - 520) < 62) {
+      propsState.bikeRing = 1.0;
+      Sound.playBikeBell();
+      return true;
+    }
+    if (Math.hypot(wx - 1072, wy - 498) < 55) {
+      propsState.catPurr = 1.0;
+      Sound.playCatPurr();
+      sparkles.push({
+        x: 1072, y: 470, vx: 0, vy: -35, life: 0.7, maxLife: 0.7, size: 8, color: '#ff8fab'
+      });
+      return true;
+    }
+    if (Math.hypot(wx - 862, wy - 495) < 52) {
+      propsState.gachaSpin = 1.0;
+      Sound.playPop(440);
+      droppedItems.push({
+        kind: 'duck',
+        x: 862, y: 552, z: 18,
+        vx: rand(-55, -20), vy: rand(22, 55), vz: 155,
+        rot: 0, vrot: 5, settled: false
+      });
+      return true;
+    }
+    if (Math.hypot(wx - 968, wy - 470) < 56) {
+      propsState.vendingPulse = 1.0;
+      Sound.playPop(680);
+      return true;
+    }
+    if (Math.hypot(wx - 322, wy - 522) < 46) {
+      propsState.signBounce = 1.0;
+      Sound.playPop(500);
+      return true;
+    }
+    if (Math.hypot(wx - 396, wy - 510) < 45) {
+      propsState.plantLeftSway = 1.0;
+      Sound.playPop(580);
+      return true;
+    }
+    if (Math.hypot(wx - 784, wy - 510) < 45) {
+      propsState.plantRightSway = 1.0;
+      Sound.playPop(620);
+      return true;
+    }
+    if (Math.hypot(wx - 62, wy - 465) < 52 || Math.hypot(wx - 1118, wy - 465) < 52) {
+      propsState.flagBoost = 1.2;
+      Sound.playPop(540);
+      return true;
+    }
+    if (Math.hypot(wx - ORB_X, wy - ORB_Y) < 48) {
+      phaseFloat = (Math.floor(phaseFloat) + 1) % 4;
+      Sound.playPop(740);
+      return true;
+    }
+    if (wx > DOOR_CX - 155 && wx < DOOR_CX + 155 && wy > 210 && wy < 548) {
+      ghostDoorTimer = 0.05;
+      Sound.playDoorJitter(1);
+      return true;
+    }
+    return false;
+  }
+
+  canvas.addEventListener('pointerdown', (e) => {
+    e.preventDefault();
+    Sound.init();
+    const pt = clientToWorld(e.clientX, e.clientY);
+
+    if (activePointerId === null) {
+      // Generous hit area covering enlarged character body, head, and glowing foot ring!
+      let best = null;
+      let bestDist = 112;
+      for (let i = people.length - 1; i >= 0; i--) {
+        const p = people[i];
+        if (p.state === 'enteringStore') continue;
+        const pScale = p.type.scale * PERSON_GLOBAL_SCALE;
+        const dBody = Math.hypot(pt.x - p.x, (pt.y - (p.y - 48 * pScale)) * 0.82);
+        const dRing = Math.hypot(pt.x - p.x, pt.y - p.y);
+        const d = Math.min(dBody, dRing);
+        if (d < bestDist) {
+          bestDist = d;
+          best = p;
+        }
+      }
+      if (best) {
+        activePointerId = e.pointerId;
+        draggedPerson = best;
+        best.state = 'dragged';
+        best.queueSlot = -1;
+        dragOffsetX = best.x - pt.x;
+        dragOffsetY = best.y - pt.y;
+        dragTargetX = clamp(pt.x + dragOffsetX, 60, W - 60);
+        dragTargetY = clamp(pt.y + dragOffsetY, 536, 790);
+        best.lastEdgeX = best.x;
+        best.lastEdgeY = best.y;
+        Sound.playPop(520);
+        try { canvas.setPointerCapture(e.pointerId); } catch (_) {}
+        return;
+      }
+    }
+
+    tryTapEnvironment(pt.x, pt.y);
+  }, { passive: false });
+
+  canvas.addEventListener('pointermove', (e) => {
+    if (e.pointerId !== activePointerId || !draggedPerson) return;
+    e.preventDefault();
+    const pt = clientToWorld(e.clientX, e.clientY);
+    dragTargetX = clamp(pt.x + dragOffsetX, 60, W - 60);
+    dragTargetY = clamp(pt.y + dragOffsetY, 534, 792);
+  }, { passive: false });
+
+  function releaseDrag(e) {
+    if (e.pointerId !== activePointerId) return;
+    if (draggedPerson) {
+      const p = draggedPerson;
+      const z = evaluateSensorZone(p.x, p.y);
+      if (z.zone === 'center') {
+        p.state = 'enteringStore';
+        p.happyEnter = 1;
+      } else {
+        p.state = 'strolling';
+        p.dir = p.x < DOOR_CX ? (rng() < 0.6 ? 1 : -1) : (rng() < 0.6 ? -1 : 1);
+        p.goalX = p.dir > 0 ? W + 115 : -115;
+      }
+    }
+    draggedPerson = null;
+    activePointerId = null;
+  }
+  canvas.addEventListener('pointerup', releaseDrag);
+  canvas.addEventListener('pointercancel', releaseDrag);
+
+  // ==================== UPDATE SIMULATION ====================
+  function registerTeaseTick(p) {
+    p.teaseTicks++;
+    floorRipples.push({
+      x: p.x,
+      y: p.y + 4,
+      r: 18,
+      alpha: 0.9,
+      color: '#ffd166'
+    });
+    Sound.playDoorJitter(p.teaseTicks);
+    if (p.teaseTicks >= 2) {
+      triggerSurprise(p);
+    }
+  }
+
+  function updateClerk(dt) {
+    // Smoothly animate live sensorScale toward targetSensorScale when upgraded
+    if (sensorScale < targetSensorScale) {
+      sensorScale = lerp(sensorScale, targetSensorScale, Math.min(1, dt * 3.8));
+      if (targetSensorScale - sensorScale < 0.003) sensorScale = targetSensorScale;
+    }
+    if (fanExpandAnim > 0) {
+      fanExpandAnim = Math.max(0, fanExpandAnim - dt * 0.55);
+    }
+
+    if (clerk.state === 'inside') {
+      if (pendingPolishes > 0) {
+        pendingPolishes--;
+        clerk.state = 'walkOut';
+        clerk.x = DOOR_CX;
+        clerk.y = 492;
+        clerk.timer = 0;
+        clerk.wipeCount = 0;
+      }
+      return;
+    }
+
+    clerk.timer += dt;
+    if (clerk.state === 'walkOut') {
+      clerk.y = lerp(clerk.y, 548, Math.min(1, dt * 6));
+      if (clerk.timer > 0.60) {
+        clerk.state = 'climbUp';
+        clerk.timer = 0;
+      }
+    } else if (clerk.state === 'climbUp') {
+      clerk.stoolAlpha = Math.min(1, clerk.timer * 3.2);
+      if (clerk.timer > 0.45) {
+        clerk.state = 'wipe';
+        clerk.timer = 0;
+        clerk.wipeCount = 0;
+      }
+    } else if (clerk.state === 'wipe') {
+      const step = Math.floor(clerk.timer / 0.28);
+      if (step > clerk.wipeCount && clerk.wipeCount < 5) {
+        clerk.wipeCount = step;
+        Sound.playPolishSqueak(step);
+        // Spawn foamy soap bubbles & bright sparkles right around the overhead sensor!
+        for (let i = 0; i < 5; i++) {
+          soapBubbles.push({
+            x: DOOR_CX + rand(-46, 46),
+            y: 232 + rand(-14, 14),
+            vx: rand(-45, 45),
+            vy: rand(-55, -15),
+            r: rand(5, 11),
+            life: 0.9,
+            maxLife: 0.9
+          });
+          sparkles.push({
+            x: DOOR_CX + rand(-42, 42),
+            y: 232 + rand(-12, 12),
+            vx: rand(-65, 65),
+            vy: rand(-50, 30),
+            life: 0.6,
+            maxLife: 0.6,
+            size: rand(5, 10),
+            color: i % 2 === 0 ? '#72efdd' : '#ffd166'
+          });
+        }
+      }
+      if (clerk.timer > 1.45) {
+        clerk.state = 'celebrate';
+        clerk.timer = 0;
+        prevSensorScale = sensorScale;
+        sensorPolishLevel++;
+        targetSensorScale = Math.min(1.74, 1.0 + sensorPolishLevel * 0.16);
+        fanExpandAnim = 1.0;
+        Sound.playFanUpgrade();
+        floorRipples.push({
+          x: FAN_CX,
+          y: FAN_CY + 16,
+          r: 40,
+          alpha: 1.0,
+          color: '#72efdd',
+          big: true
+        });
+      }
+    } else if (clerk.state === 'celebrate') {
+      if (clerk.timer > 1.10) {
+        clerk.state = 'walkIn';
+        clerk.timer = 0;
+      }
+    } else if (clerk.state === 'walkIn') {
+      clerk.stoolAlpha = Math.max(0, 1 - clerk.timer * 3);
+      clerk.y = lerp(clerk.y, 486, Math.min(1, dt * 6));
+      if (clerk.timer > 0.65) {
+        clerk.state = 'inside';
+        clerk.stoolAlpha = 0;
+      }
+    }
+  }
+
+  function update(dt) {
+    worldTime += dt;
+    phaseFloat = (phaseFloat + dt / PHASE_DURATION) % 4;
+    const phaseInfo = getCurrentPhaseInfo();
+
+    propsState.bikeRing = Math.max(0, propsState.bikeRing - dt * 1.4);
+    propsState.signBounce = Math.max(0, propsState.signBounce - dt * 1.8);
+    propsState.plantLeftSway = Math.max(0, propsState.plantLeftSway - dt * 1.5);
+    propsState.plantRightSway = Math.max(0, propsState.plantRightSway - dt * 1.5);
+    propsState.gachaSpin = Math.max(0, propsState.gachaSpin - dt * 1.4);
+    propsState.vendingPulse = Math.max(0, propsState.vendingPulse - dt * 1.8);
+    propsState.catPurr = Math.max(0, propsState.catPurr - dt * 1.2);
+    propsState.flagBoost = Math.max(0, propsState.flagBoost - dt * 0.9);
+
+    if (chainStage > 0) {
+      chainCoolTimer -= dt;
+      if (chainCoolTimer <= 0) {
+        chainStage = Math.max(0, chainStage - 1);
+        chainCoolTimer = 14.0;
+      }
+    }
+
+    for (const c of clouds) {
+      c.x += c.v * dt;
+      if (c.x > W + 110) c.x = -110;
+    }
+    for (const b of butterflies) {
+      b.phase += dt * 11;
+      b.x += b.vx * dt;
+      b.y = 505 + Math.sin(worldTime * 2.3) * 28 + Math.cos(worldTime * 4.1) * 10;
+      if (b.x > W + 60) { b.x = -60; b.vx = rand(32, 48); }
+    }
+
+    for (const s of indoorShoppers) {
+      if (s.pause > 0) {
+        s.pause -= dt;
+      } else {
+        const dx = s.targetX - s.x;
+        if (Math.abs(dx) < 6) {
+          s.pause = rand(1.0, 2.6);
+          const spots = [190, 270, 365, 535, 635, 795, 880];
+          s.targetX = spots[randInt(0, spots.length - 1)];
+        } else {
+          s.dir = Math.sign(dx);
+          s.x += s.dir * s.speed * dt;
+        }
+      }
+    }
+
+    // Spawn outdoor pedestrians according to Time Phase
+    const outdoorCount = people.filter(p => p.state !== 'enteringStore').length;
+    spawnTimer -= dt;
+    if (spawnTimer <= 0 && outdoorCount < phaseInfo.targetOutdoor + 2) {
+      const wantShop = phaseInfo.idx === 1 ? (rng() < 0.68) : (rng() < 0.34);
+      people.push(createPerson({ wantShop }));
+      spawnTimer = phaseInfo.idx === 1 ? rand(1.5, 2.6) : rand(2.8, 4.5);
+    }
+
+    // Evening (idx===2): shoppers walk OUT from inside the store in reverse!
+    if (phaseInfo.idx === 2) {
+      exitSpawnTimer -= dt;
+      if (exitSpawnTimer <= 0 && people.length < 8) {
+        people.push(createPerson({ fromInside: true }));
+        exitSpawnTimer = rand(2.5, 4.0);
+      }
+    }
+
+    let queueIndex = 0;
+    for (const p of people) {
+      if (p.state === 'approachingDoor') {
+        p.queueSlot = queueIndex++;
+      } else {
+        p.queueSlot = -1;
+      }
+    }
+
+    updateClerk(dt);
+
+    let anyInCenter = (clerk.state === 'walkOut' || clerk.state === 'walkIn');
+    let anyInEdge = false;
+
+    for (let i = people.length - 1; i >= 0; i--) {
+      const p = people[i];
+      p.reactionCooldown = Math.max(0, p.reactionCooldown - dt);
+      p.haloPhase += dt * 3.6;
+
+      if (p.reactionTimer > 0) {
+        p.reactionTimer = Math.max(0, p.reactionTimer - dt);
+        if (p.reactionTier === 1) {
+          p.headTilt = Math.sin(p.reactionTimer * 13) * 0.44;
+        } else {
+          p.headTilt = Math.sin(p.reactionTimer * 18) * 0.22;
+        }
+        if (p.reactionTimer === 0) {
+          p.reactionTier = 0;
+          p.headTilt = 0;
+        }
+      } else {
+        p.headTilt = lerp(p.headTilt, 0, Math.min(1, dt * 10));
+      }
+
+      if (p.jumpZ > 0 || p.jumpVz !== 0) {
+        p.jumpZ += p.jumpVz * dt;
+        p.jumpVz -= 780 * dt;
+        if (p.jumpZ <= 0) {
+          p.jumpZ = 0;
+          p.jumpVz = 0;
+        }
+      }
+      p.hatPop = Math.max(0, p.hatPop - dt * 2.2);
+
+      if (p.state === 'dragged') {
+        const prevX = p.x;
+        const prevY = p.y;
+        p.x = lerp(p.x, dragTargetX, Math.min(1, dt * 20));
+        p.y = lerp(p.y, dragTargetY, Math.min(1, dt * 20));
+        const moveSpd = Math.hypot(p.x - prevX, p.y - prevY) / Math.max(0.001, dt);
+        if (Math.abs(p.x - prevX) > 0.6) p.dir = p.x > prevX ? 1 : -1;
+        p.walkPhase += Math.min(14, moveSpd * 0.06) * dt;
+      } else if (p.state === 'enteringStore') {
+        anyInCenter = true;
+        p.happyEnter = 1;
+        p.x = lerp(p.x, DOOR_CX, Math.min(1, dt * 5.5));
+        p.y -= 95 * dt;
+        p.walkPhase += 9 * dt;
+        if (p.y < 515) {
+          p.alpha = Math.max(0, (p.y - 470) / 45);
+        }
+        if (p.y <= 470) {
+          people.splice(i, 1);
+          continue;
+        }
+      } else if (p.state === 'exitingStore') {
+        anyInCenter = p.y < 580;
+        if (p.y < 640) {
+          p.y += 78 * dt;
+          p.walkPhase += 7.5 * dt;
+        } else {
+          p.state = 'strolling';
+        }
+      } else if (p.state === 'approachingDoor') {
+        const qx = DOOR_CX + (p.queueSlot === 0 ? 0 : (p.queueSlot % 2 === 1 ? -1 : 1) * (72 + p.queueSlot * 44));
+        const qy = p.queueSlot === 0 ? 572 : 626 + p.queueSlot * 22;
+        const dx = qx - p.x;
+        const dy = qy - p.y;
+        const dist = Math.hypot(dx, dy);
+        if (dist > 8) {
+          const step = Math.min(dist, p.type.speed * 0.85 * dt);
+          p.x += (dx / dist) * step;
+          p.y += (dy / dist) * step;
+          if (Math.abs(dx) > 1) p.dir = dx > 0 ? 1 : -1;
+          p.walkPhase += 7 * dt;
+        } else if (p.queueSlot === 0) {
+          p.centerHoldTimer += dt;
+          if (p.centerHoldTimer > 0.45 && doorOpen > 0.78) {
+            p.state = 'enteringStore';
+          }
+        }
+      } else {
+        if (p.reactionTimer <= 0.2) {
+          p.x += p.dir * p.type.speed * dt;
+          p.walkPhase += 6.5 * dt;
+        }
+        if (!p.autoPauseDone && Math.abs(p.x - FAN_CX) < 145 * sensorScale && p.y < 670 && rng() < 0.012) {
+          p.autoPauseDone = true;
+          registerTeaseTick(p);
+        }
+        if ((p.dir > 0 && p.x > W + 130) || (p.dir < 0 && p.x < -130)) {
+          people.splice(i, 1);
+          continue;
+        }
+      }
+
+      if (p.state !== 'enteringStore') {
+        const evalRes = evaluateSensorZone(p.x, p.y);
+        p.prevZone = p.zone;
+        p.zone = evalRes.zone;
+
+        if (p.zone === 'center') {
+          anyInCenter = true;
+          p.curiousLean = lerp(p.curiousLean, 0, Math.min(1, dt * 8));
+          if (p.state === 'dragged') {
+            p.centerHoldTimer += dt;
+            if (p.centerHoldTimer > 0.55 && doorOpen > 0.82) {
+              draggedPerson = null;
+              activePointerId = null;
+              p.state = 'enteringStore';
+              p.happyEnter = 1;
+            }
+          }
+        } else if (p.zone === 'edge') {
+          anyInEdge = true;
+          p.centerHoldTimer = 0;
+          p.curiousLean = lerp(p.curiousLean, 1, Math.min(1, dt * 9));
+
+          if (p.prevZone !== 'edge') {
+            p.lastEdgeX = p.x;
+            p.lastEdgeY = p.y;
+            p.edgeHoldTimer = 0;
+            registerTeaseTick(p);
+          } else {
+            const slide = Math.hypot(p.x - p.lastEdgeX, p.y - p.lastEdgeY);
+            p.edgeHoldTimer += dt;
+            if (slide > 40 || p.edgeHoldTimer > 0.56) {
+              p.lastEdgeX = p.x;
+              p.lastEdgeY = p.y;
+              p.edgeHoldTimer = 0;
+              registerTeaseTick(p);
+            }
+          }
+        } else {
+          p.centerHoldTimer = 0;
+          p.curiousLean = lerp(p.curiousLean, 0, Math.min(1, dt * 8));
+          if (p.prevZone === 'edge' && p.teaseTicks >= 1) {
+            triggerSurprise(p);
+          }
+        }
+      }
+    }
+
+    // Idle ghost door subtle twitch
+    ghostDoorTimer -= dt;
+    let ghostOpen = 0;
+    if (!anyInCenter && !anyInEdge) {
+      if (Math.abs(butterflies[0].x - DOOR_CX) < 35) {
+        ghostOpen = 0.13;
+      } else if (ghostDoorTimer <= 0) {
+        ghostOpen = 0.14;
+        if (ghostDoorTimer < -0.75) {
+          ghostDoorTimer = rand(5.5, 9.0);
+        }
+      }
+    }
+
+    // ==================== HIGH-CONTRAST AUTOMATIC DOOR PHYSICS ====================
+    // Edge tease: opens ONLY a small trembling slit (~0.16 = ~22px per door leaf, shaking vigorously!)
+    // Center: glides ALL THE WAY wide open (1.0 = 144px per door leaf -> huge 288px open entrance!)
+    if (anyInCenter) {
+      if (doorTarget < 0.85) Sound.playDoorSlide(true);
+      doorTarget = 1.0;
+      doorJitterAmt = lerp(doorJitterAmt, 0, Math.min(1, dt * 14));
+      doorOpen = lerp(doorOpen, doorTarget, Math.min(1, dt * 8.5));
+      doorWideGlow = lerp(doorWideGlow, 1.0, Math.min(1, dt * 8));
+    } else if (anyInEdge) {
+      const slitHesitate = 0.16 + Math.sin(worldTime * 11.0) * 0.04;
+      doorTarget = slitHesitate;
+      doorJitterAmt = lerp(doorJitterAmt, 1.0, Math.min(1, dt * 16));
+      doorOpen = lerp(doorOpen, doorTarget, Math.min(1, dt * 12));
+      doorWideGlow = lerp(doorWideGlow, 0, Math.min(1, dt * 10));
+      Sound.playDoorJitter(1);
+    } else if (ghostOpen > 0) {
+      if (doorOpen < 0.04) Sound.playDoorSlide(true);
+      doorTarget = ghostOpen;
+      doorJitterAmt = lerp(doorJitterAmt, 0.3, Math.min(1, dt * 8));
+      doorOpen = lerp(doorOpen, doorTarget, Math.min(1, dt * 6));
+      doorWideGlow = lerp(doorWideGlow, 0, Math.min(1, dt * 8));
+    } else {
+      if (doorTarget > 0.25) Sound.playDoorSlide(false);
+      doorTarget = 0;
+      doorJitterAmt = lerp(doorJitterAmt, 0, Math.min(1, dt * 10));
+      doorOpen = lerp(doorOpen, 0, Math.min(1, dt * 6.2));
+      doorWideGlow = lerp(doorWideGlow, 0, Math.min(1, dt * 8));
+    }
+
+    if (doorOpen >= 0.88 && !doorLatchedForStar) {
+      doorLatchedForStar = true;
+      Sound.playDoorFullOpen();
+      awardDoorStar();
+    } else if (doorOpen < 0.42) {
+      doorLatchedForStar = false;
+    }
+
+    for (let i = flyingRewards.length - 1; i >= 0; i--) {
+      const r = flyingRewards[i];
+      r.t += dt / r.dur;
+      if (r.t >= 1) {
+        if (r.kind === 'star') {
+          collectedStars.push({ isBig: r.isBig, pop: 1.0 });
+        } else {
+          collectedFaces.push({ charType: r.charType, tier: r.tier, pop: 1.0 });
+          if (collectedFaces.length % FACES_PER_POLISH === 0) {
+            pendingPolishes++;
+          }
+        }
+        flyingRewards.splice(i, 1);
+      }
+    }
+    for (const s of collectedStars) s.pop = Math.max(0, s.pop - dt * 3);
+    for (const f of collectedFaces) f.pop = Math.max(0, f.pop - dt * 3);
+
+    for (const it of droppedItems) {
+      if (!it.settled) {
+        it.x += it.vx * dt;
+        it.y += it.vy * dt;
+        it.z += it.vz * dt;
+        it.vz -= 680 * dt;
+        it.rot += it.vrot * dt;
+        it.x = clamp(it.x, 55, W - 55);
+        it.y = clamp(it.y, 552, 795);
+        if (it.z <= 0) {
+          it.z = 0;
+          if (Math.abs(it.vz) > 75) {
+            it.vz = -it.vz * 0.42;
+            it.vx *= 0.55;
+            it.vy *= 0.55;
+            it.vrot *= 0.5;
+          } else {
+            it.vz = 0;
+            it.vx = 0;
+            it.vy = 0;
+            it.vrot = 0;
+            it.settled = true;
+          }
+        }
+      }
+    }
+
+    for (let i = floorRipples.length - 1; i >= 0; i--) {
+      const rp = floorRipples[i];
+      rp.r += (rp.big ? 220 : 105) * dt;
+      rp.alpha -= (rp.big ? 1.0 : 1.7) * dt;
+      if (rp.alpha <= 0) floorRipples.splice(i, 1);
+    }
+    for (let i = soapBubbles.length - 1; i >= 0; i--) {
+      const sb = soapBubbles[i];
+      sb.x += sb.vx * dt;
+      sb.y += sb.vy * dt;
+      sb.life -= dt;
+      if (sb.life <= 0) soapBubbles.splice(i, 1);
+    }
+    for (let i = sparkles.length - 1; i >= 0; i--) {
+      const sp = sparkles[i];
+      sp.x += sp.vx * dt;
+      sp.y += sp.vy * dt;
+      sp.vy += 120 * dt;
+      sp.life -= dt;
+      if (sp.life <= 0) sparkles.splice(i, 1);
+    }
+  }
+
+  // ==================== DRAWING ROUTINES ====================
+  function drawRoundRect(x, y, w, h, r) {
+    ctx.beginPath();
+    ctx.roundRect(x, y, w, h, r);
+  }
+
+  function drawStarShape(cx, cy, outerR, innerR, points = 5, rot = -Math.PI / 2) {
+    ctx.beginPath();
+    for (let i = 0; i < points * 2; i++) {
+      const rad = i % 2 === 0 ? outerR : innerR;
+      const a = rot + (i * Math.PI) / points;
+      const x = cx + Math.cos(a) * rad;
+      const y = cy + Math.sin(a) * rad;
+      if (i === 0) ctx.moveTo(x, y);
+      else ctx.lineTo(x, y);
+    }
+    ctx.closePath();
+  }
+
+  function drawSkyAndGround(phase) {
+    const grad = ctx.createLinearGradient(0, 0, 0, 260);
+    grad.addColorStop(0, phase.skyTop);
+    grad.addColorStop(1, phase.skyBot);
+    ctx.fillStyle = grad;
+    ctx.fillRect(0, 0, W, 280);
+
+    if (phase.nightFactor > 0.1) {
+      ctx.save();
+      for (const st of nightStars) {
+        const tw = 0.55 + 0.45 * Math.sin(worldTime * 3.2 + st.twinkle);
+        ctx.globalAlpha = phase.nightFactor * tw;
+        ctx.fillStyle = '#fff9d6';
+        ctx.beginPath();
+        ctx.arc(st.x, st.y, st.r, 0, Math.PI * 2);
+        ctx.fill();
+      }
+      ctx.restore();
+    }
+
+    // Sun / Sunset Sun / Crescent Moon positioned at ORB_X=1084, ORB_Y=98 (never overlaps ribbons!)
+    ctx.save();
+    if (phase.nightFactor < 0.65) {
+      ctx.globalAlpha = 1 - phase.nightFactor;
+      const sunColor = phase.idx === 2 ? '#ff6b35' : '#ffd166';
+      ctx.fillStyle = sunColor;
+      ctx.beginPath();
+      ctx.arc(ORB_X, ORB_Y, 26, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.strokeStyle = sunColor;
+      ctx.lineWidth = 3.2;
+      for (let i = 0; i < 8; i++) {
+        const a = worldTime * 0.45 + (i * Math.PI) / 4;
+        ctx.beginPath();
+        ctx.moveTo(ORB_X + Math.cos(a) * 33, ORB_Y + Math.sin(a) * 33);
+        ctx.lineTo(ORB_X + Math.cos(a) * 42, ORB_Y + Math.sin(a) * 42);
+        ctx.stroke();
+      }
+    }
+    if (phase.nightFactor > 0.25) {
+      ctx.globalAlpha = phase.nightFactor;
+      ctx.fillStyle = '#ffe89e';
+      ctx.beginPath();
+      ctx.arc(ORB_X, ORB_Y, 24, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.fillStyle = phase.skyTop;
+      ctx.beginPath();
+      ctx.arc(ORB_X + 9, ORB_Y - 6, 20, 0, Math.PI * 2);
+      ctx.fill();
+    }
+    ctx.restore();
+
+    ctx.save();
+    ctx.globalAlpha = lerp(0.88, 0.22, phase.nightFactor);
+    ctx.fillStyle = phase.idx === 2 ? '#ffd6ba' : '#ffffff';
+    for (const c of clouds) {
+      ctx.beginPath();
+      ctx.arc(c.x, c.y, 24 * c.s, 0, Math.PI * 2);
+      ctx.arc(c.x + 22 * c.s, c.y - 8 * c.s, 28 * c.s, 0, Math.PI * 2);
+      ctx.arc(c.x + 48 * c.s, c.y, 22 * c.s, 0, Math.PI * 2);
+      ctx.fill();
+    }
+    ctx.restore();
+
+    ctx.fillStyle = lerpColor('#84c77b', '#2b3a55', phase.nightFactor * 0.75);
+    for (let x = 0; x <= W + 80; x += 88) {
+      ctx.beginPath();
+      ctx.arc(x, 255, 58, 0, Math.PI * 2);
+      ctx.fill();
+    }
+
+    ctx.fillStyle = phase.sidewalk;
+    ctx.fillRect(0, 535, W, H - 535);
+
+    ctx.strokeStyle = 'rgba(110,95,80,0.14)';
+    ctx.lineWidth = 2;
+    for (let y = 585; y < H; y += 58) {
+      ctx.beginPath();
+      ctx.moveTo(0, y);
+      ctx.lineTo(W, y);
+      ctx.stroke();
+    }
+    for (let x = 40; x < W; x += 95) {
+      ctx.beginPath();
+      ctx.moveTo(x, 535);
+      ctx.lineTo(x - 35, H);
+      ctx.stroke();
+    }
+  }
+
+  function drawProduct(p) {
+    ctx.save();
+    ctx.translate(p.x, p.y);
+    switch (p.kind) {
+      case 'milk':
+        ctx.fillStyle = '#ffffff';
+        ctx.fillRect(-7, -18, 14, 18);
+        ctx.fillStyle = p.color;
+        ctx.fillRect(-7, -11, 14, 7);
+        ctx.beginPath();
+        ctx.moveTo(-7, -18);
+        ctx.lineTo(0, -24);
+        ctx.lineTo(7, -18);
+        ctx.closePath();
+        ctx.fill();
+        break;
+      case 'jam':
+        ctx.fillStyle = p.color;
+        drawRoundRect(-7, -15, 14, 15, 4);
+        ctx.fill();
+        ctx.fillStyle = '#fff3b0';
+        ctx.fillRect(-5, -10, 10, 5);
+        ctx.fillStyle = '#e5e5e5';
+        ctx.fillRect(-6, -18, 12, 3);
+        break;
+      case 'bread':
+        ctx.fillStyle = p.color;
+        ctx.beginPath();
+        ctx.ellipse(0, -7, 13, 8, 0, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.strokeStyle = '#fff1d0';
+        ctx.lineWidth = 1.6;
+        ctx.beginPath();
+        ctx.moveTo(-6, -11); ctx.lineTo(-3, -4);
+        ctx.moveTo(0, -12); ctx.lineTo(3, -4);
+        ctx.moveTo(6, -11); ctx.lineTo(8, -4);
+        ctx.stroke();
+        break;
+      case 'cheese':
+        ctx.fillStyle = p.color;
+        ctx.beginPath();
+        ctx.moveTo(-11, 0);
+        ctx.lineTo(11, 0);
+        ctx.lineTo(11, -13);
+        ctx.lineTo(-11, -7);
+        ctx.closePath();
+        ctx.fill();
+        ctx.fillStyle = '#e09f3e';
+        ctx.beginPath();
+        ctx.arc(3, -5, 2.2, 0, Math.PI * 2);
+        ctx.arc(-4, -3, 1.7, 0, Math.PI * 2);
+        ctx.fill();
+        break;
+      case 'cereal':
+        ctx.fillStyle = p.color;
+        drawRoundRect(-9, -22, 18, 22, 2);
+        ctx.fill();
+        ctx.fillStyle = '#ffd166';
+        ctx.beginPath();
+        ctx.arc(0, -11, 5, 0, Math.PI * 2);
+        ctx.fill();
+        break;
+      case 'tin':
+        ctx.fillStyle = p.color;
+        drawRoundRect(-10, -14, 20, 14, 3);
+        ctx.fill();
+        ctx.fillStyle = '#ffffff';
+        ctx.fillRect(-10, -9, 20, 3);
+        break;
+      case 'applePile':
+        ctx.fillStyle = p.color;
+        [[-7, -5], [0, -5], [7, -5], [-3.5, -12], [3.5, -12], [0, -18]].forEach(([ax, ay]) => {
+          ctx.beginPath();
+          ctx.arc(ax, ay, 5.2, 0, Math.PI * 2);
+          ctx.fill();
+        });
+        break;
+      case 'melon':
+        ctx.fillStyle = p.color;
+        ctx.beginPath();
+        ctx.arc(0, -10, 10, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.strokeStyle = '#d9ed92';
+        ctx.lineWidth = 1.2;
+        ctx.beginPath();
+        ctx.moveTo(-7, -10); ctx.lineTo(7, -10);
+        ctx.moveTo(0, -17); ctx.lineTo(0, -3);
+        ctx.stroke();
+        break;
+      case 'banana':
+        ctx.strokeStyle = p.color;
+        ctx.lineWidth = 4.5;
+        ctx.lineCap = 'round';
+        ctx.beginPath();
+        ctx.arc(0, -12, 10, 0.2, Math.PI - 0.2);
+        ctx.stroke();
+        break;
+      case 'orangePile':
+        ctx.fillStyle = p.color;
+        [[-7, -5], [0, -5], [7, -5], [-3, -12], [4, -12]].forEach(([ox, oy]) => {
+          ctx.beginPath();
+          ctx.arc(ox, oy, 5, 0, Math.PI * 2);
+          ctx.fill();
+        });
+        break;
+      case 'cake':
+        ctx.fillStyle = '#fff0f3';
+        ctx.fillRect(-11, -12, 22, 12);
+        ctx.fillStyle = p.color;
+        ctx.fillRect(-11, -15, 22, 4);
+        ctx.strokeStyle = 'rgba(255,255,255,0.75)';
+        ctx.lineWidth = 1.5;
+        ctx.beginPath();
+        ctx.arc(0, -12, 14, Math.PI, 0);
+        ctx.stroke();
+        break;
+      case 'pudding':
+        ctx.fillStyle = p.color;
+        ctx.beginPath();
+        ctx.moveTo(-8, 0);
+        ctx.lineTo(-5, -12);
+        ctx.lineTo(5, -12);
+        ctx.lineTo(8, 0);
+        ctx.closePath();
+        ctx.fill();
+        ctx.fillStyle = '#6f3b1e';
+        ctx.fillRect(-5, -12, 10, 3.5);
+        break;
+      case 'honey':
+        ctx.fillStyle = p.color;
+        ctx.beginPath();
+        ctx.arc(0, -8, 8, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.fillStyle = '#ffd166';
+        ctx.fillRect(-6, -18, 12, 4);
+        break;
+      case 'juice':
+        ctx.fillStyle = p.color;
+        drawRoundRect(-6, -17, 12, 17, 4);
+        ctx.fill();
+        ctx.fillStyle = '#ffffff';
+        ctx.fillRect(-3, -22, 6, 5);
+        break;
+      case 'donutBox':
+        ctx.fillStyle = p.color;
+        drawRoundRect(-13, -13, 26, 13, 3);
+        ctx.fill();
+        ctx.strokeStyle = '#7f4f24';
+        ctx.lineWidth = 3;
+        ctx.beginPath();
+        ctx.arc(0, -6.5, 3.5, 0, Math.PI * 2);
+        ctx.stroke();
+        break;
+      case 'watermelon':
+        ctx.fillStyle = p.color;
+        ctx.beginPath();
+        ctx.arc(0, -11, 11, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.strokeStyle = '#134611';
+        ctx.lineWidth = 2;
+        ctx.beginPath();
+        ctx.arc(0, -11, 8, -1.1, 1.1);
+        ctx.stroke();
+        break;
+      case 'bouquet':
+        ctx.fillStyle = '#ffe5ec';
+        ctx.beginPath();
+        ctx.moveTo(0, 0);
+        ctx.lineTo(-10, -16);
+        ctx.lineTo(10, -16);
+        ctx.closePath();
+        ctx.fill();
+        ctx.fillStyle = p.color;
+        [[-5, -18], [0, -21], [5, -18]].forEach(([fx, fy]) => {
+          ctx.beginPath();
+          ctx.arc(fx, fy, 4.5, 0, Math.PI * 2);
+          ctx.fill();
+        });
+        break;
+      case 'register':
+        ctx.fillStyle = '#8d99ae';
+        drawRoundRect(-18, -22, 36, 22, 4);
+        ctx.fill();
+        ctx.fillStyle = '#edf2f4';
+        ctx.fillRect(-12, -31, 20, 10);
+        break;
+    }
+    ctx.restore();
+  }
+
+  function drawStoreBuildingAndInterior(phase) {
+    ctx.fillStyle = phase.wall;
+    drawRoundRect(108, 170, 964, 372, 14);
+    ctx.fill();
+    ctx.strokeStyle = '#d8c3a5';
+    ctx.lineWidth = 4;
+    ctx.stroke();
+
+    ctx.save();
+    ctx.beginPath();
+    ctx.rect(134, 244, 912, 296);
+    ctx.clip();
+
+    ctx.fillStyle = phase.interiorBg;
+    ctx.fillRect(134, 244, 912, 296);
+
+    if (phase.windowGlow > 0.05 || doorWideGlow > 0.05) {
+      const glowAmt = Math.max(phase.windowGlow * 0.7, doorWideGlow * 0.55);
+      const ig = ctx.createRadialGradient(590, 340, 30, 590, 380, 460);
+      ig.addColorStop(0, `rgba(255, 236, 155, ${glowAmt})`);
+      ig.addColorStop(1, `rgba(255, 195, 95, ${phase.windowGlow * 0.16})`);
+      ctx.fillStyle = ig;
+      ctx.fillRect(134, 244, 912, 296);
+    }
+
+    ctx.fillStyle = '#e7c89e';
+    ctx.fillRect(134, 482, 912, 60);
+
+    [255, 590, 885].forEach((lx) => {
+      ctx.strokeStyle = '#8c7a6b';
+      ctx.lineWidth = 2.5;
+      ctx.beginPath();
+      ctx.moveTo(lx, 244);
+      ctx.lineTo(lx, 272);
+      ctx.stroke();
+      ctx.fillStyle = '#ffb703';
+      ctx.beginPath();
+      ctx.arc(lx, 278, 14, Math.PI, 0);
+      ctx.fill();
+      ctx.fillStyle = '#fff8d6';
+      ctx.beginPath();
+      ctx.arc(lx, 280, 6, 0, Math.PI * 2);
+      ctx.fill();
+    });
+
+    ctx.fillStyle = '#c99b6d';
+    [332, 392, 452].forEach(sy => ctx.fillRect(148, sy, 156, 7));
+    ctx.fillRect(314, 418, 98, 62);
+    ctx.fillStyle = '#b07d4f';
+    ctx.fillRect(314, 462, 98, 8);
+    ctx.fillStyle = '#c99b6d';
+    [348, 412].forEach(sy => ctx.fillRect(496, sy, 188, 7));
+    ctx.fillRect(502, 348, 7, 134);
+    ctx.fillRect(671, 348, 7, 134);
+    [332, 392, 452].forEach(sy => ctx.fillRect(768, sy, 148, 7));
+    ctx.fillStyle = '#b58459';
+    ctx.fillRect(928, 422, 102, 64);
+
+    if (clerk.state === 'inside') {
+      const bob = Math.sin(worldTime * 3.2) * 2.5;
+      ctx.fillStyle = '#ffe0c8';
+      ctx.beginPath();
+      ctx.arc(998, 382 + bob, 14, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.fillStyle = '#2a9d8f';
+      ctx.beginPath();
+      ctx.arc(998, 376 + bob, 14, Math.PI, 0);
+      ctx.fill();
+      drawRoundRect(984, 396 + bob, 28, 26, 6);
+      ctx.fill();
+    }
+
+    for (const prod of indoorProducts) {
+      drawProduct(prod);
+    }
+
+    for (const s of indoorShoppers) {
+      const bob = s.pause > 0 ? Math.sin(worldTime * 4) * 1.5 : Math.abs(Math.sin(worldTime * 8)) * 4;
+      ctx.save();
+      ctx.translate(s.x, s.y - bob);
+      ctx.fillStyle = s.color;
+      drawRoundRect(-13, -38, 26, 30, 8);
+      ctx.fill();
+      ctx.fillStyle = '#ffe2c9';
+      ctx.beginPath();
+      ctx.arc(0, -50, 13, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.fillStyle = s.hair;
+      ctx.beginPath();
+      ctx.arc(0, -53, 13, Math.PI * 0.9, Math.PI * 2.1);
+      ctx.fill();
+      ctx.fillStyle = '#333';
+      ctx.beginPath();
+      ctx.arc(s.dir * 4, -50, 2, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.restore();
+    }
+    ctx.restore();
+
+    // Wall pillars separating Left Window (138..418) | Wide Automatic Door (440..740) | Right Window (762..1042)
+    ctx.fillStyle = phase.wall;
+    ctx.fillRect(108, 236, 30, 306);
+    ctx.fillRect(418, 236, 22, 306);
+    ctx.fillRect(740, 236, 22, 306);
+    ctx.fillRect(1042, 236, 30, 306);
+
+    ctx.strokeStyle = '#6c7a89';
+    ctx.lineWidth = 6;
+    ctx.strokeRect(138, 246, 280, 232);
+    ctx.strokeRect(762, 246, 280, 232);
+
+    ctx.fillStyle = 'rgba(255,255,255,0.16)';
+    ctx.beginPath();
+    ctx.moveTo(155, 248); ctx.lineTo(205, 248); ctx.lineTo(155, 360); ctx.closePath();
+    ctx.fill();
+    ctx.beginPath();
+    ctx.moveTo(778, 248); ctx.lineTo(828, 248); ctx.lineTo(778, 360); ctx.closePath();
+    ctx.fill();
+
+    // ==================== AUTOMATIC DOUBLE SLIDING DOORS (CLEAR SLIT VS WIDE OPEN!) ====================
+    const jitterOffset = doorJitterAmt * Math.sin(worldTime * 54) * 7.2;
+    const maxSlide = DOOR_HALF_W - 6; // 144px per side -> 288px huge open entrance!
+    const slidePx = clamp(doorOpen * maxSlide + jitterOffset, 0, maxSlide);
+
+    // Warm welcoming doorway glow flood when wide open!
+    if (doorWideGlow > 0.05) {
+      ctx.save();
+      const wg = ctx.createLinearGradient(DOOR_CX, DOOR_TOP, DOOR_CX, DOOR_BOT + 45);
+      wg.addColorStop(0, `rgba(255, 245, 180, ${doorWideGlow * 0.48})`);
+      wg.addColorStop(0.75, `rgba(128, 255, 219, ${doorWideGlow * 0.34})`);
+      wg.addColorStop(1, 'rgba(128, 255, 219, 0)');
+      ctx.fillStyle = wg;
+      ctx.fillRect(DOOR_CX - slidePx, DOOR_TOP, slidePx * 2, DOOR_BOT - DOOR_TOP + 36);
+      ctx.restore();
+    }
+
+    ctx.strokeStyle = '#556270';
+    ctx.lineWidth = 7;
+    ctx.strokeRect(DOOR_CX - DOOR_HALF_W, DOOR_TOP, DOOR_HALF_W * 2, DOOR_BOT - DOOR_TOP);
+
+    const panelW = DOOR_HALF_W;
+    const panelH = DOOR_BOT - DOOR_TOP;
+    const leftX = (DOOR_CX - panelW) - slidePx;
+    const rightX = DOOR_CX + slidePx;
+
+    [leftX, rightX].forEach((px, idx) => {
+      ctx.save();
+      ctx.beginPath();
+      ctx.rect(DOOR_CX - DOOR_HALF_W - 146, DOOR_TOP, DOOR_HALF_W * 2 + 292, panelH);
+      ctx.clip();
+
+      // Tinted glass panels so closed/slit vs wide-open interior contrast is crisp and obvious!
+      ctx.fillStyle = 'rgba(175, 224, 248, 0.52)';
+      ctx.fillRect(px, DOOR_TOP + 3, panelW, panelH - 6);
+
+      ctx.strokeStyle = '#6c7a89';
+      ctx.lineWidth = 7;
+      ctx.strokeRect(px + 2, DOOR_TOP + 3, panelW - 4, panelH - 6);
+
+      // Thick inner meeting-edge rubber/metal vertical bar so the narrow trembling gap is unmistakable!
+      const innerEdgeX = idx === 0 ? (px + panelW - 8) : px;
+      ctx.fillStyle = '#4a5766';
+      ctx.fillRect(innerEdgeX, DOOR_TOP + 3, 8, panelH - 6);
+
+      ctx.fillStyle = 'rgba(255, 255, 255, 0.65)';
+      ctx.fillRect(px + 8, 404, panelW - 16, 20);
+      ctx.fillStyle = '#ffb703';
+      drawStarShape(px + panelW * 0.5, 414, 8, 4);
+      ctx.fill();
+
+      ctx.fillStyle = 'rgba(255,255,255,0.28)';
+      ctx.beginPath();
+      ctx.moveTo(px + 24, DOOR_TOP + 14);
+      ctx.lineTo(px + 58, DOOR_TOP + 14);
+      ctx.lineTo(px + 24, DOOR_TOP + 160);
+      ctx.lineTo(px + 8, DOOR_TOP + 160);
+      ctx.closePath();
+      ctx.fill();
+
+      // Vivid trembling zig-zag brackets when hesitating in half-open crack!
+      if (doorJitterAmt > 0.22) {
+        ctx.strokeStyle = `rgba(255, 145, 35, ${doorJitterAmt * 0.95})`;
+        ctx.lineWidth = 3.5;
+        const edgeX = idx === 0 ? px + panelW + 6 : px - 6;
+        const dirSign = idx === 0 ? 1 : -1;
+        for (let k = 0; k < 4; k++) {
+          const ly = 295 + k * 56;
+          ctx.beginPath();
+          ctx.moveTo(edgeX, ly - 12);
+          ctx.lineTo(edgeX + dirSign * 9, ly - 4);
+          ctx.lineTo(edgeX + dirSign * 3, ly + 4);
+          ctx.lineTo(edgeX + dirSign * 10, ly + 12);
+          ctx.stroke();
+        }
+      }
+      ctx.restore();
+    });
+
+    // Striped Storefront Awning Roof
+    const stripeCount = 14;
+    const awningX = 96;
+    const awningW = 988;
+    const sw = awningW / stripeCount;
+    for (let i = 0; i < stripeCount; i++) {
+      ctx.fillStyle = i % 2 === 0 ? '#ff6b6b' : '#fff8f0';
+      ctx.beginPath();
+      ctx.moveTo(awningX + i * sw, 162);
+      ctx.lineTo(awningX + (i + 1) * sw, 162);
+      ctx.lineTo(awningX + (i + 1) * sw + (i - 6.5) * 1.4, 210);
+      ctx.lineTo(awningX + i * sw + (i - 7.5) * 1.4, 210);
+      ctx.closePath();
+      ctx.fill();
+      ctx.beginPath();
+      ctx.arc(awningX + (i + 0.5) * sw, 210, sw * 0.51, 0, Math.PI);
+      ctx.fill();
+    }
+
+    // Picture Sign Emblem on Roof
+    ctx.fillStyle = '#fff3d6';
+    ctx.strokeStyle = '#e09f3e';
+    ctx.lineWidth = 5;
+    ctx.beginPath();
+    ctx.ellipse(DOOR_CX, 164, 58, 34, 0, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.stroke();
+    ctx.fillStyle = '#ef476f';
+    ctx.beginPath();
+    ctx.arc(DOOR_CX - 18, 167, 13, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.fillStyle = '#52b788';
+    ctx.beginPath();
+    ctx.ellipse(DOOR_CX - 14, 152, 6, 3.5, -0.5, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.strokeStyle = '#e09f3e';
+    ctx.lineWidth = 8;
+    ctx.lineCap = 'round';
+    ctx.beginPath();
+    ctx.arc(DOOR_CX + 17, 169, 12, Math.PI * 0.85, Math.PI * 2.15);
+    ctx.stroke();
+
+    // Hopping sparrows
+    const hop = Math.abs(Math.sin(worldTime * 5.5)) * 6;
+    [295, 322].forEach((bx, bi) => {
+      const by = 158 - (bi === 0 ? hop : Math.abs(Math.cos(worldTime * 4.8)) * 5);
+      ctx.fillStyle = '#9c6644';
+      ctx.beginPath();
+      ctx.arc(bx, by, 7, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.fillStyle = '#ffb703';
+      ctx.beginPath();
+      ctx.moveTo(bx + 6, by - 1);
+      ctx.lineTo(bx + 11, by + 1);
+      ctx.lineTo(bx + 6, by + 3);
+      ctx.fill();
+    });
+
+    // ==================== OVERHEAD SENSOR BOX & CHAIN JEWELS ====================
+    ctx.save();
+    ctx.translate(DOOR_CX, 232);
+    ctx.fillStyle = '#2b2d42';
+    drawRoundRect(-60, -14, 120, 28, 13);
+    ctx.fill();
+    ctx.strokeStyle = sensorPolishLevel > 0 ? '#ffd166' : '#8d99ae';
+    ctx.lineWidth = sensorPolishLevel > 0 ? 3.5 : 3;
+    ctx.stroke();
+
+    const lensColor = doorOpen > 0.82
+      ? '#06d6a0'
+      : (doorJitterAmt > 0.2 ? (Math.sin(worldTime * 28) > 0 ? '#ffb703' : '#ff4d6d') : '#4cc9f0');
+    ctx.fillStyle = lensColor;
+    ctx.beginPath();
+    ctx.ellipse(0, 0, 22, 7.5, 0, 0, Math.PI * 2);
+    ctx.fill();
+
+    // Polish shine glint on overhead sensor when upgraded!
+    if (sensorPolishLevel > 0) {
+      ctx.fillStyle = 'rgba(255,255,255,0.85)';
+      drawStarShape(14, -4, 6, 2.5, 4, worldTime * 2.5);
+      ctx.fill();
+    }
+
+    const jewelColors = ['#ffd166', '#4cc9f0', '#ff5d8f'];
+    for (let j = 0; j < 3; j++) {
+      const lit = chainStage > j;
+      ctx.fillStyle = lit ? jewelColors[j] : '#4a4e69';
+      ctx.beginPath();
+      ctx.arc(j === 2 ? 38 : (-42 + j * 12), 0, lit ? 5.2 : 3.8, 0, Math.PI * 2);
+      ctx.fill();
+    }
+    ctx.restore();
+  }
+
+  function drawSensorFan(phase) {
+    const { rx, ry } = getFanRadii();
+    const edgeActive = doorJitterAmt > 0.2;
+    const centerActive = doorOpen > 0.8;
+
+    ctx.save();
+
+    // Overhead volumetric light cone
+    const beamAlpha = phase.sensorAlpha * 0.34 + (edgeActive ? 0.14 : 0) + (centerActive ? 0.20 : 0) + fanExpandAnim * 0.22;
+    const beamGrad = ctx.createLinearGradient(DOOR_CX, 238, FAN_CX, FAN_CY + ry * 0.7);
+    beamGrad.addColorStop(0, centerActive
+      ? `rgba(114, 255, 220, ${beamAlpha * 1.35})`
+      : (edgeActive ? `rgba(255, 195, 75, ${beamAlpha * 1.25})` : `rgba(114, 239, 221, ${beamAlpha * 1.2})`));
+    beamGrad.addColorStop(1, 'rgba(114, 239, 221, 0)');
+    ctx.fillStyle = beamGrad;
+    ctx.beginPath();
+    ctx.moveTo(DOOR_CX - 24, 238);
+    ctx.lineTo(DOOR_CX + 24, 238);
+    ctx.lineTo(FAN_CX + rx, FAN_CY + 14);
+    ctx.ellipse(FAN_CX, FAN_CY - 12, rx, ry, 0, 0, Math.PI);
+    ctx.lineTo(FAN_CX - rx, FAN_CY + 14);
+    ctx.closePath();
+    ctx.fill();
+
+    // Floor Projected Glowing Fan
+    ctx.save();
+    ctx.translate(FAN_CX, FAN_CY - 18);
+    ctx.scale(1, ry / rx);
+
+    const pulse = 0.5 + 0.5 * Math.sin(worldTime * (edgeActive ? 18 : 4));
+    const outerAlpha = clamp(phase.sensorAlpha * 0.64 + (edgeActive ? 0.26 : 0.06 * pulse), 0.24, 0.94);
+
+    // OUTER EDGE TEASE ZONE (0.50 .. 1.03)
+    const rimGrad = ctx.createRadialGradient(0, 0, rx * 0.48, 0, 0, rx * 1.03);
+    if (edgeActive) {
+      rimGrad.addColorStop(0, `rgba(255, 214, 102, ${outerAlpha * 0.55})`);
+      rimGrad.addColorStop(0.55, `rgba(255, 159, 28, ${outerAlpha * 0.85})`);
+      rimGrad.addColorStop(0.92, `rgba(255, 93, 143, ${outerAlpha * 0.92})`);
+      rimGrad.addColorStop(1, 'rgba(255, 93, 143, 0)');
+    } else {
+      rimGrad.addColorStop(0, `rgba(114, 239, 221, ${outerAlpha * 0.25})`);
+      rimGrad.addColorStop(0.68, `rgba(255, 214, 102, ${outerAlpha * 0.65})`);
+      rimGrad.addColorStop(0.96, `rgba(255, 183, 3, ${outerAlpha * 0.80})`);
+      rimGrad.addColorStop(1, 'rgba(255, 183, 3, 0)');
+    }
+    ctx.fillStyle = rimGrad;
+    ctx.beginPath();
+    ctx.arc(0, 0, rx * 1.03, 0, Math.PI);
+    ctx.arc(0, 0, rx * 0.50, Math.PI, 0, true);
+    ctx.closePath();
+    ctx.fill();
+
+    // Animated marching light dashes along current outer rim
+    ctx.strokeStyle = edgeActive ? '#fff3b0' : `rgba(255, 235, 150, ${0.60 + phase.nightFactor * 0.38})`;
+    ctx.lineWidth = edgeActive ? 4.8 : 3.4;
+    ctx.setLineDash([14, 10]);
+    ctx.lineDashOffset = -worldTime * (edgeActive ? 80 : 25);
+    ctx.beginPath();
+    ctx.arc(0, 0, rx, 0.04, Math.PI - 0.04);
+    ctx.stroke();
+    ctx.setLineDash([]);
+
+    // INNER CENTER WIDE-OPEN CORE (< 0.50) — clearly marked bright mint-cyan heart of the fan!
+    const innerAlpha = clamp(phase.sensorAlpha * 0.62 + (centerActive ? 0.34 : 0.08), 0.28, 0.95);
+    const coreGrad = ctx.createRadialGradient(0, 0, 8, 0, 0, rx * 0.50);
+    coreGrad.addColorStop(0, centerActive ? `rgba(155, 255, 228, ${innerAlpha})` : `rgba(168, 255, 230, ${innerAlpha * 0.82})`);
+    coreGrad.addColorStop(1, `rgba(56, 217, 195, ${innerAlpha * 0.38})`);
+    ctx.fillStyle = coreGrad;
+    ctx.beginPath();
+    ctx.moveTo(0, 0);
+    ctx.arc(0, 0, rx * 0.50, 0, Math.PI);
+    ctx.closePath();
+    ctx.fill();
+
+    ctx.strokeStyle = centerActive ? '#ffffff' : 'rgba(140, 255, 228, 0.72)';
+    ctx.lineWidth = centerActive ? 3.5 : 2.2;
+    ctx.beginPath();
+    ctx.arc(0, 0, rx * 0.50, 0.06, Math.PI - 0.06);
+    ctx.stroke();
+
+    // Permanent faint memory rings showing how many times the fan has grown from its original size!
+    if (sensorPolishLevel > 0) {
+      for (let lv = 0; lv < sensorPolishLevel; lv++) {
+        const oldR = BASE_FAN_RX * (1.0 + lv * 0.16);
+        if (oldR < rx - 4) {
+          ctx.strokeStyle = `rgba(255, 240, 170, ${0.32 + phase.nightFactor * 0.25})`;
+          ctx.lineWidth = 1.8;
+          ctx.setLineDash([6, 8]);
+          ctx.beginPath();
+          ctx.arc(0, 0, oldR, 0.08, Math.PI - 0.08);
+          ctx.stroke();
+          ctx.setLineDash([]);
+        }
+      }
+    }
+
+    // VIVID VISUAL FAN EXPANSION ANIMATION right after Clerk wipes sensor!
+    // Shows previous boundary, expanding rainbow-mint wave, and outward-pointing chevrons!
+    if (fanExpandAnim > 0.01) {
+      const prog = 1 - fanExpandAnim; // 0 -> 1
+      const prevR = BASE_FAN_RX * prevSensorScale;
+      const newR = BASE_FAN_RX * targetSensorScale;
+      const waveR = lerp(prevR, newR, clamp(prog * 1.35, 0, 1));
+
+      // Highlighted newly gained outer crescent band
+      ctx.fillStyle = `rgba(114, 239, 221, ${fanExpandAnim * 0.45})`;
+      ctx.beginPath();
+      ctx.arc(0, 0, waveR, 0, Math.PI);
+      ctx.arc(0, 0, prevR, Math.PI, 0, true);
+      ctx.closePath();
+      ctx.fill();
+
+      // Bright expanding ring wave
+      ctx.strokeStyle = `rgba(255, 255, 255, ${fanExpandAnim * 0.95})`;
+      ctx.lineWidth = 5;
+      ctx.beginPath();
+      ctx.arc(0, 0, waveR, 0.04, Math.PI - 0.04);
+      ctx.stroke();
+
+      // 5 radial outward-pointing chevron arrows pushing the fan wider (pure picture, zero text!)
+      const arrowAngles = [0.22, 0.38, 0.50, 0.62, 0.78].map(f => f * Math.PI);
+      ctx.strokeStyle = `rgba(255, 235, 110, ${fanExpandAnim})`;
+      ctx.lineWidth = 4.2;
+      ctx.lineCap = 'round';
+      ctx.lineJoin = 'round';
+      for (const ang of arrowAngles) {
+        const ar = lerp(prevR - 6, newR + 8, (prog * 1.6) % 1);
+        const ax = Math.cos(ang) * ar;
+        const ay = Math.sin(ang) * ar;
+        ctx.save();
+        ctx.translate(ax, ay);
+        ctx.rotate(ang);
+        ctx.beginPath();
+        ctx.moveTo(-9, -8);
+        ctx.lineTo(3, 0);
+        ctx.lineTo(-9, 8);
+        ctx.stroke();
+        ctx.restore();
+      }
+    }
+
+    ctx.restore();
+
+    // Welcome Doormat (#1 of 14 outdoor props)
+    ctx.fillStyle = '#52b788';
+    drawRoundRect(DOOR_CX - 72, 540, 144, 26, 8);
+    ctx.fill();
+    ctx.strokeStyle = '#d8f3dc';
+    ctx.lineWidth = 2.5;
+    ctx.stroke();
+
+    for (const rp of floorRipples) {
+      ctx.save();
+      ctx.globalAlpha = Math.max(0, rp.alpha);
+      ctx.strokeStyle = rp.color;
+      ctx.lineWidth = rp.big ? 4.5 : 3;
+      ctx.beginPath();
+      ctx.ellipse(rp.x, rp.y, rp.r, rp.r * 0.48, 0, 0, Math.PI * 2);
+      ctx.stroke();
+      ctx.restore();
+    }
+
+    ctx.restore();
+  }
+
+  function drawOutdoorProps(phase) {
+    const breeze = Math.sin(worldTime * 2.4);
+
+    // 2 & 3. Hanging flower baskets
+    [278, 902].forEach((hx, idx) => {
+      const sw = Math.sin(worldTime * 2.2 + idx) * 0.08;
+      ctx.save();
+      ctx.translate(hx, 212);
+      ctx.rotate(sw);
+      ctx.strokeStyle = '#6c584c';
+      ctx.lineWidth = 2;
+      ctx.beginPath();
+      ctx.moveTo(-12, 18); ctx.lineTo(0, 0); ctx.lineTo(12, 18);
+      ctx.stroke();
+      ctx.fillStyle = '#b08968';
+      ctx.beginPath();
+      ctx.arc(0, 18, 16, 0, Math.PI);
+      ctx.fill();
+      ['#ff5d8f', '#ffd166', '#ff8fab', '#72efdd'].forEach((fc, fi) => {
+        ctx.fillStyle = fc;
+        ctx.beginPath();
+        ctx.arc(-11 + fi * 7.5, 16 - (fi % 2) * 3, 5.5, 0, Math.PI * 2);
+        ctx.fill();
+      });
+      ctx.restore();
+    });
+
+    // 4 & 5. Fluttering Nobori Flags
+    [
+      { x: 62, c1: '#ff9f1c', c2: '#fff3b0', dir: 1 },
+      { x: 1118, c1: '#4cc9f0', c2: '#caf0f8', dir: -1 }
+    ].forEach((fl, fi) => {
+      ctx.save();
+      ctx.translate(fl.x, 548);
+      ctx.fillStyle = '#adb5bd';
+      ctx.beginPath();
+      ctx.ellipse(0, 0, 16, 7, 0, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.strokeStyle = '#e9ecef';
+      ctx.lineWidth = 5;
+      ctx.beginPath();
+      ctx.moveTo(0, 0);
+      ctx.lineTo(0, -168);
+      ctx.lineTo(fl.dir * 42, -168);
+      ctx.stroke();
+
+      const waveAmp = 5 + propsState.flagBoost * 9;
+      ctx.fillStyle = fl.c1;
+      ctx.beginPath();
+      ctx.moveTo(0, -165);
+      for (let sy = -165; sy <= -48; sy += 12) {
+        const wx = fl.dir * 40 + Math.sin(worldTime * 5.5 + sy * 0.06 + fi) * waveAmp;
+        ctx.lineTo(wx, sy);
+      }
+      ctx.lineTo(0, -48);
+      ctx.closePath();
+      ctx.fill();
+
+      ctx.fillStyle = fl.c2;
+      drawStarShape(fl.dir * 20, -108, 10, 5);
+      ctx.fill();
+      ctx.restore();
+    });
+
+    // 6. Classic Streetlamp
+    ctx.save();
+    ctx.translate(112, 548);
+    ctx.fillStyle = '#3d405b';
+    ctx.fillRect(-5, -268, 10, 268);
+    drawRoundRect(-14, -10, 28, 12, 4);
+    ctx.fill();
+    ctx.fillStyle = phase.nightFactor > 0.2 ? '#ffe680' : '#d8e2dc';
+    ctx.beginPath();
+    ctx.arc(0, -278, 18, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.fillStyle = '#3d405b';
+    ctx.beginPath();
+    ctx.moveTo(-22, -286); ctx.lineTo(0, -304); ctx.lineTo(22, -286);
+    ctx.closePath();
+    ctx.fill();
+    if (phase.nightFactor > 0.15) {
+      const lg = ctx.createRadialGradient(0, -278, 6, 0, -240, 125);
+      lg.addColorStop(0, `rgba(255, 232, 130, ${phase.nightFactor * 0.58})`);
+      lg.addColorStop(1, 'rgba(255, 232, 130, 0)');
+      ctx.fillStyle = lg;
+      ctx.beginPath();
+      ctx.arc(0, -250, 125, 0, Math.PI * 2);
+      ctx.fill();
+    }
+    ctx.restore();
+
+    // 7. Parked Vintage Bicycle
+    ctx.save();
+    ctx.translate(198, 548);
+    const ringShake = propsState.bikeRing > 0 ? Math.sin(worldTime * 45) * 2.5 : 0;
+    ctx.translate(ringShake, 0);
+    ctx.strokeStyle = '#495057';
+    ctx.lineWidth = 4;
+    const wheelRot = worldTime * 0.4 + propsState.bikeRing * 6;
+    [-34, 34].forEach((wx) => {
+      ctx.beginPath();
+      ctx.arc(wx, -22, 21, 0, Math.PI * 2);
+      ctx.stroke();
+      ctx.save();
+      ctx.translate(wx, -22);
+      ctx.rotate(wheelRot);
+      ctx.lineWidth = 1.5;
+      for (let k = 0; k < 4; k++) {
+        ctx.rotate(Math.PI / 4);
+        ctx.beginPath();
+        ctx.moveTo(-19, 0); ctx.lineTo(19, 0);
+        ctx.stroke();
+      }
+      ctx.restore();
+    });
+    ctx.strokeStyle = '#ef476f';
+    ctx.lineWidth = 4.5;
+    ctx.beginPath();
+    ctx.moveTo(-34, -22);
+    ctx.lineTo(-4, -22);
+    ctx.lineTo(22, -48);
+    ctx.lineTo(-14, -46);
+    ctx.closePath();
+    ctx.moveTo(34, -22);
+    ctx.lineTo(20, -60);
+    ctx.lineTo(10, -62);
+    ctx.stroke();
+    ctx.fillStyle = '#d4a373';
+    drawRoundRect(24, -58, 20, 17, 4);
+    ctx.fill();
+    ctx.fillStyle = '#ffd166';
+    ctx.beginPath();
+    ctx.arc(17, -64, 4.5, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.restore();
+
+    // 8. A-frame Wooden Signboard
+    ctx.save();
+    ctx.translate(322, 552);
+    ctx.scale(1, 1 - Math.sin(propsState.signBounce * Math.PI) * 0.14);
+    ctx.strokeStyle = '#9c6644';
+    ctx.lineWidth = 5;
+    ctx.beginPath();
+    ctx.moveTo(-22, 0); ctx.lineTo(-6, -62); ctx.lineTo(6, -62); ctx.lineTo(22, 0);
+    ctx.stroke();
+    ctx.fillStyle = '#fff8eb';
+    drawRoundRect(-20, -56, 40, 44, 5);
+    ctx.fill();
+    ctx.strokeStyle = '#dda15e';
+    ctx.lineWidth = 3;
+    ctx.stroke();
+    ctx.fillStyle = '#ef476f';
+    ctx.beginPath();
+    ctx.arc(-6, -34, 8, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.fillStyle = '#f4a261';
+    ctx.beginPath();
+    ctx.ellipse(8, -32, 8, 5, -0.4, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.restore();
+
+    // 9. Potted Round Topiary Tree Left
+    ctx.save();
+    ctx.translate(396, 548);
+    ctx.fillStyle = '#d47a55';
+    ctx.beginPath();
+    ctx.moveTo(-16, 0); ctx.lineTo(-21, -28); ctx.lineTo(21, -28); ctx.lineTo(16, 0);
+    ctx.closePath();
+    ctx.fill();
+    ctx.rotate(breeze * 0.04 + Math.sin(propsState.plantLeftSway * 16) * propsState.plantLeftSway * 0.16);
+    ctx.strokeStyle = '#7f5539';
+    ctx.lineWidth = 5;
+    ctx.beginPath();
+    ctx.moveTo(0, -28); ctx.lineTo(0, -58);
+    ctx.stroke();
+    ctx.fillStyle = '#52b788';
+    ctx.beginPath();
+    ctx.arc(0, -68, 23, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.fillStyle = '#74c69d';
+    ctx.beginPath();
+    ctx.arc(-6, -74, 10, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.restore();
+
+    // 10. Potted Blooming Planter Right
+    ctx.save();
+    ctx.translate(784, 548);
+    ctx.fillStyle = '#d47a55';
+    drawRoundRect(-22, -26, 44, 26, 5);
+    ctx.fill();
+    ctx.rotate(-breeze * 0.05 + Math.sin(propsState.plantRightSway * 16) * propsState.plantRightSway * 0.16);
+    ctx.fillStyle = '#40916c';
+    ctx.beginPath();
+    ctx.arc(-10, -34, 14, 0, Math.PI * 2);
+    ctx.arc(10, -34, 14, 0, Math.PI * 2);
+    ctx.arc(0, -42, 15, 0, Math.PI * 2);
+    ctx.fill();
+    [[-11, -44, '#ff5d8f'], [0, -52, '#ffd166'], [12, -43, '#ff85a1']].forEach(([fx, fy, fc]) => {
+      ctx.fillStyle = fc;
+      ctx.beginPath();
+      ctx.arc(fx, fy, 6.5, 0, Math.PI * 2);
+      ctx.fill();
+    });
+    ctx.restore();
+
+    // 11. Two-tier Gachapon Capsule Machine
+    ctx.save();
+    ctx.translate(862, 548);
+    ctx.fillStyle = '#ff595e';
+    drawRoundRect(-26, -104, 52, 104, 8);
+    ctx.fill();
+    [-82, -38].forEach((gy) => {
+      ctx.fillStyle = '#e0fbfc';
+      drawRoundRect(-21, gy - 18, 42, 26, 5);
+      ctx.fill();
+      ['#ffca3a', '#8ac926', '#1982c4', '#ff595e', '#6a4c93'].forEach((cc, ci) => {
+        ctx.fillStyle = cc;
+        ctx.beginPath();
+        ctx.arc(-13 + ci * 6.5, gy + (ci % 2) * 3 - 2, 4.5, 0, Math.PI * 2);
+        ctx.fill();
+      });
+    });
+    ctx.save();
+    ctx.translate(0, -52);
+    ctx.rotate(propsState.gachaSpin * Math.PI * 2);
+    ctx.fillStyle = '#ffffff';
+    ctx.beginPath();
+    ctx.arc(0, 0, 7, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.strokeStyle = '#adb5bd';
+    ctx.lineWidth = 2.5;
+    ctx.beginPath();
+    ctx.moveTo(-6, 0); ctx.lineTo(6, 0);
+    ctx.stroke();
+    ctx.restore();
+    ctx.restore();
+
+    // 12. Luminous Drink Vending Machine
+    ctx.save();
+    ctx.translate(968, 548);
+    const vp = 1 + Math.sin(propsState.vendingPulse * Math.PI) * 0.04;
+    ctx.scale(vp, 2 - vp);
+    ctx.fillStyle = '#3a86ff';
+    drawRoundRect(-38, -142, 76, 142, 9);
+    ctx.fill();
+    ctx.fillStyle = phase.nightFactor > 0.2 ? '#fff8d6' : '#edf6f9';
+    drawRoundRect(-30, -130, 60, 68, 5);
+    ctx.fill();
+    ['#ff9f1c', '#ef476f', '#06d6a0', '#8338ec'].forEach((dc, di) => {
+      ctx.fillStyle = dc;
+      drawRoundRect(-24 + di * 14, -118, 9, 20, 3);
+      ctx.fill();
+      drawRoundRect(-24 + di * 14, -88, 9, 20, 3);
+      ctx.fill();
+    });
+    ctx.fillStyle = '#1d3557';
+    drawRoundRect(-24, -32, 48, 18, 4);
+    ctx.fill();
+    ctx.restore();
+
+    // 13 & 14. Wooden Bench & Calico Cat
+    ctx.save();
+    ctx.translate(1072, 550);
+    ctx.fillStyle = '#9c6644';
+    ctx.fillRect(-38, -28, 76, 8);
+    ctx.fillRect(-36, -48, 72, 14);
+    ctx.fillStyle = '#582f0e';
+    ctx.fillRect(-32, -20, 7, 20);
+    ctx.fillRect(25, -20, 7, 20);
+
+    const purrHop = Math.sin(propsState.catPurr * Math.PI) * 8;
+    ctx.translate(2, -32 - purrHop);
+    ctx.strokeStyle = '#f4a261';
+    ctx.lineWidth = 4.5;
+    ctx.lineCap = 'round';
+    ctx.beginPath();
+    ctx.moveTo(14, 0);
+    ctx.quadraticCurveTo(26, -8 + Math.sin(worldTime * 4.5) * 7, 22, -16);
+    ctx.stroke();
+    ctx.fillStyle = '#fff8f0';
+    ctx.beginPath();
+    ctx.ellipse(0, -4, 15, 9, 0, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.fillStyle = '#f4a261';
+    ctx.beginPath();
+    ctx.arc(5, -6, 5, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.fillStyle = '#495057';
+    ctx.beginPath();
+    ctx.arc(-4, -7, 4, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.fillStyle = '#fff8f0';
+    ctx.beginPath();
+    ctx.arc(-13, -9, 8.5, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.fillStyle = '#f4a261';
+    ctx.beginPath();
+    ctx.moveTo(-19, -15); ctx.lineTo(-16, -22); ctx.lineTo(-12, -16);
+    ctx.moveTo(-11, -16); ctx.lineTo(-7, -22); ctx.lineTo(-5, -14);
+    ctx.fill();
+    ctx.strokeStyle = '#333';
+    ctx.lineWidth = 1.6;
+    ctx.beginPath();
+    ctx.arc(-15, -9, 2.5, 0.2, Math.PI - 0.2);
+    ctx.stroke();
+    ctx.restore();
+  }
+
+  function drawGroceryItem(it) {
+    ctx.save();
+    ctx.translate(it.x, it.y);
+    ctx.fillStyle = 'rgba(40,35,30,0.18)';
+    ctx.beginPath();
+    ctx.ellipse(0, 3, Math.max(6, 14 - it.z * 0.06), 5.5, 0, 0, Math.PI * 2);
+    ctx.fill();
+
+    ctx.translate(0, -it.z);
+    ctx.rotate(it.rot);
+    ctx.scale(1.15, 1.15);
+
+    switch (it.kind) {
+      case 'apple':
+        ctx.fillStyle = '#ef476f';
+        ctx.beginPath();
+        ctx.arc(0, -6, 9, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.fillStyle = '#52b788';
+        ctx.beginPath();
+        ctx.ellipse(3, -15, 4.5, 2.5, -0.5, 0, Math.PI * 2);
+        ctx.fill();
+        break;
+      case 'orange':
+        ctx.fillStyle = '#fb8500';
+        ctx.beginPath();
+        ctx.arc(0, -6, 8.5, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.fillStyle = '#8ac926';
+        ctx.beginPath();
+        ctx.arc(0, -14, 2.5, 0, Math.PI * 2);
+        ctx.fill();
+        break;
+      case 'baguette':
+        ctx.fillStyle = '#e09f3e';
+        ctx.beginPath();
+        ctx.ellipse(0, -5, 16, 6, -0.25, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.strokeStyle = '#fff3b0';
+        ctx.lineWidth = 1.6;
+        ctx.beginPath();
+        ctx.moveTo(-7, -7); ctx.lineTo(-4, -2);
+        ctx.moveTo(0, -8); ctx.lineTo(3, -3);
+        ctx.moveTo(7, -9); ctx.lineTo(9, -4);
+        ctx.stroke();
+        break;
+      case 'radish':
+        ctx.fillStyle = '#ffffff';
+        ctx.beginPath();
+        ctx.ellipse(-2, -5, 12, 5.5, 0.2, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.fillStyle = '#52b788';
+        ctx.beginPath();
+        ctx.ellipse(11, -8, 6, 3.5, -0.3, 0, Math.PI * 2);
+        ctx.fill();
+        break;
+      case 'pudding':
+        ctx.fillStyle = '#ffd166';
+        ctx.beginPath();
+        ctx.moveTo(-9, 0); ctx.lineTo(-6, -12); ctx.lineTo(6, -12); ctx.lineTo(9, 0);
+        ctx.closePath();
+        ctx.fill();
+        ctx.fillStyle = '#6f3b1e';
+        ctx.fillRect(-6, -12, 12, 3.5);
+        break;
+      case 'duck':
+        ctx.fillStyle = '#ffd60a';
+        ctx.beginPath();
+        ctx.ellipse(1, -5, 9, 6.5, 0, 0, Math.PI * 2);
+        ctx.arc(-5, -12, 5.5, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.fillStyle = '#fb8500';
+        ctx.beginPath();
+        ctx.ellipse(-10, -11, 3, 1.8, 0, 0, Math.PI * 2);
+        ctx.fill();
+        break;
+      case 'flower':
+        ctx.strokeStyle = '#52b788';
+        ctx.lineWidth = 2.5;
+        ctx.beginPath();
+        ctx.moveTo(-6, 0); ctx.lineTo(4, -10);
+        ctx.stroke();
+        ctx.fillStyle = '#ff5d8f';
+        for (let k = 0; k < 5; k++) {
+          const a = (k * Math.PI * 2) / 5;
+          ctx.beginPath();
+          ctx.arc(5 + Math.cos(a) * 4.5, -11 + Math.sin(a) * 4.5, 3.8, 0, Math.PI * 2);
+          ctx.fill();
+        }
+        ctx.fillStyle = '#ffd166';
+        ctx.beginPath();
+        ctx.arc(5, -11, 3, 0, Math.PI * 2);
+        ctx.fill();
+        break;
+      case 'gift':
+        ctx.fillStyle = '#9b5de5';
+        drawRoundRect(-8, -15, 16, 15, 3);
+        ctx.fill();
+        ctx.fillStyle = '#fee440';
+        ctx.fillRect(-2, -15, 4, 15);
+        ctx.fillRect(-8, -9, 16, 3.5);
+        break;
+      case 'milkBox':
+        ctx.fillStyle = '#ffffff';
+        ctx.fillRect(-6, -15, 12, 15);
+        ctx.fillStyle = '#4cc9f0';
+        ctx.fillRect(-6, -9, 12, 5);
+        break;
+    }
+    ctx.restore();
+  }
+
+  function drawCharacterHeadAndHat(type, tier, headTilt, hatPop, happy) {
+    ctx.save();
+    ctx.rotate(headTilt);
+
+    ctx.fillStyle = type.skin;
+    ctx.beginPath();
+    ctx.arc(0, 0, 17, 0, Math.PI * 2);
+    ctx.fill();
+
+    ctx.fillStyle = 'rgba(255, 120, 145, 0.52)';
+    ctx.beginPath();
+    ctx.arc(-10, 4, 4, 0, Math.PI * 2);
+    ctx.arc(10, 4, 4, 0, Math.PI * 2);
+    ctx.fill();
+
+    if (tier >= 2) {
+      ctx.fillStyle = '#ffffff';
+      ctx.beginPath();
+      ctx.arc(-6, -2, 4.6, 0, Math.PI * 2);
+      ctx.arc(6, -2, 4.6, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.fillStyle = '#2b2d42';
+      ctx.beginPath();
+      ctx.arc(-6, -2, 2.2, 0, Math.PI * 2);
+      ctx.arc(6, -2, 2.2, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.fillStyle = '#ff6b6b';
+      ctx.beginPath();
+      ctx.ellipse(0, 7, 4.2, 5.2, 0, 0, Math.PI * 2);
+      ctx.fill();
+    } else if (tier === 1) {
+      ctx.fillStyle = '#2b2d42';
+      ctx.beginPath();
+      ctx.arc(-6, -2, 2.6, 0, Math.PI * 2);
+      ctx.arc(6, -2, 2.6, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.strokeStyle = '#2b2d42';
+      ctx.lineWidth = 2;
+      ctx.beginPath();
+      ctx.arc(0, 6.5, 2.6, 0, Math.PI * 2);
+      ctx.stroke();
+    } else if (happy > 0.3) {
+      ctx.strokeStyle = '#2b2d42';
+      ctx.lineWidth = 2.4;
+      ctx.lineCap = 'round';
+      ctx.beginPath();
+      ctx.arc(-6, -1, 3.5, Math.PI, 0);
+      ctx.moveTo(2.5, -1);
+      ctx.arc(6, -1, 3.5, Math.PI, 0);
+      ctx.stroke();
+      ctx.fillStyle = '#ff6b6b';
+      ctx.beginPath();
+      ctx.arc(0, 5, 5, 0, Math.PI);
+      ctx.fill();
+    } else {
+      ctx.fillStyle = '#2b2d42';
+      ctx.beginPath();
+      ctx.arc(-6, -2, 2.3, 0, Math.PI * 2);
+      ctx.arc(6, -2, 2.3, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.strokeStyle = '#2b2d42';
+      ctx.lineWidth = 2;
+      ctx.beginPath();
+      ctx.arc(0, 4.5, 4, 0.2, Math.PI - 0.2);
+      ctx.stroke();
+    }
+
+    if (type.glasses) {
+      ctx.strokeStyle = '#6d6875';
+      ctx.lineWidth = 1.8;
+      ctx.beginPath();
+      ctx.arc(-6, -2, 5, 0, Math.PI * 2);
+      ctx.moveTo(-1, -2); ctx.lineTo(1, -2);
+      ctx.arc(6, -2, 5, 0, Math.PI * 2);
+      ctx.stroke();
+    }
+
+    if (type.mustache) {
+      ctx.fillStyle = '#f8f9fa';
+      ctx.beginPath();
+      ctx.ellipse(-5, 4, 6, 3, -0.25, 0, Math.PI * 2);
+      ctx.ellipse(5, 4, 6, 3, 0.25, 0, Math.PI * 2);
+      ctx.fill();
+    }
+
+    const popY = -hatPop * 16;
+    ctx.save();
+    ctx.translate(0, popY);
+    switch (type.hat) {
+      case 'bun':
+        ctx.fillStyle = type.hair;
+        ctx.beginPath();
+        ctx.arc(0, -6, 17, Math.PI, 0);
+        ctx.arc(0, -21, 8.5, 0, Math.PI * 2);
+        ctx.fill();
+        break;
+      case 'tulip':
+        ctx.fillStyle = '#ffd166';
+        ctx.beginPath();
+        ctx.arc(0, -6, 17, Math.PI, 0);
+        ctx.ellipse(0, -7, 22, 5, 0, 0, Math.PI * 2);
+        ctx.fill();
+        break;
+      case 'cap':
+        ctx.fillStyle = '#4cc9f0';
+        ctx.beginPath();
+        ctx.arc(0, -6, 17, Math.PI, 0);
+        ctx.fill();
+        ctx.fillStyle = '#2b59c3';
+        ctx.fillRect(-4, -10, 24, 5);
+        break;
+      case 'chef':
+        ctx.fillStyle = '#ffffff';
+        ctx.fillRect(-13, -19, 26, 11);
+        ctx.beginPath();
+        ctx.arc(-8, -24, 9, 0, Math.PI * 2);
+        ctx.arc(0, -27, 10, 0, Math.PI * 2);
+        ctx.arc(8, -24, 9, 0, Math.PI * 2);
+        ctx.fill();
+        break;
+      case 'sunhat':
+        ctx.fillStyle = '#f4e285';
+        ctx.beginPath();
+        ctx.ellipse(0, -9, 26, 6, 0, 0, Math.PI * 2);
+        ctx.arc(0, -10, 15, Math.PI, 0);
+        ctx.fill();
+        ctx.fillStyle = '#ff5d8f';
+        ctx.fillRect(-14, -13, 28, 4);
+        break;
+      case 'bowler':
+        ctx.fillStyle = '#354f52';
+        ctx.fillRect(-21, -11, 42, 4);
+        ctx.beginPath();
+        ctx.arc(0, -11, 14, Math.PI, 0);
+        ctx.fill();
+        break;
+      case 'backCap':
+        ctx.fillStyle = '#ef476f';
+        ctx.beginPath();
+        ctx.arc(0, -6, 16.5, Math.PI, 0);
+        ctx.fill();
+        ctx.fillRect(-23, -10, 14, 4.5);
+        break;
+      case 'bearHood':
+        ctx.fillStyle = '#a9714b';
+        ctx.beginPath();
+        ctx.arc(-13, -15, 7, 0, Math.PI * 2);
+        ctx.arc(13, -15, 7, 0, Math.PI * 2);
+        ctx.arc(0, -5, 18, Math.PI * 0.9, Math.PI * 2.1);
+        ctx.fill();
+        ctx.fillStyle = '#f3d5b5';
+        ctx.beginPath();
+        ctx.arc(-13, -15, 3.5, 0, Math.PI * 2);
+        ctx.arc(13, -15, 3.5, 0, Math.PI * 2);
+        ctx.fill();
+        break;
+    }
+    ctx.restore();
+    ctx.restore();
+  }
+
+  function drawShoppingBag(bagKind) {
+    switch (bagKind) {
+      case 'basket':
+        ctx.strokeStyle = '#9c6644';
+        ctx.lineWidth = 3;
+        ctx.beginPath();
+        ctx.arc(0, -2, 11, Math.PI, 0);
+        ctx.stroke();
+        ctx.fillStyle = '#ddb892';
+        drawRoundRect(-13, -2, 26, 18, 5);
+        ctx.fill();
+        ctx.fillStyle = '#ef476f';
+        ctx.beginPath();
+        ctx.arc(-5, -3, 5, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.fillStyle = '#52b788';
+        ctx.fillRect(3, -9, 5, 8);
+        break;
+      case 'starBag':
+        ctx.fillStyle = '#ffd166';
+        drawRoundRect(-11, -1, 22, 20, 4);
+        ctx.fill();
+        ctx.fillStyle = '#ff5d8f';
+        drawStarShape(0, 9, 6, 3);
+        ctx.fill();
+        break;
+      case 'parcels':
+        ctx.fillStyle = '#d4a373';
+        drawRoundRect(-14, -6, 28, 16, 2);
+        ctx.fill();
+        ctx.fillStyle = '#e9c46a';
+        drawRoundRect(-11, -19, 22, 13, 2);
+        ctx.fill();
+        ctx.fillStyle = '#ffffff';
+        ctx.fillRect(-3, -19, 6, 29);
+        break;
+      case 'bakeryBag':
+        ctx.fillStyle = '#e6ccb2';
+        drawRoundRect(-11, -2, 22, 20, 3);
+        ctx.fill();
+        ctx.fillStyle = '#e09f3e';
+        ctx.beginPath();
+        ctx.ellipse(-4, -9, 4, 10, -0.2, 0, Math.PI * 2);
+        ctx.ellipse(5, -8, 4, 9, 0.2, 0, Math.PI * 2);
+        ctx.fill();
+        break;
+      case 'flowerTote':
+        ctx.fillStyle = '#fff0f3';
+        drawRoundRect(-12, -1, 24, 19, 4);
+        ctx.fill();
+        ctx.fillStyle = '#ff5d8f';
+        ctx.beginPath();
+        ctx.arc(-4, -5, 5, 0, Math.PI * 2);
+        ctx.arc(5, -4, 5, 0, Math.PI * 2);
+        ctx.fill();
+        break;
+      case 'giftBag':
+        ctx.fillStyle = '#9b5de5';
+        drawRoundRect(-12, -1, 24, 20, 3);
+        ctx.fill();
+        ctx.fillStyle = '#fee440';
+        ctx.fillRect(-2, -1, 4, 20);
+        break;
+      case 'meshFruit':
+        ctx.fillStyle = 'rgba(255,255,255,0.65)';
+        ctx.beginPath();
+        ctx.arc(0, 9, 12, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.fillStyle = '#fb8500';
+        [[-4, 7], [4, 7], [0, 13]].forEach(([ox, oy]) => {
+          ctx.beginPath();
+          ctx.arc(ox, oy, 4.5, 0, Math.PI * 2);
+          ctx.fill();
+        });
+        break;
+      case 'mintTote':
+        ctx.fillStyle = '#72efdd';
+        drawRoundRect(-12, -1, 24, 19, 4);
+        ctx.fill();
+        ctx.fillStyle = '#ffffff';
+        ctx.fillRect(-5, -7, 10, 7);
+        break;
+    }
+  }
+
+  function drawPerson(p) {
+    const t = p.type;
+    const totalScale = t.scale * PERSON_GLOBAL_SCALE;
+    const isDragged = p.state === 'dragged';
+    const isGrabbable = p.state !== 'enteringStore';
+    const lift = (isDragged ? 14 : 0) + p.jumpZ;
+
+    ctx.save();
+    ctx.globalAlpha = p.alpha;
+    ctx.translate(p.x, p.y);
+
+    // ==================== ALWAYS-VISIBLE LUMINOUS GRABBABLE RING (掴めることが分かる光る輪) ====================
+    if (isGrabbable) {
+      const pulse = 0.5 + 0.5 * Math.sin(p.haloPhase);
+      const ringRx = (isDragged ? 40 : (33 + pulse * 4.5)) * t.scale;
+      const ringRy = ringRx * 0.44;
+      const ringColor = isDragged
+        ? '255, 245, 160'
+        : (p.zone === 'center' ? '114, 255, 220' : (p.zone === 'edge' ? '255, 165, 60' : '255, 225, 110'));
+
+      // Soft outer radiant halo
+      const rg = ctx.createRadialGradient(0, 4, ringRx * 0.25, 0, 4, ringRx * 1.35);
+      rg.addColorStop(0, `rgba(${ringColor}, ${isDragged ? 0.45 : 0.22})`);
+      rg.addColorStop(0.7, `rgba(${ringColor}, ${isDragged ? 0.55 : 0.36 + pulse * 0.16})`);
+      rg.addColorStop(1, `rgba(${ringColor}, 0)`);
+      ctx.fillStyle = rg;
+      ctx.beginPath();
+      ctx.ellipse(0, 4, ringRx * 1.35, ringRy * 1.35, 0, 0, Math.PI * 2);
+      ctx.fill();
+
+      // Crisp bright glowing ring border
+      ctx.strokeStyle = isDragged ? '#ffffff' : `rgba(${ringColor}, ${0.78 + pulse * 0.22})`;
+      ctx.lineWidth = isDragged ? 4.2 : 3.2;
+      ctx.beginPath();
+      ctx.ellipse(0, 4, ringRx, ringRy, 0, 0, Math.PI * 2);
+      ctx.stroke();
+
+      // Two orbiting sparkle beads on the ring so it feels alive and inviting to touch!
+      for (let b = 0; b < 2; b++) {
+        const ba = p.haloPhase * 0.9 + b * Math.PI;
+        const bx = Math.cos(ba) * ringRx;
+        const by = 4 + Math.sin(ba) * ringRy;
+        ctx.fillStyle = '#fffbe6';
+        ctx.beginPath();
+        ctx.arc(bx, by, isDragged ? 4.2 : 3.2, 0, Math.PI * 2);
+        ctx.fill();
+      }
+    }
+
+    // Ground shadow
+    const shScale = clamp(1 - lift * 0.0035, 0.5, 1.05);
+    ctx.fillStyle = 'rgba(35, 30, 40, 0.22)';
+    ctx.beginPath();
+    ctx.ellipse(0, 4, 21 * totalScale * shScale, 8 * totalScale * shScale, 0, 0, Math.PI * 2);
+    ctx.fill();
+
+    ctx.translate(0, -lift);
+    ctx.scale(totalScale, totalScale);
+
+    const leanDir = Math.sign(DOOR_CX - p.x) || 1;
+    ctx.rotate(p.curiousLean * leanDir * 0.10);
+
+    if (t.balloon) {
+      const bx = -p.dir * 22 + Math.sin(worldTime * 3 + p.uid) * 5;
+      const by = -98 + Math.cos(worldTime * 2.5) * 4;
+      ctx.strokeStyle = '#ffffff';
+      ctx.lineWidth = 1.6;
+      ctx.beginPath();
+      ctx.moveTo(-p.dir * 12, -38);
+      ctx.lineTo(bx, by + 13);
+      ctx.stroke();
+      ctx.fillStyle = t.balloon;
+      ctx.beginPath();
+      ctx.ellipse(bx, by, 12, 14, 0, 0, Math.PI * 2);
+      ctx.fill();
+    }
+
+    const legSwing = isDragged
+      ? Math.sin(worldTime * 16) * 7
+      : Math.sin(p.walkPhase) * 8;
+    ctx.strokeStyle = '#3d405b';
+    ctx.lineWidth = 6.5;
+    ctx.lineCap = 'round';
+    ctx.beginPath();
+    ctx.moveTo(-7, -18);
+    ctx.lineTo(-7 - legSwing * 0.6, 0);
+    ctx.moveTo(7, -18);
+    ctx.lineTo(7 + legSwing * 0.6, 0);
+    ctx.stroke();
+
+    ctx.fillStyle = t.coat;
+    drawRoundRect(-17, -52, 34, 36, 12);
+    ctx.fill();
+    ctx.fillStyle = t.trim;
+    ctx.fillRect(-5, -52, 10, 36);
+
+    const armWave = p.reactionTier >= 2 ? Math.sin(worldTime * 28) * 14 : 0;
+    ctx.strokeStyle = t.coat;
+    ctx.lineWidth = 7;
+    ctx.beginPath();
+    ctx.moveTo(-15, -44);
+    ctx.lineTo(-23, -28 - armWave);
+    ctx.moveTo(15, -44);
+    ctx.lineTo(23, -28 - armWave);
+    ctx.stroke();
+
+    ctx.save();
+    ctx.translate(p.dir * 20, -27 - armWave * 0.5);
+    drawShoppingBag(t.bagKind);
+    ctx.restore();
+
+    ctx.save();
+    ctx.translate(0, -68);
+    drawCharacterHeadAndHat(t, p.reactionTier, p.headTilt, p.hatPop, p.happyEnter);
+    ctx.restore();
+
+    if (p.reactionTimer > 0) {
+      ctx.save();
+      ctx.translate(0, -108 - p.hatPop * 10);
+      if (p.reactionTier === 1) {
+        ctx.rotate(worldTime * 6);
+        ctx.strokeStyle = '#4cc9f0';
+        ctx.lineWidth = 3;
+        ctx.beginPath();
+        for (let a = 0; a < Math.PI * 3.2; a += 0.25) {
+          const rad = 2 + a * 1.4;
+          const sx = Math.cos(a) * rad;
+          const sy = Math.sin(a) * rad;
+          if (a === 0) ctx.moveTo(sx, sy);
+          else ctx.lineTo(sx, sy);
+        }
+        ctx.stroke();
+      } else {
+        ctx.fillStyle = p.reactionTier >= 3 ? '#ff5d8f' : '#ffd166';
+        drawStarShape(0, 0, 12, 5.5, 6, worldTime * 4);
+        ctx.fill();
+      }
+      ctx.restore();
+    }
+
+    ctx.restore();
+  }
+
+  function drawPolishingClerk() {
+    if (clerk.state === 'inside') return;
+
+    ctx.save();
+    ctx.translate(clerk.x, clerk.y);
+
+    // Tall wooden step-ladder under the sensor so wiping action is super clear visually!
+    if (clerk.stoolAlpha > 0.02) {
+      ctx.save();
+      ctx.globalAlpha = clerk.stoolAlpha;
+      ctx.strokeStyle = '#9c6644';
+      ctx.lineWidth = 6;
+      ctx.lineCap = 'round';
+      ctx.beginPath();
+      ctx.moveTo(-30, 0); ctx.lineTo(-18, -74);
+      ctx.moveTo(30, 0); ctx.lineTo(18, -74);
+      ctx.stroke();
+      ctx.fillStyle = '#d4a373';
+      drawRoundRect(-24, -26, 48, 8, 3);
+      ctx.fill();
+      drawRoundRect(-22, -52, 44, 8, 3);
+      ctx.fill();
+      drawRoundRect(-24, -78, 48, 10, 4);
+      ctx.fill();
+      ctx.restore();
+    }
+
+    const onLadderLift = (clerk.state === 'wipe' || clerk.state === 'celebrate') ? 78 : (clerk.stoolAlpha * 78);
+    ctx.translate(0, -onLadderLift);
+    ctx.scale(1.26, 1.26);
+
+    ctx.strokeStyle = '#264653';
+    ctx.lineWidth = 6.5;
+    ctx.lineCap = 'round';
+    ctx.beginPath();
+    ctx.moveTo(-7, -18); ctx.lineTo(-7, 0);
+    ctx.moveTo(7, -18); ctx.lineTo(7, 0);
+    ctx.stroke();
+
+    ctx.fillStyle = '#ffffff';
+    drawRoundRect(-16, -54, 32, 36, 10);
+    ctx.fill();
+    ctx.fillStyle = '#2a9d8f';
+    drawRoundRect(-14, -48, 28, 30, 6);
+    ctx.fill();
+
+    // Reaching pole + big foamy sponge wiping right across the sensor lens at y=232!
+    if (clerk.state === 'wipe') {
+      const clothX = Math.sin(clerk.timer * 15) * 34;
+      const sensorRelY = (232 - (clerk.y - onLadderLift)) / 1.26;
+      ctx.strokeStyle = '#e9c46a';
+      ctx.lineWidth = 6;
+      ctx.beginPath();
+      ctx.moveTo(12, -46);
+      ctx.lineTo(clothX, sensorRelY + 6);
+      ctx.stroke();
+
+      // Big bright yellow sponge + white foam bubbles on sensor!
+      ctx.fillStyle = '#ffd166';
+      drawRoundRect(clothX - 20, sensorRelY - 10, 40, 22, 8);
+      ctx.fill();
+      ctx.strokeStyle = '#f4a261';
+      ctx.lineWidth = 2.5;
+      ctx.stroke();
+      ctx.fillStyle = '#ffffff';
+      [[-14, -8], [0, -12], [14, -7], [-8, 10], [10, 9]].forEach(([bx, by]) => {
+        ctx.beginPath();
+        ctx.arc(clothX + bx, sensorRelY + by, 5.5, 0, Math.PI * 2);
+        ctx.fill();
+      });
+    } else if (clerk.state === 'celebrate') {
+      // Both arms raised joyfully in a "Fan Expanded!" pose!
+      ctx.strokeStyle = '#2a9d8f';
+      ctx.lineWidth = 7;
+      ctx.beginPath();
+      ctx.moveTo(-14, -46); ctx.lineTo(-28, -76);
+      ctx.moveTo(14, -46); ctx.lineTo(28, -76);
+      ctx.stroke();
+      ctx.fillStyle = '#ffd166';
+      drawStarShape(-30, -82, 9, 4);
+      ctx.fill();
+      drawStarShape(30, -82, 9, 4);
+      ctx.fill();
+    }
+
+    ctx.fillStyle = '#ffe0c8';
+    ctx.beginPath();
+    ctx.arc(0, -68, 16, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.fillStyle = '#2a9d8f';
+    ctx.beginPath();
+    ctx.arc(0, -73, 16, Math.PI, 0);
+    ctx.fill();
+    ctx.strokeStyle = '#2b2d42';
+    ctx.lineWidth = 2.2;
+    ctx.beginPath();
+    ctx.arc(-5, -69, 3, Math.PI, 0);
+    ctx.moveTo(2, -69);
+    ctx.arc(5, -69, 3, Math.PI, 0);
+    ctx.stroke();
+    ctx.fillStyle = '#ff6b6b';
+    ctx.beginPath();
+    ctx.arc(0, -63, 4.5, 0, Math.PI);
+    ctx.fill();
+
+    ctx.restore();
+  }
+
+  function drawButterfly(b) {
+    ctx.save();
+    ctx.translate(b.x, b.y);
+    const wing = 0.35 + 0.65 * Math.abs(Math.sin(b.phase));
+    ctx.fillStyle = b.color;
+    ctx.beginPath();
+    ctx.ellipse(-5 * wing, -3, 7 * wing, 5, -0.3, 0, Math.PI * 2);
+    ctx.ellipse(5 * wing, -3, 7 * wing, 5, 0.3, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.restore();
+  }
+
+  function drawTopCollectionRibbons() {
+    // 1. SLIM LEFT RIBBON: Door-Open Stars Band (x: 18..472, y: 10..44, height 34px, strictly clipped!)
+    ctx.save();
+    ctx.fillStyle = 'rgba(255, 250, 238, 0.88)';
+    ctx.strokeStyle = 'rgba(255, 200, 87, 0.92)';
+    ctx.lineWidth = 2.5;
+    drawRoundRect(LEFT_RIBBON.x, LEFT_RIBBON.y, LEFT_RIBBON.w, LEFT_RIBBON.h, LEFT_RIBBON.r);
+    ctx.fill();
+    ctx.stroke();
+
+    // Clip strictly inside Left Ribbon pill so stars never overflow!
+    drawRoundRect(LEFT_RIBBON.x + 2, LEFT_RIBBON.y + 2, LEFT_RIBBON.w - 4, LEFT_RIBBON.h - 4, LEFT_RIBBON.r - 2);
+    ctx.clip();
+
+    // Compact Automatic Door Icon on left end
+    const lcy = LEFT_RIBBON.y + LEFT_RIBBON.h * 0.5;
+    ctx.fillStyle = '#4cc9f0';
+    drawRoundRect(LEFT_RIBBON.x + 12, lcy - 10, 20, 20, 3);
+    ctx.fill();
+    ctx.strokeStyle = '#556270';
+    ctx.lineWidth = 2;
+    ctx.strokeRect(LEFT_RIBBON.x + 12, lcy - 10, 20, 20);
+    ctx.fillStyle = '#ffffff';
+    ctx.fillRect(LEFT_RIBBON.x + 20, lcy - 9, 4, 18);
+
+    // Single neat row of up to 16 stars sized cleanly inside 34px height
+    const maxShownStars = Math.min(collectedStars.length, 16);
+    const startStarIdx = Math.max(0, collectedStars.length - maxShownStars);
+    for (let i = 0; i < maxShownStars; i++) {
+      const st = collectedStars[startStarIdx + i];
+      const sx = LEFT_RIBBON.x + 52 + i * 24.5;
+      const sScale = 1 + st.pop * 0.28;
+      ctx.save();
+      ctx.translate(sx, lcy);
+      ctx.scale(sScale, sScale);
+      ctx.fillStyle = st.isBig ? '#ff5d8f' : '#ffb703';
+      drawStarShape(0, 0, st.isBig ? 10.5 : 8.5, st.isBig ? 5 : 4);
+      ctx.fill();
+      ctx.strokeStyle = '#fff3b0';
+      ctx.lineWidth = 1.2;
+      ctx.stroke();
+      ctx.restore();
+    }
+    ctx.restore();
+
+    // 2. SLIM RIGHT RIBBON: Surprised Faces Band (x: 488..992, y: 10..44, height 34px, strictly clipped & clear of Sun!)
+    ctx.save();
+    ctx.fillStyle = 'rgba(255, 244, 248, 0.88)';
+    ctx.strokeStyle = 'rgba(255, 133, 161, 0.92)';
+    ctx.lineWidth = 2.5;
+    drawRoundRect(RIGHT_RIBBON.x, RIGHT_RIBBON.y, RIGHT_RIBBON.w, RIGHT_RIBBON.h, RIGHT_RIBBON.r);
+    ctx.fill();
+    ctx.stroke();
+
+    // Clip strictly inside Right Ribbon pill so hats/faces NEVER overflow outside the band!
+    drawRoundRect(RIGHT_RIBBON.x + 2, RIGHT_RIBBON.y + 2, RIGHT_RIBBON.w - 4, RIGHT_RIBBON.h - 4, RIGHT_RIBBON.r - 2);
+    ctx.clip();
+
+    const rcy = RIGHT_RIBBON.y + RIGHT_RIBBON.h * 0.5;
+
+    // Mini Sensor + 2-dot Clerk Polish Gauge on left end of Face Ribbon
+    ctx.fillStyle = '#2b2d42';
+    drawRoundRect(RIGHT_RIBBON.x + 12, rcy - 11, 28, 11, 5);
+    ctx.fill();
+    ctx.fillStyle = clerk.state !== 'inside' ? '#ffd166' : '#72efdd';
+    ctx.beginPath();
+    ctx.ellipse(RIGHT_RIBBON.x + 26, rcy - 5.5, 8, 3, 0, 0, Math.PI * 2);
+    ctx.fill();
+
+    const polishMod = clerk.state !== 'inside' ? FACES_PER_POLISH : (collectedFaces.length % FACES_PER_POLISH);
+    for (let d = 0; d < FACES_PER_POLISH; d++) {
+      ctx.fillStyle = d < polishMod ? '#2a9d8f' : 'rgba(42,157,143,0.24)';
+      ctx.beginPath();
+      ctx.arc(RIGHT_RIBBON.x + 19 + d * 13, rcy + 7, 4, 0, Math.PI * 2);
+      ctx.fill();
+    }
+
+    // Single neat row of up to 15 Surprised Face Badges scaled (0.42x) to fit completely inside 34px height!
+    const maxShownFaces = Math.min(collectedFaces.length, 15);
+    const startFaceIdx = Math.max(0, collectedFaces.length - maxShownFaces);
+    for (let i = 0; i < maxShownFaces; i++) {
+      const fb = collectedFaces[startFaceIdx + i];
+      const fx = RIGHT_RIBBON.x + 64 + i * 28.5;
+      const fScale = 0.42 + fb.pop * 0.10;
+
+      ctx.save();
+      ctx.translate(fx, rcy);
+      // Circular medal backing (radius 12.5px -> diameter 25px inside 34px ribbon!)
+      ctx.fillStyle = fb.tier >= 3 ? '#ffccd5' : (fb.tier === 2 ? '#fff3b0' : '#caf0f8');
+      ctx.beginPath();
+      ctx.arc(0, 0, 12.5, 0, Math.PI * 2);
+      ctx.fill();
+
+      // Clip portrait neatly inside its 12.5px circular medal so tall chef/sunhats never poke out!
+      ctx.beginPath();
+      ctx.arc(0, 0, 12.5, 0, Math.PI * 2);
+      ctx.clip();
+
+      ctx.translate(0, 2.5);
+      ctx.scale(fScale, fScale);
+      drawCharacterHeadAndHat(
+        fb.charType,
+        fb.tier,
+        fb.tier === 1 ? 0.26 : 0,
+        0,
+        0
+      );
+      ctx.restore();
+    }
+    ctx.restore();
+
+    // Flying reward animations arcing up toward their respective ribbons
+    for (const r of flyingRewards) {
+      const ease = 1 - Math.pow(1 - clamp(r.t, 0, 1), 3);
+      const cx = lerp(r.x, r.tx, ease);
+      const cy = lerp(r.y, r.ty, ease) - Math.sin(ease * Math.PI) * 85;
+      ctx.save();
+      ctx.translate(cx, cy);
+      if (r.kind === 'star') {
+        const sc = lerp(1.0, 0.65, ease);
+        ctx.scale(sc, sc);
+        ctx.fillStyle = r.isBig ? '#ff5d8f' : '#ffb703';
+        drawStarShape(0, 0, 15, 7, 5, ease * Math.PI * 2);
+        ctx.fill();
+      } else {
+        const sc = lerp(0.82, 0.44, ease);
+        ctx.scale(sc, sc);
+        drawCharacterHeadAndHat(r.charType, r.tier, r.tier === 1 ? 0.28 : 0, 0, 0);
+      }
+      ctx.restore();
+    }
+  }
+
+  function drawParticles() {
+    for (const sb of soapBubbles) {
+      ctx.save();
+      ctx.globalAlpha = clamp(sb.life / sb.maxLife, 0, 1) * 0.85;
+      ctx.fillStyle = 'rgba(215, 250, 255, 0.65)';
+      ctx.strokeStyle = '#ffffff';
+      ctx.lineWidth = 1.8;
+      ctx.beginPath();
+      ctx.arc(sb.x, sb.y, sb.r, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.stroke();
+      ctx.restore();
+    }
+    for (const sp of sparkles) {
+      ctx.save();
+      ctx.globalAlpha = clamp(sp.life / sp.maxLife, 0, 1);
+      ctx.fillStyle = sp.color;
+      drawStarShape(sp.x, sp.y, sp.size, sp.size * 0.45, 4, sp.life * 6);
+      ctx.fill();
+      ctx.restore();
+    }
+  }
+
+  // ==================== MAIN RENDER LOOP ====================
+  function render() {
+    ctx.save();
+    ctx.setTransform(1, 0, 0, 1, 0, 0);
+    ctx.fillStyle = '#1b1d2e';
+    ctx.fillRect(0, 0, canvas.width, canvas.height);
+
+    ctx.translate(viewOffsetX * dpr, viewOffsetY * dpr);
+    ctx.scale(viewScale * dpr, viewScale * dpr);
+
+    ctx.beginPath();
+    ctx.rect(0, 0, W, H);
+    ctx.clip();
+
+    const phase = getCurrentPhaseInfo();
+
+    drawSkyAndGround(phase);
+    drawStoreBuildingAndInterior(phase);
+    drawSensorFan(phase);
+    drawOutdoorProps(phase);
+
+    for (const b of butterflies) drawButterfly(b);
+
+    const renderables = [];
+    for (const it of droppedItems) {
+      renderables.push({ y: it.y - 2, draw: () => drawGroceryItem(it) });
+    }
+    if (clerk.state !== 'inside') {
+      renderables.push({ y: clerk.y, draw: drawPolishingClerk });
+    }
+    for (const p of people) {
+      renderables.push({ y: p.y, draw: () => drawPerson(p) });
+    }
+    renderables.sort((a, b) => a.y - b.y);
+    for (const r of renderables) r.draw();
+
+    drawParticles();
+    drawTopCollectionRibbons();
+
+    ctx.restore();
+  }
+
+  let lastTime = performance.now();
+  function frame(now) {
+    const dt = Math.max(0, Math.min(0.05, (now - lastTime) / 1000));
+    lastTime = now;
+    update(dt);
+    render();
+    requestAnimationFrame(frame);
+  }
+  requestAnimationFrame(frame);
+})();
+</script>
+</body>
+</html>
