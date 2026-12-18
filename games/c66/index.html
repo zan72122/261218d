@@ -1,0 +1,3425 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no, viewport-fit=cover">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+<title>おこられ布団の番人</title>
+<style>
+  * {
+    box-sizing: border-box;
+    margin: 0;
+    padding: 0;
+    -webkit-user-select: none;
+    user-select: none;
+    -webkit-touch-callout: none;
+  }
+  html, body {
+    width: 100%;
+    height: 100%;
+    overflow: hidden;
+    background: #1c132b;
+    touch-action: none;
+  }
+  canvas {
+    display: block;
+    width: 100vw;
+    height: 100vh;
+    touch-action: none;
+  }
+</style>
+</head>
+<body>
+<canvas id="game"></canvas>
+<script>
+(() => {
+  'use strict';
+
+  const canvas = document.getElementById('game');
+  const ctx = canvas.getContext('2d');
+
+  // 仮想ステージ座標（iPadの4:3〜16:10どの比率でも外周背景を自然拡張）
+  const STAGE_W = 1280;
+  const STAGE_H = 840;
+  let viewScale = 1;
+  let viewOffsetX = 0;
+  let viewOffsetY = 0;
+  let dpr = 1;
+
+  function resize() {
+    dpr = Math.min(window.devicePixelRatio || 1, 2);
+    const vw = window.innerWidth;
+    const vh = window.innerHeight;
+    canvas.width = Math.floor(vw * dpr);
+    canvas.height = Math.floor(vh * dpr);
+    viewScale = Math.min(vw / STAGE_W, vh / STAGE_H);
+    viewOffsetX = (vw - STAGE_W * viewScale) * 0.5;
+    viewOffsetY = (vh - STAGE_H * viewScale) * 0.5;
+  }
+  window.addEventListener('resize', resize);
+  window.addEventListener('orientationchange', () => setTimeout(resize, 100));
+  resize();
+
+  // 画面中央の約半分を占める巨大布団エリア
+  const FUTON = {
+    x: 260,
+    y: 268,
+    w: 760,
+    h: 456,
+    cx: 640,
+    cy: 496
+  };
+
+  function isInsideFuton(x, y) {
+    const padX = 22;
+    const padY = 20;
+    return (
+      x >= FUTON.x + padX &&
+      x <= FUTON.x + FUTON.w - padX &&
+      y >= FUTON.y + padY &&
+      y <= FUTON.y + FUTON.h - padY
+    );
+  }
+
+  // ==================== Web Audio 効果音シンセサイザー ====================
+  const Sound = {
+    ctx: null,
+    lastNoiseSound: 0,
+
+    unlock() {
+      if (!this.ctx) {
+        const AC = window.AudioContext || window.webkitAudioContext;
+        if (AC) this.ctx = new AC();
+      }
+      if (this.ctx && this.ctx.state === 'suspended') {
+        this.ctx.resume();
+      }
+    },
+
+    tone(freq, type, dur, gainVal, slideTo = null, delay = 0) {
+      if (!this.ctx || this.ctx.state !== 'running') return;
+      const t = this.ctx.currentTime + delay;
+      const osc = this.ctx.createOscillator();
+      const gain = this.ctx.createGain();
+      osc.type = type;
+      osc.frequency.setValueAtTime(freq, t);
+      if (slideTo !== null) {
+        osc.frequency.exponentialRampToValueAtTime(Math.max(20, slideTo), t + dur);
+      }
+      gain.gain.setValueAtTime(0.0001, t);
+      gain.gain.linearRampToValueAtTime(gainVal, t + Math.min(0.025, dur * 0.25));
+      gain.gain.exponentialRampToValueAtTime(0.0001, t + dur);
+      osc.connect(gain);
+      gain.connect(this.ctx.destination);
+      osc.start(t);
+      osc.stop(t + dur + 0.02);
+    },
+
+    playPickup() {
+      this.tone(440, 'sine', 0.11, 0.11, 680);
+    },
+
+    playThrow() {
+      this.tone(540, 'triangle', 0.18, 0.1, 220);
+    },
+
+    playFloorLand() {
+      this.tone(210, 'sine', 0.14, 0.11, 105);
+      this.tone(720, 'sine', 0.12, 0.06, 920, 0.05);
+    },
+
+    playTuckInChain() {
+      // ぬいぐるみを戻したときの心地よいハープ風アルペジオ
+      const notes = [392.0, 493.88, 587.33, 783.99];
+      notes.forEach((n, i) => this.tone(n, 'sine', 0.28, 0.09, n * 1.02, i * 0.07));
+    },
+
+    playChain() {
+      this.tone(587, 'triangle', 0.1, 0.1, 880);
+      this.tone(880, 'triangle', 0.14, 0.1, 1174, 0.08);
+    },
+
+    playStar() {
+      const notes = [523.25, 659.25, 783.99, 1046.5];
+      notes.forEach((n, i) => this.tone(n, 'sine', 0.3, 0.1, n * 1.01, i * 0.06));
+    },
+
+    playStageChime() {
+      this.tone(659.25, 'sine', 0.35, 0.05, 662, 0);
+      this.tone(987.77, 'sine', 0.45, 0.05, 990, 0.12);
+    },
+
+    playSnore(level) {
+      if (!this.ctx || this.ctx.state !== 'running') return;
+      const v = Math.min(0.085, 0.032 + level * 0.04);
+      this.tone(96, 'sine', 0.65, v, 72);
+      this.tone(144, 'triangle', 0.55, v * 0.42, 118, 0.08);
+    },
+
+    playGrumble() {
+      this.tone(155, 'sawtooth', 0.25, 0.075, 105);
+      this.tone(138, 'sawtooth', 0.28, 0.075, 88, 0.18);
+    },
+
+    playToySound(type) {
+      if (!this.ctx || this.ctx.state !== 'running') return;
+      const nowMs = performance.now();
+      if (nowMs - this.lastNoiseSound < 140) return;
+      this.lastNoiseSound = nowMs;
+
+      switch (type) {
+        case 'alarm':
+          this.tone(1280, 'triangle', 0.06, 0.08, 1350);
+          this.tone(1520, 'triangle', 0.06, 0.08, 1450, 0.07);
+          break;
+        case 'drum':
+          this.tone(165, 'sine', 0.14, 0.14, 62);
+          this.tone(210, 'triangle', 0.09, 0.09, 78, 0.12);
+          break;
+        case 'trumpet':
+          this.tone(440, 'sawtooth', 0.11, 0.06, 554);
+          this.tone(554, 'sawtooth', 0.16, 0.065, 659, 0.1);
+          break;
+        case 'cymbal_monkey':
+          this.tone(1900, 'square', 0.07, 0.04, 2400);
+          this.tone(2650, 'triangle', 0.11, 0.05, 1700, 0.03);
+          break;
+        case 'robot':
+          this.tone(340, 'square', 0.07, 0.045, 680);
+          this.tone(510, 'square', 0.08, 0.045, 290, 0.08);
+          break;
+        case 'firetruck':
+          this.tone(560, 'triangle', 0.18, 0.07, 780);
+          this.tone(780, 'triangle', 0.18, 0.07, 560, 0.17);
+          break;
+        case 'duck':
+          this.tone(490, 'sawtooth', 0.11, 0.055, 340);
+          this.tone(520, 'sawtooth', 0.12, 0.055, 350, 0.13);
+          break;
+        case 'tambourine':
+          this.tone(2100, 'sine', 0.06, 0.055, 2800);
+          this.tone(2500, 'triangle', 0.07, 0.05, 1950, 0.06);
+          break;
+        case 'musicbox':
+          this.tone(784, 'sine', 0.35, 0.048, 788);
+          this.tone(987, 'sine', 0.35, 0.038, 990, 0.16);
+          break;
+        default:
+          this.tone(290, 'sine', 0.36, 0.04, 250);
+          break;
+      }
+    }
+  };
+
+  // ==================== 玩具14種の定義 ====================
+  const TOY_DEFS = [
+    // うるさい玩具 8種
+    { type: 'alarm',         category: 'loud',  color: '#ef4b4b', accent: '#ffd34e', noise: 30 },
+    { type: 'drum',          category: 'loud',  color: '#e85d3f', accent: '#f7e5b7', noise: 31 },
+    { type: 'trumpet',       category: 'loud',  color: '#f5b82e', accent: '#fff0a6', noise: 32 },
+    { type: 'cymbal_monkey', category: 'loud',  color: '#9c623e', accent: '#f3c64f', noise: 29 },
+    { type: 'robot',         category: 'loud',  color: '#4ea5d9', accent: '#ff5e5b', noise: 28 },
+    { type: 'firetruck',     category: 'loud',  color: '#e03c3c', accent: '#ffdf5d', noise: 31 },
+    { type: 'duck',          category: 'loud',  color: '#ffd230', accent: '#ff7f2a', noise: 27 },
+    { type: 'tambourine',    category: 'loud',  color: '#ff7a9e', accent: '#ffe066', noise: 28 },
+    // 静かな心地よいぬいぐるみ・音具 6種
+    { type: 'bear',          category: 'quiet', color: '#b57b52', accent: '#f0cdb0', noise: 16 },
+    { type: 'bunny',         category: 'quiet', color: '#f7b2c4', accent: '#fff2f6', noise: 15 },
+    { type: 'musicbox',      category: 'quiet', color: '#7b61b8', accent: '#ffe27a', noise: 17 },
+    { type: 'cat',           category: 'quiet', color: '#f29e4c', accent: '#fff1d6', noise: 16 },
+    { type: 'sheep',         category: 'quiet', color: '#f4f1ea', accent: '#8e7c73', noise: 15 },
+    { type: 'turtle',        category: 'quiet', color: '#6ec49c', accent: '#bcead5', noise: 15 }
+  ];
+
+  const LOUD_TYPES = TOY_DEFS.filter(d => d.category === 'loud');
+  const QUIET_TYPES = TOY_DEFS.filter(d => d.category === 'quiet');
+
+  // ==================== 時間帯4段階（通常の遊び時間48秒で1周） ====================
+  // 0:夕方(12秒) → 1:夜(12秒) → 2:深夜(12秒) → 3:明け方(12秒)
+  const TIME_STAGES = [
+    {
+      // 夕方：オレンジに染まる暖かい部屋・浅めの眠り
+      skyTop: [244, 114, 62],
+      skyBot: [255, 214, 122],
+      wall: [132, 74, 78],
+      wallDark: [94, 48, 58],
+      floor: [148, 92, 62],
+      ambientTint: [255, 150, 75, 0.14],
+      beamAlpha: 0.30,
+      beamColor: [255, 192, 100],
+      lampGlow: 0.2,
+      starAlpha: 0.05,
+      breathSpeed: 1.75,
+      noiseMult: 0.96
+    },
+    {
+      // 夜：群青の夜空とランプが灯る落ち着いた部屋
+      skyTop: [24, 40, 98],
+      skyBot: [64, 90, 158],
+      wall: [58, 52, 92],
+      wallDark: [38, 32, 68],
+      floor: [82, 60, 68],
+      ambientTint: [70, 100, 210, 0.14],
+      beamAlpha: 0.16,
+      beamColor: [155, 190, 255],
+      lampGlow: 0.88,
+      starAlpha: 0.78,
+      breathSpeed: 1.32,
+      noiseMult: 1.04
+    },
+    {
+      // 深夜：濃い紫紺と満天の星、王様の眠りが一番深くいびきもゆったり
+      skyTop: [8, 10, 34],
+      skyBot: [34, 22, 74],
+      wall: [34, 25, 62],
+      wallDark: [19, 14, 40],
+      floor: [50, 36, 52],
+      ambientTint: [35, 20, 85, 0.24],
+      beamAlpha: 0.20,
+      beamColor: [190, 175, 255],
+      lampGlow: 1.0,
+      starAlpha: 1.0,
+      breathSpeed: 0.96,
+      noiseMult: 1.15
+    },
+    {
+      // 明け方：桜色と朝日の золотой 光が差し込む爽やかな朝焼け
+      skyTop: [104, 134, 202],
+      skyBot: [255, 176, 156],
+      wall: [118, 88, 114],
+      wallDark: [84, 60, 88],
+      floor: [134, 94, 82],
+      ambientTint: [255, 195, 180, 0.15],
+      beamAlpha: 0.32,
+      beamColor: [255, 226, 175],
+      lampGlow: 0.25,
+      starAlpha: 0.18,
+      breathSpeed: 1.48,
+      noiseMult: 0.94
+    }
+  ];
+
+  function lerp(a, b, t) {
+    return a + (b - a) * t;
+  }
+  function lerpRGB(c1, c2, t) {
+    return [
+      Math.round(lerp(c1[0], c2[0], t)),
+      Math.round(lerp(c1[1], c2[1], t)),
+      Math.round(lerp(c1[2], c2[2], t))
+    ];
+  }
+  function rgbStr(c, a = 1) {
+    return a >= 1 ? `rgb(${c[0]},${c[1]},${c[2]})` : `rgba(${c[0]},${c[1]},${c[2]},${a.toFixed(3)})`;
+  }
+
+  // ==================== ゲーム状態 ====================
+  const DAY_CYCLE_SEC = 48; // 1段階12秒×4段階＝48秒で夕方→夜→深夜→明け方をしっかり体験
+  let worldTime = 0;
+  let cycleTimer = 0;
+  let lastStageIdx = 0;
+
+  // 騒がしさ (0..100, ちょうどいいゾーンは 25..68)
+  let rawNoise = 40;
+  let displayNoise = 40;
+  const NOISE_MIN_OK = 25;
+  const NOISE_MAX_OK = 68;
+
+  // 蓄積＆連鎖
+  let snoreAccum = 0.3;       // 静かな物を戻すほど高まる王様の深い眠り蓄積 (0..1)
+  let nextWakeTimer = 3.4;    // 次のうるさい玩具が鳴り出すまでの間隔
+  let chainCooldown = 0;      // 連鎖クールダウン
+  let loudToyQueueIdx = 0;
+  let quietToyQueueIdx = 0;
+
+  // 王様の状態
+  const king = {
+    breathPhase: 0,
+    lastBreathSin: 0,
+    mood: 'happy', // 'happy' | 'angry' | 'lonely' | 'tantrum' | 'lonely_tantrum'
+    angryTimer: 0,
+    lonelyTimer: 0,
+    reactTimer: 0,
+    sootheGlowTimer: 0, // ぬいぐるみを戻して安心した瞬間のキラキラ祝福時間
+    peaceProgress: 0.25,
+    hintTimer: 0
+  };
+
+  // 溜まるもの 2種類
+  const collectedToys = [];   // 下の細い明るい帯に大きく溜まる「外へ出した玩具」
+  let chestOverflowCount = 0;
+  let totalStars = 0;         // 王様が安心した回数の星
+
+  // エフェクト配列
+  const toys = [];
+  const ripples = [];
+  const chainArcs = [];       // うるさい玩具を外へ出したときの起床連鎖アーク
+  const sootheChains = [];    // 静かなぬいぐるみを戻したときの「ぬいぐるみ→王様→星」安心連鎖アーク
+  const sleepBubbles = [];
+  const flyingTokens = [];
+  const flyingStars = [];
+  const sparkles = [];
+  const hintTrails = [];
+
+  // 窓の外の星・雲
+  const windowStars = Array.from({ length: 24 }, (_, i) => ({
+    rx: ((i * 73 + 19) % 156) - 78,
+    ry: ((i * 47 + 11) % 120) - 72,
+    r: 1.3 + (i % 3) * 0.9,
+    phase: i * 1.1
+  }));
+  const windowClouds = [
+    { x: -60, y: -25, s: 0.92, v: 8 },
+    { x: 35, y: 12, s: 0.72, v: 6 }
+  ];
+
+  // ==================== 玩具生成・配置 ====================
+  let nextToyUid = 1;
+
+  function randomFutonPos(margin = 78) {
+    // 王様の大きな顔周辺(640, 295)を避けて布団の上に配置
+    for (let attempt = 0; attempt < 18; attempt++) {
+      const x = FUTON.x + margin + Math.random() * (FUTON.w - margin * 2);
+      const y = FUTON.y + 115 + Math.random() * (FUTON.h - 165);
+      const distHead = Math.hypot(x - 640, y - 305);
+      if (distHead > 138) return { x, y };
+    }
+    return { x: FUTON.x + 125 + Math.random() * 510, y: FUTON.y + 245 + Math.random() * 145 };
+  }
+
+  function randomFloorPos(side = null) {
+    const leftSide = side !== null ? side === 'left' : Math.random() < 0.5;
+    if (leftSide) {
+      return {
+        x: 74 + Math.random() * 142,
+        y: 535 + Math.random() * 165
+      };
+    }
+    return {
+      x: 1064 + Math.random() * 142,
+      y: 535 + Math.random() * 165
+    };
+  }
+
+  function createToy(def, x, y, initialState) {
+    return {
+      uid: nextToyUid++,
+      type: def.type,
+      category: def.category,
+      color: def.color,
+      accent: def.accent,
+      noisePower: def.noise,
+      x,
+      y,
+      vx: 0,
+      vy: 0,
+      z: 0,
+      vz: 0,
+      radius: 56,
+      state: initialState, // loud: 'sleeping'|'waking'|'ringing'|'cooled' / quiet: 'soothing'|'floor'
+      stateTimer: 0,
+      soundTimer: 0,
+      sootheNoteTimer: 0.6,
+      animPhase: Math.random() * Math.PI * 2,
+      dragPointerId: null,
+      wasOnFutonAtGrab: isInsideFuton(x, y),
+      wasLoudActiveAtGrab: false,
+      collectedThisThrow: false,
+      swapTimer: 13 + Math.random() * 11
+    };
+  }
+
+  function initToys() {
+    toys.length = 0;
+    // 常時10個（うるさい玩具6個＋静かなぬいぐるみ等4個）を場面に配置
+    for (let i = 0; i < 6; i++) {
+      const def = LOUD_TYPES[i % LOUD_TYPES.length];
+      loudToyQueueIdx = i + 1;
+      const pos = i < 5 ? randomFutonPos(82) : randomFloorPos('left');
+      const st = i === 0 ? 'waking' : (i < 5 ? 'sleeping' : 'cooled');
+      const t = createToy(def, pos.x, pos.y, st);
+      if (st === 'cooled') t.stateTimer = 6;
+      toys.push(t);
+    }
+    for (let i = 0; i < 4; i++) {
+      const def = QUIET_TYPES[i % QUIET_TYPES.length];
+      quietToyQueueIdx = i + 1;
+      // 最初は布団の上に2個、左右のラグの上に2個（すぐに戻す遊びも試せる）
+      const onBed = i < 2;
+      const pos = onBed
+        ? { x: i === 0 ? 430 : 850, y: 455 + (i % 2) * 40 }
+        : randomFloorPos(i === 2 ? 'left' : 'right');
+      const t = createToy(def, pos.x, pos.y, onBed ? 'soothing' : 'floor');
+      toys.push(t);
+    }
+  }
+  initToys();
+
+  // ==================== 連鎖・コレクション・エフェクト処理 ====================
+  function spawnSparkles(x, y, color, count = 8) {
+    for (let i = 0; i < count; i++) {
+      const ang = (Math.PI * 2 * i) / count + Math.random() * 0.5;
+      const spd = 50 + Math.random() * 105;
+      sparkles.push({
+        x,
+        y,
+        vx: Math.cos(ang) * spd,
+        vy: Math.sin(ang) * spd - 24,
+        r: 3.5 + Math.random() * 4.5,
+        color,
+        life: 0,
+        maxLife: 0.48 + Math.random() * 0.3
+      });
+    }
+  }
+
+  function addRipple(x, y, color, maxR = 120, dur = 0.65, lineW = 4.5) {
+    ripples.push({ x, y, color, maxR, dur, lineW, t: 0 });
+  }
+
+  // (連鎖1) 大きな音の玩具を外へ出した時、近くの寝ている玩具も目覚めて鳴り出す連鎖
+  function triggerLoudChain(originX, originY, excludedUid) {
+    addRipple(originX, originY, '#ff9233', 210, 0.7, 6);
+    addRipple(originX, originY, '#ffe066', 145, 0.5, 4);
+
+    if (chainCooldown > 0) return;
+
+    let nearest = null;
+    let bestDist = 330;
+    for (const t of toys) {
+      if (t.uid === excludedUid) continue;
+      if (t.category !== 'loud' || t.dragPointerId !== null) continue;
+      if (t.state !== 'sleeping') continue;
+      if (!isInsideFuton(t.x, t.y)) continue;
+      const d = Math.hypot(t.x - originX, t.y - originY);
+      if (d < bestDist) {
+        bestDist = d;
+        nearest = t;
+      }
+    }
+
+    if (nearest) {
+      chainCooldown = 2.4;
+      Sound.playChain();
+      chainArcs.push({
+        x1: originX,
+        y1: originY,
+        x2: nearest.x,
+        y2: nearest.y,
+        target: nearest,
+        t: 0,
+        dur: 0.36,
+        triggered: false
+      });
+    }
+  }
+
+  // (連鎖2：追加の層) 静かなぬいぐるみを王様のそばに戻した時、
+  // 「ぬいぐるみ → 王様の顔へ優しい音符＆ハートの虹 → 王様がにっこり安心 → 星が飛び出して上に溜まる」可視化連鎖
+  function triggerQuietSootheChain(toy) {
+    snoreAccum = Math.min(1, snoreAccum + 0.25);
+    nextWakeTimer = Math.min(11.5, nextWakeTimer + 1.9);
+    Sound.playTuckInChain();
+    addRipple(toy.x, toy.y, '#7ef5c4', 135, 0.75, 5);
+    spawnSparkles(toy.x, toy.y, '#ffbfd9', 10);
+
+    sootheChains.push({
+      sx: toy.x,
+      sy: toy.y,
+      tx: 640,
+      ty: 280,
+      t: 0,
+      dur: 0.58,
+      completed: false
+    });
+  }
+
+  // 下の細い明るい帯のスロット座標（1列で大きく明快に並ぶ）
+  const SHELF_Y = 804;
+  function getShelfSlotPos(index) {
+    const startX = chestOverflowCount > 0 ? 182 : 118;
+    const spacing = 68; // 玩具が大きく見えるゆったり間隔
+    return {
+      x: startX + index * spacing,
+      y: SHELF_Y - 4
+    };
+  }
+
+  function getMaxVisibleShelfSlots() {
+    return chestOverflowCount > 0 ? 16 : 17;
+  }
+
+  function getNextShelfSlotPos() {
+    const maxVis = getMaxVisibleShelfSlots();
+    const idx = Math.min(collectedToys.length, maxVis - 1);
+    return getShelfSlotPos(idx);
+  }
+
+  function awardCollectedToy(toy) {
+    const slotInfo = getNextShelfSlotPos();
+    flyingTokens.push({
+      type: toy.type,
+      color: toy.color,
+      accent: toy.accent,
+      sx: toy.x,
+      sy: toy.y,
+      tx: slotInfo.x,
+      ty: slotInfo.y,
+      t: 0,
+      dur: 0.58
+    });
+  }
+
+  function commitCollectedToy(token) {
+    collectedToys.push({
+      type: token.type,
+      color: token.color,
+      accent: token.accent,
+      pop: 1
+    });
+    const maxVis = getMaxVisibleShelfSlots();
+    if (collectedToys.length > maxVis) {
+      collectedToys.splice(0, 5);
+      chestOverflowCount++;
+      spawnSparkles(128, SHELF_Y - 4, '#ffd94a', 12);
+    }
+  }
+
+  // 王様が安心した星が上のガーランドへ飛んで溜まる
+  function awardPeaceStar(fromX = 640, fromY = 250) {
+    Sound.playStar();
+    const visualIdx = Math.min(totalStars + flyingStars.length, 25);
+    const target = getGarlandStarPos(visualIdx);
+    flyingStars.push({
+      sx: fromX,
+      sy: fromY,
+      tx: target.x,
+      ty: target.y,
+      t: 0,
+      dur: 0.75
+    });
+  }
+
+  function getGarlandStarPos(idx) {
+    const maxSlots = 26;
+    const i = idx % maxSlots;
+    const u = (i + 0.5) / maxSlots;
+    const x = lerp(185, 1095, u);
+    const sag = Math.sin(u * Math.PI) * 30;
+    const y = 22 + sag;
+    return { x, y };
+  }
+
+  // ==================== タップ＆ドラッグ操作（マルチタッチ対応） ====================
+  const activeDrags = new Map();
+
+  function clientToStage(clientX, clientY) {
+    return {
+      x: (clientX - viewOffsetX) / viewScale,
+      y: (clientY - viewOffsetY) / viewScale
+    };
+  }
+
+  function clampToStage(pt) {
+    return {
+      x: Math.max(58, Math.min(STAGE_W - 58, pt.x)),
+      y: Math.max(135, Math.min(745, pt.y))
+    };
+  }
+
+  function onPointerDown(e) {
+    e.preventDefault();
+    Sound.unlock();
+    const pt = clientToStage(e.clientX, e.clientY);
+
+    // 大きくなった玩具に合わせて掴み判定も余裕たっぷりの半径82px
+    let picked = null;
+    let bestDist = 82;
+    for (let i = toys.length - 1; i >= 0; i--) {
+      const t = toys[i];
+      if (t.dragPointerId !== null) continue;
+      const d = Math.hypot(pt.x - t.x, pt.y - (t.y - t.z));
+      if (d < bestDist) {
+        bestDist = d;
+        picked = t;
+      }
+    }
+
+    if (picked) {
+      picked.dragPointerId = e.pointerId;
+      picked.wasOnFutonAtGrab = isInsideFuton(picked.x, picked.y);
+      picked.wasLoudActiveAtGrab =
+        picked.category === 'loud' && (picked.state === 'ringing' || picked.state === 'waking');
+      picked.collectedThisThrow = false;
+      picked.vx = 0;
+      picked.vy = 0;
+      picked.z = 22;
+      picked.vz = 0;
+
+      const idx = toys.indexOf(picked);
+      if (idx >= 0) {
+        toys.splice(idx, 1);
+        toys.push(picked);
+      }
+
+      Sound.playPickup();
+      spawnSparkles(picked.x, picked.y, '#fff3b0', 6);
+
+      activeDrags.set(e.pointerId, {
+        toy: picked,
+        startX: pt.x,
+        startY: pt.y,
+        lastX: pt.x,
+        lastY: pt.y,
+        velX: 0,
+        velY: 0,
+        startTime: performance.now(),
+        chainFiredDuringDrag: false
+      });
+    } else if (isInsideFuton(pt.x, pt.y)) {
+      addRipple(pt.x, pt.y, 'rgba(255,235,175,0.75)', 65, 0.45, 3.5);
+    }
+  }
+
+  function onPointerMove(e) {
+    e.preventDefault();
+    const session = activeDrags.get(e.pointerId);
+    if (!session) return;
+    const pt = clampToStage(clientToStage(e.clientX, e.clientY));
+    const t = session.toy;
+
+    session.velX = (pt.x - session.lastX) * 0.65 + session.velX * 0.35;
+    session.velY = (pt.y - session.lastY) * 0.65 + session.velY * 0.35;
+    session.lastX = pt.x;
+    session.lastY = pt.y;
+
+    const prevOnFuton = isInsideFuton(t.x, t.y);
+    t.x = pt.x;
+    t.y = pt.y;
+    const nowOnFuton = isInsideFuton(t.x, t.y);
+
+    if (
+      session.toy.wasLoudActiveAtGrab &&
+      !session.chainFiredDuringDrag &&
+      prevOnFuton &&
+      !nowOnFuton
+    ) {
+      session.chainFiredDuringDrag = true;
+      triggerLoudChain(session.startX, session.startY, t.uid);
+    }
+  }
+
+  function onPointerUp(e) {
+    e.preventDefault();
+    const session = activeDrags.get(e.pointerId);
+    if (!session) return;
+    activeDrags.delete(e.pointerId);
+
+    const t = session.toy;
+    t.dragPointerId = null;
+
+    const dragDist = Math.hypot(session.lastX - session.startX, session.lastY - session.startY);
+    const elapsed = performance.now() - session.startTime;
+    const isTap = dragDist < 24 && elapsed < 340;
+
+    if (isTap) {
+      if (t.category === 'loud' && isInsideFuton(t.x, t.y)) {
+        // タップだけでも布団の外へポンッと放り出せる
+        const dir = t.x < FUTON.cx ? -1 : 1;
+        const originX = t.x;
+        const originY = t.y;
+        t.vx = dir * (310 + Math.random() * 70);
+        t.vy = (Math.random() - 0.3) * 110;
+        t.vz = 210;
+        Sound.playThrow();
+        if (t.state === 'ringing' || t.state === 'waking') {
+          t.wasLoudActiveAtGrab = true;
+          triggerLoudChain(originX, originY, t.uid);
+        }
+        return;
+      } else if (t.category === 'quiet' && !isInsideFuton(t.x, t.y)) {
+        // 床の静かなぬいぐるみをタップすると王様のそばへぴょんと戻る
+        const targetX = t.x < FUTON.cx ? 465 + Math.random() * 45 : 770 + Math.random() * 45;
+        const targetY = 435 + Math.random() * 85;
+        t.vx = (targetX - t.x) * 2.15;
+        t.vy = (targetY - t.y) * 2.15;
+        t.vz = 235;
+        Sound.playPickup();
+        return;
+      } else if (t.category === 'quiet' && isInsideFuton(t.x, t.y)) {
+        // 布団の上のぬいぐるみをなでても小さな安心連鎖を送れる
+        t.stateTimer = Math.max(0, t.stateTimer - 6);
+        triggerQuietSootheChain(t);
+        return;
+      }
+    }
+
+    t.vx = Math.max(-680, Math.min(680, session.velX * 26));
+    t.vy = Math.max(-520, Math.min(520, session.velY * 26));
+    t.vz = Math.hypot(t.vx, t.vy) > 120 ? 150 : 65;
+
+    if (Math.hypot(t.vx, t.vy) > 140) {
+      Sound.playThrow();
+    }
+
+    finalizeToyPlacement(t, session.chainFiredDuringDrag, session.startX, session.startY);
+  }
+
+  function finalizeToyPlacement(t, chainAlreadyFired, grabX, grabY) {
+    const onFuton = isInsideFuton(t.x, t.y);
+    if (t.category === 'loud') {
+      if (!onFuton) {
+        if (t.wasLoudActiveAtGrab && !t.collectedThisThrow) {
+          t.collectedThisThrow = true;
+          if (!chainAlreadyFired) {
+            triggerLoudChain(grabX, grabY, t.uid);
+          }
+          awardCollectedToy(t);
+          spawnSparkles(t.x, t.y, '#ffe066', 11);
+        }
+        t.state = 'cooled';
+        t.stateTimer = 0;
+      } else if (t.state === 'cooled') {
+        t.state = 'sleeping';
+        t.stateTimer = 0;
+      }
+    } else {
+      // 静かなぬいぐるみを王様の布団に戻した瞬間！
+      if (onFuton) {
+        const cameFromOutside = !t.wasOnFutonAtGrab || t.state === 'floor';
+        t.state = 'soothing';
+        t.stateTimer = 0;
+        if (cameFromOutside) {
+          t.wasOnFutonAtGrab = true;
+          triggerQuietSootheChain(t);
+        }
+      } else {
+        t.state = 'floor';
+        t.stateTimer = 0;
+      }
+    }
+  }
+
+  canvas.addEventListener('pointerdown', onPointerDown, { passive: false });
+  canvas.addEventListener('pointermove', onPointerMove, { passive: false });
+  canvas.addEventListener('pointerup', onPointerUp, { passive: false });
+  canvas.addEventListener('pointercancel', onPointerUp, { passive: false });
+  window.addEventListener('touchmove', e => e.preventDefault(), { passive: false });
+
+  // ==================== メイン更新ループ ====================
+  function spawnKingBubble(boosted = false) {
+    const baseR = 16 + snoreAccum * 30 + (boosted ? 9 : 0);
+    sleepBubbles.push({
+      x: 640 + (Math.random() - 0.5) * 32,
+      y: 268,
+      vx: (Math.random() - 0.5) * 16,
+      vy: -26 - Math.random() * 14,
+      r: baseR,
+      life: 0,
+      maxLife: 2.6 + snoreAccum * 1.3,
+      motif: Math.floor(Math.random() * 3)
+    });
+  }
+
+  function getBlendedStage() {
+    const progress = (cycleTimer / DAY_CYCLE_SEC) * 4;
+    const idx = Math.floor(progress) % 4;
+    const nextIdx = (idx + 1) % 4;
+    const localT = progress - Math.floor(progress);
+    const blend = localT < 0.62 ? 0 : (localT - 0.62) / 0.38;
+    const s1 = TIME_STAGES[idx];
+    const s2 = TIME_STAGES[nextIdx];
+    return {
+      stageIndex: idx,
+      dayProgress: cycleTimer / DAY_CYCLE_SEC,
+      skyTop: lerpRGB(s1.skyTop, s2.skyTop, blend),
+      skyBot: lerpRGB(s1.skyBot, s2.skyBot, blend),
+      wall: lerpRGB(s1.wall, s2.wall, blend),
+      wallDark: lerpRGB(s1.wallDark, s2.wallDark, blend),
+      floor: lerpRGB(s1.floor, s2.floor, blend),
+      ambientTint: [
+        Math.round(lerp(s1.ambientTint[0], s2.ambientTint[0], blend)),
+        Math.round(lerp(s1.ambientTint[1], s2.ambientTint[1], blend)),
+        Math.round(lerp(s1.ambientTint[2], s2.ambientTint[2], blend)),
+        lerp(s1.ambientTint[3], s2.ambientTint[3], blend)
+      ],
+      beamAlpha: lerp(s1.beamAlpha, s2.beamAlpha, blend),
+      beamColor: lerpRGB(s1.beamColor, s2.beamColor, blend),
+      lampGlow: lerp(s1.lampGlow, s2.lampGlow, blend),
+      starAlpha: lerp(s1.starAlpha, s2.starAlpha, blend),
+      breathSpeed: lerp(s1.breathSpeed, s2.breathSpeed, blend),
+      noiseMult: lerp(s1.noiseMult, s2.noiseMult, blend)
+    };
+  }
+
+  function update(dt) {
+    worldTime += dt;
+    const prevCycle = cycleTimer;
+    cycleTimer = (cycleTimer + dt) % DAY_CYCLE_SEC;
+
+    const env = getBlendedStage();
+    if (env.stageIndex !== lastStageIdx) {
+      lastStageIdx = env.stageIndex;
+      Sound.playStageChime();
+      // 段階が変わるたびに窓からキラキラ光が舞う
+      spawnSparkles(145, 210, '#fff2a6', 10);
+    }
+    if (cycleTimer < prevCycle) {
+      // 明け方を越えて一晩守ったボーナス星
+      awardPeaceStar(640, 220);
+      spawnSparkles(640, 145, '#ffe47a', 18);
+    }
+
+    if (chainCooldown > 0) chainCooldown = Math.max(0, chainCooldown - dt);
+    if (king.sootheGlowTimer > 0) king.sootheGlowTimer = Math.max(0, king.sootheGlowTimer - dt);
+
+    // 王様の呼吸（時間帯によって眠りの深さ＝呼吸の速さと深さが変わる）
+    king.breathPhase += dt * env.breathSpeed;
+    const breathSin = Math.sin(king.breathPhase);
+    if (king.lastBreathSin <= 0.7 && breathSin > 0.7 && king.mood === 'happy') {
+      spawnKingBubble(false);
+      if (Math.random() < 0.48) Sound.playSnore(snoreAccum);
+    }
+    king.lastBreathSin = breathSin;
+
+    for (const c of windowClouds) {
+      c.x += c.v * dt;
+      if (c.x > 115) c.x = -115;
+    }
+
+    let quietOnFuton = 0;
+    let activeLoudNoise = 0;
+    let quietHumNoise = 0;
+
+    for (const t of toys) {
+      t.animPhase += dt * (t.state === 'ringing' ? 18 : 3.4);
+
+      if (t.dragPointerId === null) {
+        if (Math.abs(t.vx) > 1 || Math.abs(t.vy) > 1 || t.z > 0 || Math.abs(t.vz) > 1) {
+          const prevOn = isInsideFuton(t.x, t.y);
+          t.x += t.vx * dt;
+          t.y += t.vy * dt;
+          t.vx *= Math.pow(0.055, dt);
+          t.vy *= Math.pow(0.055, dt);
+
+          t.z += t.vz * dt;
+          t.vz -= 780 * dt;
+          if (t.z <= 0) {
+            t.z = 0;
+            if (Math.abs(t.vz) > 85) {
+              t.vz = -t.vz * 0.34;
+              Sound.playFloorLand();
+            } else {
+              t.vz = 0;
+            }
+          }
+
+          if (t.x < 64) { t.x = 64; t.vx = Math.abs(t.vx) * 0.5; }
+          if (t.x > STAGE_W - 64) { t.x = STAGE_W - 64; t.vx = -Math.abs(t.vx) * 0.5; }
+          if (t.y < 195) { t.y = 195; t.vy = Math.abs(t.vy) * 0.5; }
+          if (t.y > 728) { t.y = 728; t.vy = -Math.abs(t.vy) * 0.5; }
+
+          const nowOn = isInsideFuton(t.x, t.y);
+          if (prevOn !== nowOn) {
+            finalizeToyPlacement(t, true, FUTON.cx, FUTON.cy);
+          }
+        }
+
+        const onFuton = isInsideFuton(t.x, t.y);
+
+        if (t.category === 'loud') {
+          if (onFuton && t.state === 'cooled') {
+            t.state = 'sleeping';
+            t.stateTimer = 0;
+          } else if (!onFuton && (t.state === 'ringing' || t.state === 'waking')) {
+            if (!t.collectedThisThrow) {
+              t.collectedThisThrow = true;
+              awardCollectedToy(t);
+            }
+            t.state = 'cooled';
+            t.stateTimer = 0;
+          }
+
+          if (t.state === 'waking') {
+            t.stateTimer += dt;
+            if (t.stateTimer >= 0.9) {
+              t.state = 'ringing';
+              t.stateTimer = 0;
+              t.soundTimer = 0;
+            }
+          } else if (t.state === 'ringing') {
+            t.stateTimer += dt;
+            t.soundTimer -= dt;
+            if (t.soundTimer <= 0) {
+              t.soundTimer = 0.55 + Math.random() * 0.35;
+              addRipple(t.x, t.y, t.color, 110, 0.55, 4);
+              Sound.playToySound(t.type);
+            }
+            activeLoudNoise += t.noisePower * env.noiseMult;
+          } else if (t.state === 'cooled') {
+            t.stateTimer += dt;
+            if (t.stateTimer > t.swapTimer) {
+              const sleepingOnFuton = toys.filter(o => o.category === 'loud' && isInsideFuton(o.x, o.y)).length;
+              if (sleepingOnFuton < 5) {
+                const nextDef = LOUD_TYPES[loudToyQueueIdx % LOUD_TYPES.length];
+                loudToyQueueIdx++;
+                t.type = nextDef.type;
+                t.color = nextDef.color;
+                t.accent = nextDef.accent;
+                t.noisePower = nextDef.noise;
+                const dest = randomFutonPos(82);
+                t.vx = (dest.x - t.x) * 1.65;
+                t.vy = (dest.y - t.y) * 1.65;
+                t.vz = 240;
+                t.state = 'sleeping';
+                t.stateTimer = 0;
+                t.wasLoudActiveAtGrab = false;
+                t.collectedThisThrow = false;
+              } else {
+                t.stateTimer = 6;
+              }
+            }
+          }
+        } else {
+          // 静かな心地よいぬいぐるみ・音具
+          if (onFuton) {
+            t.state = 'soothing';
+            t.stateTimer += dt;
+            quietOnFuton++;
+            quietHumNoise += t.noisePower;
+
+            t.soundTimer -= dt;
+            if (t.soundTimer <= 0) {
+              t.soundTimer = 2.2 + Math.random() * 1.0;
+              addRipple(t.x, t.y, 'rgba(165, 248, 218, 0.8)', 72, 0.9, 3);
+              if (t.type === 'musicbox' && Math.random() < 0.5) {
+                Sound.playToySound('musicbox');
+              }
+            }
+
+            // 王様の大きな寝返り・布団の呼吸で少しずつ外側へ転がり落ちるので「また王様のそばへ戻す」遊びが自然に巡る
+            const outDir = t.x < FUTON.cx ? -1 : 1;
+            t.x += outDir * (6.2 + Math.max(0, breathSin) * 5.8) * dt;
+            if (t.stateTimer > 15 && Math.abs(t.x - FUTON.cx) > 305) {
+              t.vx = outDir * 165;
+              t.vy = 35;
+              t.vz = 110;
+              t.wasOnFutonAtGrab = false;
+            }
+          } else {
+            t.state = 'floor';
+            t.wasOnFutonAtGrab = false;
+            t.stateTimer += dt;
+            if (t.stateTimer > 22) {
+              const nextDef = QUIET_TYPES[quietToyQueueIdx % QUIET_TYPES.length];
+              quietToyQueueIdx++;
+              t.type = nextDef.type;
+              t.color = nextDef.color;
+              t.accent = nextDef.accent;
+              t.noisePower = nextDef.noise;
+              t.stateTimer = 0;
+              spawnSparkles(t.x, t.y, '#ffd6eb', 7);
+            }
+          }
+        }
+      }
+
+      // 大きくなった玩具同士が重なりすぎないよう距離94pxで優しく押し合う
+      for (const other of toys) {
+        if (other.uid <= t.uid) continue;
+        if (t.dragPointerId !== null || other.dragPointerId !== null) continue;
+        const dx = other.x - t.x;
+        const dy = other.y - t.y;
+        const dist = Math.hypot(dx, dy);
+        const minDist = 94;
+        if (dist > 0.1 && dist < minDist) {
+          const push = ((minDist - dist) / minDist) * 68 * dt;
+          const nx = dx / dist;
+          const ny = dy / dist;
+          t.x -= nx * push;
+          t.y -= ny * push;
+          other.x += nx * push;
+          other.y += ny * push;
+        }
+      }
+    }
+
+    // 蓄積の増減
+    if (quietOnFuton >= 2 && activeLoudNoise < 20) {
+      snoreAccum = Math.min(1, snoreAccum + dt * 0.036 * quietOnFuton);
+    } else if (quietOnFuton === 0) {
+      snoreAccum = Math.max(0.05, snoreAccum - dt * 0.06);
+    } else if (activeLoudNoise > 35) {
+      snoreAccum = Math.max(0.08, snoreAccum - dt * 0.045);
+    }
+
+    // 次のうるさい玩具が鳴り出すタイマー（静かな物を戻すほど間隔が大きく空く蓄積）
+    nextWakeTimer -= dt;
+    if (nextWakeTimer <= 0) {
+      const candidates = toys.filter(
+        o => o.category === 'loud' && o.state === 'sleeping' && o.dragPointerId === null && isInsideFuton(o.x, o.y)
+      );
+      const currentlyRinging = toys.filter(o => o.category === 'loud' && (o.state === 'ringing' || o.state === 'waking')).length;
+      if (candidates.length > 0 && currentlyRinging < 3) {
+        const pick = candidates[Math.floor(Math.random() * candidates.length)];
+        pick.state = 'waking';
+        pick.stateTimer = 0;
+        addRipple(pick.x, pick.y, '#ffe066', 75, 0.45, 3.5);
+      }
+      nextWakeTimer = 3.1 + snoreAccum * 5.2 + quietOnFuton * 0.45;
+    }
+
+    // 現在の騒がしさ算出
+    const cappedQuietHum = Math.min(50, quietHumNoise);
+    rawNoise = Math.max(6, Math.min(100, 8 + cappedQuietHum + activeLoudNoise));
+    displayNoise += (rawNoise - displayNoise) * Math.min(1, dt * 6.5);
+
+    // 王様の感情・リアクション（うるさすぎても静かすぎても眉をひそめて怒って起きそうになる核を維持、失敗終了なし）
+    if (king.reactTimer > 0) {
+      king.reactTimer -= dt;
+      if (king.reactTimer <= 0) {
+        king.mood = 'happy';
+      }
+    } else if (displayNoise > NOISE_MAX_OK) {
+      king.mood = 'angry';
+      king.angryTimer += dt;
+      king.lonelyTimer = Math.max(0, king.lonelyTimer - dt);
+      if (king.angryTimer > 4.5) {
+        king.mood = 'tantrum';
+        king.reactTimer = 1.8;
+        king.angryTimer = 0;
+        Sound.playGrumble();
+        addRipple(640, 440, '#ff6b5b', 290, 0.8, 7);
+        for (const t of toys) {
+          if (isInsideFuton(t.x, t.y) && t.dragPointerId === null) {
+            const dir = t.x < FUTON.cx ? -1 : 1;
+            t.vx += dir * 145;
+            t.vz = 165;
+          }
+        }
+      }
+    } else if (displayNoise < NOISE_MIN_OK) {
+      // 静かすぎても寂しくて眉をひそめ、放置するとおこられ発生（ぬいぐるみを戻す動機が明確）
+      king.mood = 'lonely';
+      king.lonelyTimer += dt;
+      king.angryTimer = Math.max(0, king.angryTimer - dt);
+      king.hintTimer -= dt;
+      if (king.hintTimer <= 0) {
+        king.hintTimer = 1.3;
+        const floorPlush = toys.find(o => o.category === 'quiet' && !isInsideFuton(o.x, o.y));
+        if (floorPlush) {
+          hintTrails.push({
+            sx: floorPlush.x,
+            sy: floorPlush.y,
+            tx: floorPlush.x < FUTON.cx ? 480 : 800,
+            ty: 430,
+            t: 0,
+            dur: 1.15
+          });
+        }
+      }
+      if (king.lonelyTimer > 4.8) {
+        king.mood = 'lonely_tantrum';
+        king.reactTimer = 1.8;
+        king.lonelyTimer = 0;
+        Sound.playGrumble();
+        addRipple(640, 320, '#7ab8ff', 240, 0.75, 6);
+      }
+    } else {
+      // ちょうどいい騒がしさ！
+      king.mood = 'happy';
+      king.angryTimer = Math.max(0, king.angryTimer - dt * 1.5);
+      king.lonelyTimer = Math.max(0, king.lonelyTimer - dt * 1.5);
+      king.peaceProgress += dt * (0.24 + snoreAccum * 0.1);
+      if (king.peaceProgress >= 1) {
+        king.peaceProgress -= 1;
+        awardPeaceStar(640, 245);
+      }
+    }
+
+    // エフェクト更新
+    for (let i = ripples.length - 1; i >= 0; i--) {
+      ripples[i].t += dt;
+      if (ripples[i].t >= ripples[i].dur) ripples.splice(i, 1);
+    }
+
+    for (let i = chainArcs.length - 1; i >= 0; i--) {
+      const arc = chainArcs[i];
+      arc.t += dt;
+      arc.x2 = arc.target.x;
+      arc.y2 = arc.target.y;
+      if (!arc.triggered && arc.t >= arc.dur * 0.8) {
+        arc.triggered = true;
+        if (arc.target.state === 'sleeping' && isInsideFuton(arc.target.x, arc.target.y)) {
+          arc.target.state = 'ringing';
+          arc.target.stateTimer = 0;
+          arc.target.vz = 160;
+          spawnSparkles(arc.target.x, arc.target.y, '#ff9f1c', 10);
+          Sound.playToySound(arc.target.type);
+        }
+      }
+      if (arc.t >= arc.dur) chainArcs.splice(i, 1);
+    }
+
+    // ぬいぐるみを戻したときの「ぬいぐるみ→王様→安心スター」連鎖更新
+    for (let i = sootheChains.length - 1; i >= 0; i--) {
+      const sc = sootheChains[i];
+      sc.t += dt;
+      if (!sc.completed && sc.t >= sc.dur) {
+        sc.completed = true;
+        // 王様がにっこり安心オーラに包まれ、大きな夢の泡と安心スターが即座に弾け出る！
+        king.sootheGlowTimer = 1.6;
+        if (displayNoise <= NOISE_MAX_OK) {
+          king.mood = 'happy';
+          king.lonelyTimer = 0;
+          king.reactTimer = 0;
+        }
+        Sound.playSnore(snoreAccum);
+        spawnKingBubble(true);
+        addRipple(640, 275, '#ffe66d', 165, 0.7, 5);
+        spawnSparkles(640, 265, '#fff07c', 14);
+        // 戻したご褒美として王様から直接キラキラの安心スターが飛び出して上の帯に溜まる連鎖！
+        awardPeaceStar(640, 245);
+        king.peaceProgress = Math.min(0.95, king.peaceProgress + 0.35);
+      }
+      if (sc.t >= sc.dur + 0.15) sootheChains.splice(i, 1);
+    }
+
+    for (let i = sleepBubbles.length - 1; i >= 0; i--) {
+      const b = sleepBubbles[i];
+      b.life += dt;
+      b.x += b.vx * dt + Math.sin(worldTime * 2 + i) * 10 * dt;
+      b.y += b.vy * dt;
+      if (b.life >= b.maxLife) sleepBubbles.splice(i, 1);
+    }
+
+    for (let i = flyingTokens.length - 1; i >= 0; i--) {
+      const ft = flyingTokens[i];
+      ft.t += dt;
+      if (ft.t >= ft.dur) {
+        commitCollectedToy(ft);
+        Sound.playFloorLand();
+        flyingTokens.splice(i, 1);
+      }
+    }
+
+    for (const item of collectedToys) {
+      if (item.pop > 0) item.pop = Math.max(0, item.pop - dt * 2.8);
+    }
+
+    for (let i = flyingStars.length - 1; i >= 0; i--) {
+      const fs = flyingStars[i];
+      fs.t += dt;
+      if (fs.t >= fs.dur) {
+        totalStars++;
+        spawnSparkles(fs.tx, fs.ty, '#ffe45e', 10);
+        flyingStars.splice(i, 1);
+      }
+    }
+
+    for (let i = sparkles.length - 1; i >= 0; i--) {
+      const sp = sparkles[i];
+      sp.life += dt;
+      sp.x += sp.vx * dt;
+      sp.y += sp.vy * dt;
+      sp.vy += 120 * dt;
+      if (sp.life >= sp.maxLife) sparkles.splice(i, 1);
+    }
+
+    for (let i = hintTrails.length - 1; i >= 0; i--) {
+      hintTrails[i].t += dt;
+      if (hintTrails[i].t >= hintTrails[i].dur) hintTrails.splice(i, 1);
+    }
+  }
+
+  // ==================== 共通図形・音符ベクター描画 ====================
+  function roundRect(x, y, w, h, r) {
+    const rr = Math.min(r, w * 0.5, h * 0.5);
+    ctx.beginPath();
+    ctx.moveTo(x + rr, y);
+    ctx.arcTo(x + w, y, x + w, y + h, rr);
+    ctx.arcTo(x + w, y + h, x, y + h, rr);
+    ctx.arcTo(x, y + h, x, y, rr);
+    ctx.arcTo(x, y, x + w, y, rr);
+    ctx.closePath();
+  }
+
+  function drawStarShape(cx, cy, spikes, outerR, innerR, rot = -Math.PI / 2) {
+    ctx.beginPath();
+    for (let i = 0; i < spikes * 2; i++) {
+      const r = i % 2 === 0 ? outerR : innerR;
+      const a = rot + (i * Math.PI) / spikes;
+      const x = cx + Math.cos(a) * r;
+      const y = cy + Math.sin(a) * r;
+      if (i === 0) ctx.moveTo(x, y);
+      else ctx.lineTo(x, y);
+    }
+    ctx.closePath();
+  }
+
+  function drawCrownShape(cx, cy, w, h, fill = '#ffd447', jewel = '#ff4d6d') {
+    ctx.fillStyle = fill;
+    ctx.strokeStyle = '#b57c14';
+    ctx.lineWidth = 2.5;
+    ctx.beginPath();
+    ctx.moveTo(cx - w * 0.5, cy + h * 0.5);
+    ctx.lineTo(cx - w * 0.58, cy - h * 0.35);
+    ctx.lineTo(cx - w * 0.22, cy + h * 0.05);
+    ctx.lineTo(cx, cy - h * 0.55);
+    ctx.lineTo(cx + w * 0.22, cy + h * 0.05);
+    ctx.lineTo(cx + w * 0.58, cy - h * 0.35);
+    ctx.lineTo(cx + w * 0.5, cy + h * 0.5);
+    ctx.closePath();
+    ctx.fill();
+    ctx.stroke();
+
+    ctx.fillStyle = jewel;
+    ctx.beginPath();
+    ctx.arc(cx, cy + h * 0.16, h * 0.17, 0, Math.PI * 2);
+    ctx.fill();
+  }
+
+  function drawHeartShape(cx, cy, size, color) {
+    ctx.save();
+    ctx.translate(cx, cy);
+    ctx.fillStyle = color;
+    ctx.beginPath();
+    ctx.moveTo(0, size * 0.35);
+    ctx.bezierCurveTo(-size * 0.6, -size * 0.15, -size * 0.5, -size * 0.65, 0, -size * 0.25);
+    ctx.bezierCurveTo(size * 0.5, -size * 0.65, size * 0.6, -size * 0.15, 0, size * 0.35);
+    ctx.fill();
+    ctx.restore();
+  }
+
+  // 文字を使わないベクター音符描画（単音符♪ または 連桁音符♫）
+  function drawMusicNoteIcon(cx, cy, scale, color, isBeamed = false, strokeCol = '#2a1836') {
+    ctx.save();
+    ctx.translate(cx, cy);
+    ctx.scale(scale, scale);
+    ctx.fillStyle = color;
+    ctx.strokeStyle = strokeCol;
+    ctx.lineCap = 'round';
+    ctx.lineJoin = 'round';
+
+    if (!isBeamed) {
+      // 八分音符 ♪
+      ctx.lineWidth = 5.5;
+      ctx.beginPath();
+      ctx.moveTo(4, 7);
+      ctx.lineTo(4, -15);
+      ctx.stroke();
+
+      ctx.strokeStyle = color;
+      ctx.lineWidth = 3.4;
+      ctx.beginPath();
+      ctx.moveTo(4, 7);
+      ctx.lineTo(4, -15);
+      ctx.quadraticCurveTo(15, -11, 13, -1);
+      ctx.stroke();
+
+      ctx.fillStyle = strokeCol;
+      ctx.beginPath();
+      ctx.ellipse(-1, 8, 8.5, 6.5, -0.35, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.fillStyle = color;
+      ctx.beginPath();
+      ctx.ellipse(-1, 8, 6.6, 4.8, -0.35, 0, Math.PI * 2);
+      ctx.fill();
+    } else {
+      // 連桁音符 ♫
+      ctx.fillStyle = strokeCol;
+      ctx.beginPath();
+      ctx.ellipse(-9, 9, 7.8, 6, -0.35, 0, Math.PI * 2);
+      ctx.ellipse(7, 6, 7.8, 6, -0.35, 0, Math.PI * 2);
+      ctx.fill();
+
+      ctx.strokeStyle = strokeCol;
+      ctx.lineWidth = 5.5;
+      ctx.beginPath();
+      ctx.moveTo(-4, 8);
+      ctx.lineTo(-4, -13);
+      ctx.lineTo(12, -16);
+      ctx.lineTo(12, 5);
+      ctx.stroke();
+
+      ctx.strokeStyle = color;
+      ctx.lineWidth = 3.3;
+      ctx.beginPath();
+      ctx.moveTo(-4, 8);
+      ctx.lineTo(-4, -13);
+      ctx.lineTo(12, -16);
+      ctx.lineTo(12, 5);
+      ctx.stroke();
+
+      ctx.fillStyle = color;
+      ctx.beginPath();
+      ctx.ellipse(-9, 9, 6, 4.4, -0.35, 0, Math.PI * 2);
+      ctx.ellipse(7, 6, 6, 4.4, -0.35, 0, Math.PI * 2);
+      ctx.fill();
+    }
+    ctx.restore();
+  }
+
+  // ==================== 背景・家具12個・飾り18個以上の描画 ====================
+  function drawRoomAndFurniture(env) {
+    const bleed = 500;
+    const wallGrad = ctx.createLinearGradient(0, -120, 0, 480);
+    wallGrad.addColorStop(0, rgbStr(env.wallDark));
+    wallGrad.addColorStop(1, rgbStr(env.wall));
+    ctx.fillStyle = wallGrad;
+    ctx.fillRect(-bleed, -bleed, STAGE_W + bleed * 2, 480 + bleed);
+
+    // 壁紙ストライプ
+    ctx.fillStyle = 'rgba(255,255,255,0.035)';
+    for (let wx = -240; wx < STAGE_W + 240; wx += 48) {
+      ctx.fillRect(wx, -150, 20, 630);
+    }
+
+    // 腰壁モールディング
+    ctx.fillStyle = 'rgba(30, 18, 34, 0.34)';
+    ctx.fillRect(-bleed, 425, STAGE_W + bleed * 2, 55);
+    ctx.fillStyle = 'rgba(255, 225, 180, 0.18)';
+    ctx.fillRect(-bleed, 423, STAGE_W + bleed * 2, 5);
+
+    // 木の床
+    const floorGrad = ctx.createLinearGradient(0, 478, 0, STAGE_H + 220);
+    floorGrad.addColorStop(0, rgbStr(env.floor));
+    floorGrad.addColorStop(1, rgbStr([Math.max(18, env.floor[0] - 28), Math.max(14, env.floor[1] - 22), Math.max(18, env.floor[2] - 20)]));
+    ctx.fillStyle = floorGrad;
+    ctx.fillRect(-bleed, 478, STAGE_W + bleed * 2, STAGE_H + bleed);
+
+    ctx.strokeStyle = 'rgba(20, 10, 15, 0.24)';
+    ctx.lineWidth = 2;
+    for (let fy = 515; fy < STAGE_H + 160; fy += 48) {
+      ctx.beginPath();
+      ctx.moveTo(-bleed, fy);
+      ctx.lineTo(STAGE_W + bleed, fy);
+      ctx.stroke();
+    }
+
+    // 【家具2】大きなアーチ窓（夕方→夜→深夜→明け方が大きく移り変わる空）
+    const winX = 145;
+    const winY = 205;
+    const winW = 166;
+    const winH = 198;
+    ctx.save();
+    ctx.beginPath();
+    ctx.arc(winX, winY - 26, winW * 0.5, Math.PI, 0);
+    ctx.lineTo(winX + winW * 0.5, winY + winH * 0.5);
+    ctx.lineTo(winX - winW * 0.5, winY + winH * 0.5);
+    ctx.closePath();
+    ctx.clip();
+
+    const skyGrad = ctx.createLinearGradient(winX, winY - 115, winX, winY + 100);
+    skyGrad.addColorStop(0, rgbStr(env.skyTop));
+    skyGrad.addColorStop(1, rgbStr(env.skyBot));
+    ctx.fillStyle = skyGrad;
+    ctx.fillRect(winX - 100, winY - 130, 200, 240);
+
+    if (env.starAlpha > 0.05) {
+      for (const st of windowStars) {
+        const tw = 0.55 + 0.45 * Math.sin(worldTime * 3 + st.phase);
+        ctx.fillStyle = `rgba(255, 248, 205, ${(env.starAlpha * tw).toFixed(3)})`;
+        ctx.beginPath();
+        ctx.arc(winX + st.rx, winY + st.ry, st.r, 0, Math.PI * 2);
+        ctx.fill();
+      }
+    }
+
+    const p = env.dayProgress;
+    // 月の移動（夜〜深夜）
+    const moonArc = (p - 0.14) / 0.66;
+    if (moonArc > -0.12 && moonArc < 1.12) {
+      const mx = winX - 62 + moonArc * 124;
+      const my = winY + 34 - Math.sin(Math.max(0, Math.min(1, moonArc)) * Math.PI) * 102;
+      ctx.fillStyle = '#fff5b8';
+      ctx.beginPath();
+      ctx.arc(mx, my, 23, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.fillStyle = rgbStr(env.skyTop, 0.78);
+      ctx.beginPath();
+      ctx.arc(mx + 8, my - 5, 19, 0, Math.PI * 2);
+      ctx.fill();
+    }
+
+    // 夕日／朝日の移動
+    if (p < 0.25 || p > 0.74) {
+      const isEvening = p < 0.25;
+      const sunT = isEvening ? p / 0.25 : (p - 0.74) / 0.26;
+      const sx = isEvening ? winX - 28 + sunT * 26 : winX + 24 - (1 - sunT) * 22;
+      const sy = isEvening ? winY + 14 + sunT * 66 : winY + 78 - sunT * 62;
+      ctx.fillStyle = 'rgba(255, 225, 120, 0.42)';
+      ctx.beginPath();
+      ctx.arc(sx, sy, 36, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.fillStyle = '#ffe074';
+      ctx.beginPath();
+      ctx.arc(sx, sy, 22, 0, Math.PI * 2);
+      ctx.fill();
+    }
+
+    // 明け方の小鳥
+    if (env.stageIndex === 3) {
+      ctx.strokeStyle = 'rgba(70, 45, 75, 0.7)';
+      ctx.lineWidth = 2.2;
+      for (let b = 0; b < 2; b++) {
+        const bx = winX - 70 + ((worldTime * 26 + b * 45) % 150);
+        const by = winY - 25 + b * 18 + Math.sin(worldTime * 5 + b) * 4;
+        const flap = Math.sin(worldTime * 12 + b) * 4;
+        ctx.beginPath();
+        ctx.moveTo(bx - 7, by + flap);
+        ctx.quadraticCurveTo(bx - 3, by - 4, bx, by);
+        ctx.quadraticCurveTo(bx + 3, by - 4, bx + 7, by + flap);
+        ctx.stroke();
+      }
+    }
+
+    ctx.fillStyle = 'rgba(255,255,255,0.3)';
+    for (const c of windowClouds) {
+      ctx.beginPath();
+      ctx.arc(winX + c.x, winY + c.y, 16 * c.s, 0, Math.PI * 2);
+      ctx.arc(winX + c.x + 14 * c.s, winY + c.y + 3, 12 * c.s, 0, Math.PI * 2);
+      ctx.arc(winX + c.x - 13 * c.s, winY + c.y + 4, 11 * c.s, 0, Math.PI * 2);
+      ctx.fill();
+    }
+
+    ctx.fillStyle = 'rgba(24, 22, 48, 0.65)';
+    ctx.beginPath();
+    ctx.moveTo(winX - 95, winY + 105);
+    ctx.quadraticCurveTo(winX - 30, winY + 52, winX + 35, winY + 82);
+    ctx.quadraticCurveTo(winX + 75, winY + 62, winX + 100, winY + 105);
+    ctx.closePath();
+    ctx.fill();
+
+    ctx.strokeStyle = '#5c3c2e';
+    ctx.lineWidth = 6;
+    ctx.beginPath();
+    ctx.moveTo(winX, winY - 120);
+    ctx.lineTo(winX, winY + 105);
+    ctx.moveTo(winX - 90, winY + 2);
+    ctx.lineTo(winX + 90, winY + 2);
+    ctx.stroke();
+    ctx.restore();
+
+    // 窓から部屋へ大きく差し込む時間帯の光線
+    ctx.save();
+    const beamGrad = ctx.createLinearGradient(winX, winY, winX + 280, 660);
+    beamGrad.addColorStop(0, rgbStr(env.beamColor, env.beamAlpha));
+    beamGrad.addColorStop(1, rgbStr(env.beamColor, 0));
+    ctx.fillStyle = beamGrad;
+    ctx.beginPath();
+    ctx.moveTo(winX - 72, winY + 95);
+    ctx.lineTo(winX + 78, winY + 95);
+    ctx.lineTo(winX + 330, 675);
+    ctx.lineTo(winX - 25, 675);
+    ctx.closePath();
+    ctx.fill();
+    ctx.restore();
+
+    // 窓枠
+    ctx.strokeStyle = '#6e4736';
+    ctx.lineWidth = 10;
+    ctx.beginPath();
+    ctx.arc(winX, winY - 26, winW * 0.5, Math.PI, 0);
+    ctx.lineTo(winX + winW * 0.5, winY + winH * 0.5);
+    ctx.lineTo(winX - winW * 0.5, winY + winH * 0.5);
+    ctx.closePath();
+    ctx.stroke();
+
+    // 【家具3・家具4】左右のカーテン
+    const sway = Math.sin(worldTime * 1.4) * 3;
+    for (const dir of [-1, 1]) {
+      const cx = winX + dir * (winW * 0.5 - 6);
+      ctx.fillStyle = '#8f2d4f';
+      ctx.beginPath();
+      ctx.moveTo(cx - dir * 18, 92);
+      ctx.lineTo(cx + dir * 24, 92);
+      ctx.quadraticCurveTo(cx + dir * (30 + sway), 205, cx + dir * (22 + sway), 322);
+      ctx.lineTo(cx - dir * 10, 322);
+      ctx.quadraticCurveTo(cx - dir * 2, 205, cx - dir * 18, 92);
+      ctx.closePath();
+      ctx.fill();
+      ctx.fillStyle = '#f2c14e';
+      ctx.fillRect(cx - 10 + dir * 6, 226, 20, 7);
+    }
+    ctx.fillStyle = '#c99738';
+    roundRect(winX - 115, 86, 230, 9, 4);
+    ctx.fill();
+
+    // 【飾り12】窓辺の鉢植え
+    ctx.fillStyle = '#c96a4b';
+    roundRect(winX - 18, 282, 36, 24, 5);
+    ctx.fill();
+    ctx.fillStyle = '#4ea868';
+    for (let lf = -2; lf <= 2; lf++) {
+      ctx.beginPath();
+      ctx.ellipse(winX + lf * 7, 274 - Math.abs(lf) * 2, 6, 13, lf * 0.35, 0, Math.PI * 2);
+      ctx.fill();
+    }
+
+    // 【飾り4】王様の肖像画
+    ctx.fillStyle = '#c99738';
+    roundRect(268, 100, 72, 84, 7);
+    ctx.fill();
+    ctx.fillStyle = '#453766';
+    roundRect(276, 108, 56, 68, 4);
+    ctx.fill();
+    ctx.fillStyle = '#ffd2a6';
+    ctx.beginPath();
+    ctx.arc(304, 143, 13, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.fillStyle = '#ffffff';
+    ctx.beginPath();
+    ctx.arc(304, 152, 11, 0, Math.PI);
+    ctx.fill();
+    drawCrownShape(304, 126, 22, 14);
+
+    // 【飾り5】お城の風景画
+    ctx.fillStyle = '#c99738';
+    roundRect(934, 102, 78, 74, 7);
+    ctx.fill();
+    ctx.fillStyle = '#33527d';
+    roundRect(942, 110, 62, 58, 4);
+    ctx.fill();
+    ctx.fillStyle = '#62a86b';
+    ctx.fillRect(942, 150, 62, 18);
+    ctx.fillStyle = '#e8dfd1';
+    ctx.fillRect(962, 128, 22, 24);
+    ctx.fillStyle = '#d9534f';
+    ctx.beginPath();
+    ctx.moveTo(959, 128);
+    ctx.lineTo(973, 115);
+    ctx.lineTo(987, 128);
+    ctx.closePath();
+    ctx.fill();
+
+    // 【飾り6】壁掛け紋章シールド
+    ctx.save();
+    ctx.translate(1168, 155);
+    ctx.strokeStyle = '#d6aa4c';
+    ctx.lineWidth = 4;
+    ctx.beginPath();
+    ctx.moveTo(-26, -26);
+    ctx.lineTo(26, 26);
+    ctx.moveTo(26, -26);
+    ctx.lineTo(-26, 26);
+    ctx.stroke();
+    ctx.fillStyle = '#9e2b3b';
+    ctx.beginPath();
+    ctx.moveTo(-22, -22);
+    ctx.lineTo(22, -22);
+    ctx.lineTo(22, 2);
+    ctx.quadraticCurveTo(0, 28, 0, 28);
+    ctx.quadraticCurveTo(-22, 12, -22, 2);
+    ctx.closePath();
+    ctx.fill();
+    ctx.stroke();
+    drawCrownShape(0, -3, 20, 13);
+    ctx.restore();
+
+    // 【飾り1】天井シャンデリア照明
+    ctx.save();
+    ctx.translate(362, 0);
+    ctx.strokeStyle = '#b58932';
+    ctx.lineWidth = 4;
+    ctx.beginPath();
+    ctx.moveTo(0, -100);
+    ctx.lineTo(0, 42);
+    ctx.moveTo(-36, 48);
+    ctx.quadraticCurveTo(0, 62, 36, 48);
+    ctx.stroke();
+    for (const lx of [-36, 0, 36]) {
+      const glowA = 0.22 + env.lampGlow * 0.48;
+      ctx.fillStyle = `rgba(255, 224, 130, ${glowA.toFixed(3)})`;
+      ctx.beginPath();
+      ctx.arc(lx, 42, 18, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.fillStyle = '#fff5cc';
+      ctx.beginPath();
+      ctx.ellipse(lx, 40, 6, 10, 0, 0, Math.PI * 2);
+      ctx.fill();
+    }
+    ctx.restore();
+
+    // 【飾り2】天井の星と月モビール
+    ctx.save();
+    ctx.translate(918, 0);
+    ctx.rotate(Math.sin(worldTime * 1.4) * 0.08);
+    ctx.strokeStyle = '#d1a854';
+    ctx.lineWidth = 2.5;
+    ctx.beginPath();
+    ctx.moveTo(0, -100);
+    ctx.lineTo(0, 42);
+    ctx.moveTo(-42, 42);
+    ctx.lineTo(42, 42);
+    ctx.moveTo(-42, 42);
+    ctx.lineTo(-42, 74);
+    ctx.moveTo(0, 42);
+    ctx.lineTo(0, 84);
+    ctx.moveTo(42, 42);
+    ctx.lineTo(42, 70);
+    ctx.stroke();
+    ctx.fillStyle = '#ffe169';
+    drawStarShape(-42, 78, 5, 11, 5);
+    ctx.fill();
+    drawStarShape(42, 74, 5, 10, 4.5);
+    ctx.fill();
+    ctx.beginPath();
+    ctx.arc(0, 90, 11, 0.3, Math.PI * 1.7);
+    ctx.fill();
+    ctx.restore();
+
+    // 【家具5】木製本棚 ＋ 【飾り8,9,10】地球儀・本束2段
+    ctx.fillStyle = '#633d2c';
+    roundRect(22, 326, 124, 162, 8);
+    ctx.fill();
+    ctx.fillStyle = '#472a1d';
+    ctx.fillRect(32, 340, 104, 58);
+    ctx.fillRect(32, 410, 104, 62);
+    const bookColors = ['#d9534f', '#5bc0de', '#f0ad4e', '#5cb85c', '#b678d6', '#ff8da1'];
+    for (let row = 0; row < 2; row++) {
+      for (let b = 0; b < 6; b++) {
+        ctx.fillStyle = bookColors[(b + row * 2) % bookColors.length];
+        roundRect(36 + b * 16, row === 0 ? 352 : 422, 13, 44, 2);
+        ctx.fill();
+      }
+    }
+    ctx.strokeStyle = '#c99738';
+    ctx.lineWidth = 3;
+    ctx.beginPath();
+    ctx.moveTo(82, 326);
+    ctx.lineTo(82, 316);
+    ctx.stroke();
+    ctx.fillStyle = '#4fa3d1';
+    ctx.beginPath();
+    ctx.arc(82, 300, 15, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.fillStyle = '#68b86b';
+    ctx.beginPath();
+    ctx.arc(78, 297, 6, 0, Math.PI * 2);
+    ctx.arc(88, 304, 5, 0, Math.PI * 2);
+    ctx.fill();
+
+    // 【家具6】左ナイトテーブル ＋ 【飾り11】湯気ティーカップ
+    ctx.fillStyle = '#734834';
+    roundRect(166, 376, 86, 112, 8);
+    ctx.fill();
+    ctx.fillStyle = '#573424';
+    roundRect(176, 394, 66, 36, 5);
+    ctx.fill();
+    ctx.fillStyle = '#f2c14e';
+    ctx.beginPath();
+    ctx.arc(209, 412, 4, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.fillStyle = '#fff5e6';
+    ctx.beginPath();
+    ctx.ellipse(209, 374, 18, 5, 0, 0, Math.PI * 2);
+    ctx.fill();
+    roundRect(197, 358, 24, 16, 6);
+    ctx.fill();
+    ctx.strokeStyle = `rgba(255,255,255,${(0.35 + Math.sin(worldTime * 3) * 0.15).toFixed(2)})`;
+    ctx.lineWidth = 2;
+    ctx.beginPath();
+    ctx.moveTo(205, 352);
+    ctx.quadraticCurveTo(201 + Math.sin(worldTime * 2.5) * 4, 342, 207, 333);
+    ctx.moveTo(214, 353);
+    ctx.quadraticCurveTo(218 - Math.sin(worldTime * 2.5) * 4, 343, 213, 334);
+    ctx.stroke();
+
+    // 【家具8】木製おもちゃ箱
+    ctx.fillStyle = '#8c5338';
+    roundRect(26, 472, 118, 66, 10);
+    ctx.fill();
+    ctx.fillStyle = '#a86746';
+    roundRect(22, 462, 126, 18, 7);
+    ctx.fill();
+    ctx.fillStyle = '#ffd447';
+    drawStarShape(85, 507, 5, 14, 6);
+    ctx.fill();
+
+    // 【家具9】振り子柱時計（時間帯に針が連動）
+    ctx.fillStyle = '#5e3827';
+    roundRect(1028, 152, 78, 334, 12);
+    ctx.fill();
+    ctx.fillStyle = '#42261a';
+    roundRect(1042, 248, 50, 165, 8);
+    ctx.fill();
+    const pendAngle = Math.sin(worldTime * 3.1) * 0.24;
+    ctx.save();
+    ctx.translate(1067, 255);
+    ctx.rotate(pendAngle);
+    ctx.strokeStyle = '#e0b34c';
+    ctx.lineWidth = 3;
+    ctx.beginPath();
+    ctx.moveTo(0, 0);
+    ctx.lineTo(0, 112);
+    ctx.stroke();
+    ctx.fillStyle = '#ffd257';
+    ctx.beginPath();
+    ctx.arc(0, 116, 14, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.restore();
+    ctx.fillStyle = '#fff6df';
+    ctx.beginPath();
+    ctx.arc(1067, 196, 28, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.strokeStyle = '#c99738';
+    ctx.lineWidth = 4;
+    ctx.stroke();
+    const hourAng = env.dayProgress * Math.PI * 2 - Math.PI / 2;
+    const minAng = env.dayProgress * Math.PI * 8 - Math.PI / 2;
+    ctx.strokeStyle = '#3b241b';
+    ctx.lineWidth = 3;
+    ctx.beginPath();
+    ctx.moveTo(1067, 196);
+    ctx.lineTo(1067 + Math.cos(hourAng) * 14, 196 + Math.sin(hourAng) * 14);
+    ctx.moveTo(1067, 196);
+    ctx.lineTo(1067 + Math.cos(minAng) * 21, 196 + Math.sin(minAng) * 21);
+    ctx.stroke();
+
+    // 【家具11】右ナイトテーブル ＋ 【飾り12】シェードランプ
+    ctx.fillStyle = '#734834';
+    roundRect(1004, 376, 84, 112, 8);
+    ctx.fill();
+    ctx.fillStyle = '#573424';
+    roundRect(1014, 394, 64, 36, 5);
+    ctx.fill();
+    if (env.lampGlow > 0.05) {
+      const lg = ctx.createRadialGradient(1046, 342, 8, 1046, 342, 145);
+      lg.addColorStop(0, `rgba(255, 214, 120, ${(env.lampGlow * 0.58).toFixed(3)})`);
+      lg.addColorStop(1, 'rgba(255, 200, 100, 0)');
+      ctx.fillStyle = lg;
+      ctx.beginPath();
+      ctx.arc(1046, 342, 145, 0, Math.PI * 2);
+      ctx.fill();
+    }
+    ctx.fillStyle = '#d4a243';
+    ctx.fillRect(1042, 352, 8, 24);
+    roundRect(1032, 371, 28, 6, 3);
+    ctx.fill();
+    ctx.fillStyle = env.lampGlow > 0.4 ? '#ffe28a' : '#e8cfa0';
+    ctx.beginPath();
+    ctx.moveTo(1024, 354);
+    ctx.lineTo(1033, 324);
+    ctx.lineTo(1059, 324);
+    ctx.lineTo(1068, 354);
+    ctx.closePath();
+    ctx.fill();
+
+    // 【家具10】引き出しチェスト ＋ 【飾り13,14】花瓶・砂時計
+    ctx.fillStyle = '#6b4230';
+    roundRect(1116, 340, 130, 148, 9);
+    ctx.fill();
+    for (let dr = 0; dr < 3; dr++) {
+      ctx.fillStyle = '#523022';
+      roundRect(1128, 354 + dr * 42, 106, 32, 5);
+      ctx.fill();
+      ctx.fillStyle = '#e6b84c';
+      ctx.beginPath();
+      ctx.arc(1156, 370 + dr * 42, 3.5, 0, Math.PI * 2);
+      ctx.arc(1206, 370 + dr * 42, 3.5, 0, Math.PI * 2);
+      ctx.fill();
+    }
+    ctx.fillStyle = '#5aa9c4';
+    ctx.beginPath();
+    ctx.ellipse(1156, 328, 12, 15, 0, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.fillStyle = '#ff6b8b';
+    ctx.beginPath();
+    ctx.arc(1149, 306, 7, 0, Math.PI * 2);
+    ctx.arc(1162, 304, 7, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.fillStyle = '#ffe066';
+    ctx.beginPath();
+    ctx.arc(1156, 298, 6, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.fillStyle = '#d9ad4a';
+    ctx.fillRect(1198, 314, 22, 4);
+    ctx.fillRect(1198, 336, 22, 4);
+    ctx.fillStyle = '#aee6f5';
+    ctx.beginPath();
+    ctx.moveTo(1201, 318);
+    ctx.lineTo(1217, 318);
+    ctx.lineTo(1209, 327);
+    ctx.lineTo(1217, 336);
+    ctx.lineTo(1201, 336);
+    ctx.lineTo(1209, 327);
+    ctx.closePath();
+    ctx.fill();
+
+    // 【家具12】王冠コートスタンド ＋ 【飾り15】王様マント
+    ctx.strokeStyle = '#593728';
+    ctx.lineWidth = 7;
+    ctx.beginPath();
+    ctx.moveTo(1250, 255);
+    ctx.lineTo(1250, 502);
+    ctx.moveTo(1230, 502);
+    ctx.lineTo(1270, 502);
+    ctx.stroke();
+    drawCrownShape(1250, 246, 22, 14);
+    ctx.fillStyle = '#b8293d';
+    ctx.beginPath();
+    ctx.moveTo(1248, 275);
+    ctx.quadraticCurveTo(1226, 335, 1232, 405);
+    ctx.lineTo(1262, 402);
+    ctx.quadraticCurveTo(1264, 335, 1252, 275);
+    ctx.closePath();
+    ctx.fill();
+
+    // 【家具7】左右の丸ラグマット（下の帯が細くなった分、床面が広々と使える）
+    for (const rx of [140, 1140]) {
+      ctx.save();
+      ctx.translate(rx, 622);
+      ctx.fillStyle = 'rgba(0,0,0,0.18)';
+      ctx.beginPath();
+      ctx.ellipse(0, 6, 120, 82, 0, 0, Math.PI * 2);
+      ctx.fill();
+
+      const rugColors = ['#8a3b58', '#c97b53', '#e6be7e', '#5a7d7c'];
+      const radii = [116, 94, 70, 44];
+      radii.forEach((rad, i) => {
+        ctx.fillStyle = rugColors[i];
+        ctx.beginPath();
+        ctx.ellipse(0, 0, rad, rad * 0.68, 0, 0, Math.PI * 2);
+        ctx.fill();
+      });
+      ctx.restore();
+    }
+
+    // 【飾り16】王様スリッパ一対
+    for (let s = 0; s < 2; s++) {
+      ctx.save();
+      ctx.translate(226 + s * 24, 696 + s * 5);
+      ctx.rotate(-0.2);
+      ctx.fillStyle = '#a82846';
+      ctx.beginPath();
+      ctx.ellipse(0, 0, 11, 18, 0, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.fillStyle = '#ffd447';
+      ctx.beginPath();
+      ctx.arc(0, -5, 4, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.restore();
+    }
+
+    // 時間帯の全体ライティングヴェール（夕方・夜・深夜・明け方の空気感を部屋全体にも反映）
+    ctx.fillStyle = `rgba(${env.ambientTint[0]},${env.ambientTint[1]},${env.ambientTint[2]},${env.ambientTint[3].toFixed(3)})`;
+    ctx.fillRect(-bleed, -bleed, STAGE_W + bleed * 2, STAGE_H + bleed * 2);
+
+    // 【飾り3】上部ガーランドと安心スター列
+    drawTopGarlandAndStars();
+  }
+
+  function drawTopGarlandAndStars() {
+    ctx.save();
+    ctx.strokeStyle = '#d8b25c';
+    ctx.lineWidth = 3;
+    ctx.beginPath();
+    ctx.moveTo(155, 16);
+    ctx.quadraticCurveTo(640, 82, 1125, 16);
+    ctx.stroke();
+
+    const flagCols = ['#e85d75', '#f5b841', '#56b895', '#6a8ee8', '#c978d6'];
+    const flagCount = 18;
+    for (let i = 0; i < flagCount; i++) {
+      const u1 = i / flagCount;
+      const u2 = (i + 1) / flagCount;
+      const um = (u1 + u2) * 0.5;
+      const x1 = lerp(165, 1115, u1);
+      const x2 = lerp(165, 1115, u2);
+      const xm = (x1 + x2) * 0.5;
+      const y1 = 16 + Math.sin(u1 * Math.PI) * 32;
+      const y2 = 16 + Math.sin(u2 * Math.PI) * 32;
+      const ym = 16 + Math.sin(um * Math.PI) * 32 + 19 + Math.sin(worldTime * 2 + i) * 1.5;
+
+      ctx.fillStyle = flagCols[i % flagCols.length];
+      ctx.beginPath();
+      ctx.moveTo(x1, y1);
+      ctx.lineTo(x2, y2);
+      ctx.lineTo(xm, ym);
+      ctx.closePath();
+      ctx.fill();
+    }
+
+    const visibleStars = Math.min(totalStars, 26);
+    for (let i = 0; i < visibleStars; i++) {
+      const pos = getGarlandStarPos(i);
+      const tier = Math.floor((totalStars - 1 - i) / 26);
+      const pulse = 1 + Math.sin(worldTime * 3.5 + i * 0.7) * 0.11;
+      const swayX = Math.sin(worldTime * 1.8 + i) * 2;
+
+      ctx.save();
+      ctx.translate(pos.x + swayX, pos.y + 7);
+      ctx.scale(pulse, pulse);
+
+      if (tier >= 1) {
+        ctx.fillStyle = 'rgba(255, 238, 120, 0.45)';
+        ctx.beginPath();
+        ctx.arc(0, 0, 18, 0, Math.PI * 2);
+        ctx.fill();
+      }
+      ctx.fillStyle = tier >= 1 ? '#fff07c' : '#ffd53d';
+      ctx.strokeStyle = '#c48312';
+      ctx.lineWidth = 2.2;
+      drawStarShape(0, 0, 5, 13.5, 6);
+      ctx.fill();
+      ctx.stroke();
+      ctx.restore();
+    }
+    ctx.restore();
+  }
+
+  // ==================== 王様（顔を大きく！）と巨大布団の描画 ====================
+  function drawBedAndKing() {
+    const breath = Math.sin(king.breathPhase);
+    const breathLift = (breath + 1) * 0.5 * (11 + snoreAccum * 13);
+    const isAngryAny = king.mood === 'angry' || king.mood === 'tantrum';
+    const isLonelyAny = king.mood === 'lonely' || king.mood === 'lonely_tantrum';
+
+    const shakeX = isAngryAny
+      ? Math.sin(worldTime * 42) * (king.mood === 'tantrum' ? 9 : 4.5)
+      : (isLonelyAny ? Math.sin(worldTime * 30) * (king.mood === 'lonely_tantrum' ? 7 : 3) : 0);
+
+    ctx.save();
+    ctx.translate(shakeX, 0);
+
+    // ベッドの影
+    ctx.fillStyle = 'rgba(0,0,0,0.28)';
+    roundRect(FUTON.x - 16, FUTON.y + 18, FUTON.w + 32, FUTON.h + 18, 44);
+    ctx.fill();
+
+    // 【家具1】王様の巨大ベッドフレーム
+    ctx.fillStyle = '#5e3424';
+    roundRect(278, 152, 724, 150, 36);
+    ctx.fill();
+    ctx.strokeStyle = '#c99738';
+    ctx.lineWidth = 5;
+    roundRect(292, 166, 696, 122, 28);
+    ctx.stroke();
+    drawCrownShape(640, 146, 56, 30);
+
+    for (const px of [278, 1002]) {
+      ctx.fillStyle = '#703f2c';
+      roundRect(px - 16, 138, 32, 165, 10);
+      ctx.fill();
+      ctx.fillStyle = '#e0b044';
+      ctx.beginPath();
+      ctx.arc(px, 134, 15, 0, Math.PI * 2);
+      ctx.fill();
+    }
+
+    // マットレス土台
+    ctx.fillStyle = '#f5ead6';
+    roundRect(FUTON.x + 8, FUTON.y - 16, FUTON.w - 16, FUTON.h + 8, 40);
+    ctx.fill();
+
+    // 【飾り17】大きな王様枕＆サブクッション2個（大きな顔に合わせて枕もワイド化）
+    ctx.fillStyle = '#e6c9e8';
+    roundRect(318, 214, 165, 86, 30);
+    ctx.fill();
+    roundRect(797, 214, 165, 86, 30);
+    ctx.fill();
+
+    ctx.fillStyle = '#fff9ee';
+    ctx.strokeStyle = '#e6c675';
+    ctx.lineWidth = 5;
+    roundRect(435, 194, 410, 128, 46);
+    ctx.fill();
+    ctx.stroke();
+
+    // 王様が安心している時や、ぬいぐるみを戻した瞬間の黄金オーラ
+    if (king.mood === 'happy' || king.sootheGlowTimer > 0) {
+      const boost = king.sootheGlowTimer > 0 ? 45 : 0;
+      const auraR = 148 + snoreAccum * 40 + boost;
+      const aura = ctx.createRadialGradient(640, 278, 35, 640, 278, auraR);
+      const alpha = king.sootheGlowTimer > 0
+        ? 0.55
+        : 0.24 + king.peaceProgress * 0.26;
+      aura.addColorStop(0, `rgba(255, 235, 125, ${alpha.toFixed(3)})`);
+      aura.addColorStop(1, 'rgba(255, 220, 110, 0)');
+      ctx.fillStyle = aura;
+      ctx.beginPath();
+      ctx.arc(640, 278, auraR, 0, Math.PI * 2);
+      ctx.fill();
+    }
+
+    // ===== 王様の大きな顔（約1.46倍に拡大し表情が遠くからでも一目瞭然！） =====
+    const isTantrumAny = king.mood === 'tantrum' || king.mood === 'lonely_tantrum';
+    const headY = isTantrumAny ? 250 : 276 - breathLift * 0.22;
+    const FACE_SCALE = 1.46;
+
+    ctx.save();
+    ctx.translate(640, headY);
+    ctx.scale(FACE_SCALE, FACE_SCALE);
+
+    // 王冠付きナイトキャップ
+    ctx.fillStyle = '#8b2f52';
+    ctx.beginPath();
+    ctx.moveTo(-64, -22);
+    ctx.quadraticCurveTo(-15, -92, 78, -56 + Math.sin(worldTime * 2) * 4);
+    ctx.quadraticCurveTo(45, -18, 64, -22);
+    ctx.closePath();
+    ctx.fill();
+    ctx.fillStyle = '#fff7eb';
+    ctx.beginPath();
+    ctx.arc(82, -54 + Math.sin(worldTime * 2) * 4, 15, 0, Math.PI * 2);
+    ctx.fill();
+    drawCrownShape(0, -34, 98, 36);
+
+    // 耳
+    ctx.fillStyle = '#ffcca8';
+    ctx.beginPath();
+    ctx.arc(-69, 4, 16, 0, Math.PI * 2);
+    ctx.arc(69, 4, 16, 0, Math.PI * 2);
+    ctx.fill();
+
+    // 顔の輪郭（くっきり縁取り付き）
+    ctx.fillStyle = '#ffd6b5';
+    ctx.strokeStyle = '#d49b72';
+    ctx.lineWidth = 2.5;
+    ctx.beginPath();
+    ctx.ellipse(0, 6, 69, 57, 0, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.stroke();
+
+    // ほっぺ
+    ctx.fillStyle = isAngryAny
+      ? 'rgba(255, 65, 65, 0.6)'
+      : (isLonelyAny ? 'rgba(115, 180, 255, 0.5)' : 'rgba(255, 140, 150, 0.48)');
+    ctx.beginPath();
+    ctx.ellipse(-41, 14, 16, 10.5, 0, 0, Math.PI * 2);
+    ctx.ellipse(41, 14, 16, 10.5, 0, 0, Math.PI * 2);
+    ctx.fill();
+
+    // 立派な白いおひげ
+    ctx.fillStyle = '#ffffff';
+    ctx.beginPath();
+    ctx.arc(-38, 39, 25, 0, Math.PI * 2);
+    ctx.arc(38, 39, 25, 0, Math.PI * 2);
+    ctx.arc(-18, 49, 27, 0, Math.PI * 2);
+    ctx.arc(18, 49, 27, 0, Math.PI * 2);
+    ctx.arc(0, 53, 31, 0, Math.PI * 2);
+    ctx.fill();
+
+    // 丸いお鼻
+    ctx.fillStyle = '#ffad87';
+    ctx.beginPath();
+    ctx.ellipse(0, 8, 14, 10.5, 0, 0, Math.PI * 2);
+    ctx.fill();
+
+    // 目と眉毛
+    ctx.lineCap = 'round';
+    if (isAngryAny) {
+      // うるさすぎて怒り眉
+      ctx.strokeStyle = '#ffffff';
+      ctx.lineWidth = 8.5;
+      ctx.beginPath();
+      ctx.moveTo(-45, -19);
+      ctx.lineTo(-15, -5);
+      ctx.moveTo(45, -19);
+      ctx.lineTo(15, -5);
+      ctx.stroke();
+
+      ctx.strokeStyle = '#4a2c20';
+      ctx.lineWidth = 4.2;
+      if (king.mood === 'tantrum') {
+        ctx.fillStyle = '#3b231a';
+        ctx.beginPath();
+        ctx.arc(-28, 2, 6.5, 0, Math.PI * 2);
+        ctx.arc(28, 2, 6.5, 0, Math.PI * 2);
+        ctx.fill();
+      } else {
+        ctx.beginPath();
+        ctx.moveTo(-38, 2);
+        ctx.lineTo(-18, 5);
+        ctx.moveTo(38, 2);
+        ctx.lineTo(18, 5);
+        ctx.stroke();
+      }
+    } else if (isLonelyAny) {
+      // 静かすぎて寂しく眉をひそめて怒り・ぐずり起きそうになる表情
+      ctx.strokeStyle = '#ffffff';
+      ctx.lineWidth = 8.5;
+      ctx.beginPath();
+      ctx.moveTo(-45, -6);
+      ctx.lineTo(-16, -18);
+      ctx.moveTo(45, -6);
+      ctx.lineTo(16, -18);
+      ctx.stroke();
+
+      ctx.strokeStyle = '#4a2c20';
+      ctx.lineWidth = 4;
+      if (king.mood === 'lonely_tantrum') {
+        ctx.fillStyle = '#3b231a';
+        ctx.beginPath();
+        ctx.arc(-28, 2, 6, 0, Math.PI * 2);
+        ctx.arc(28, 2, 6, 0, Math.PI * 2);
+        ctx.fill();
+      } else {
+        ctx.beginPath();
+        ctx.arc(-28, 5, 10, Math.PI * 1.15, Math.PI * 1.85);
+        ctx.stroke();
+        ctx.beginPath();
+        ctx.arc(28, 5, 10, Math.PI * 1.15, Math.PI * 1.85);
+        ctx.stroke();
+      }
+      // 涙粒
+      ctx.fillStyle = '#7ad0ff';
+      ctx.beginPath();
+      ctx.arc(-45, 10 + Math.sin(worldTime * 6) * 2, 5.5, 0, Math.PI * 2);
+      ctx.arc(45, 10 + Math.cos(worldTime * 6) * 2, 5.5, 0, Math.PI * 2);
+      ctx.fill();
+    } else {
+      // 安心スヤスヤ幸せ顔（ぬいぐるみを戻した直後はさらに満面の笑み）
+      ctx.strokeStyle = '#ffffff';
+      ctx.lineWidth = 7.5;
+      ctx.beginPath();
+      ctx.arc(-28, -13, 14, Math.PI * 1.15, Math.PI * 1.85);
+      ctx.stroke();
+      ctx.beginPath();
+      ctx.arc(28, -13, 14, Math.PI * 1.15, Math.PI * 1.85);
+      ctx.stroke();
+
+      ctx.strokeStyle = '#4a2c20';
+      ctx.lineWidth = 4.2;
+      if (king.sootheGlowTimer > 0) {
+        // にっこりアーチ目
+        ctx.beginPath();
+        ctx.arc(-28, 2, 11, Math.PI * 1.12, Math.PI * 1.88);
+        ctx.stroke();
+        ctx.beginPath();
+        ctx.arc(28, 2, 11, Math.PI * 1.12, Math.PI * 1.88);
+        ctx.stroke();
+      } else {
+        ctx.beginPath();
+        ctx.arc(-28, -1, 11.5, Math.PI * 0.12, Math.PI * 0.88);
+        ctx.stroke();
+        ctx.beginPath();
+        ctx.arc(28, -1, 11.5, Math.PI * 0.12, Math.PI * 0.88);
+        ctx.stroke();
+      }
+    }
+
+    // 口ひげ＆お口
+    ctx.fillStyle = '#f2f2f7';
+    ctx.beginPath();
+    ctx.ellipse(-17, 22, 21, 9.5, -0.18, 0, Math.PI * 2);
+    ctx.ellipse(17, 22, 21, 9.5, 0.18, 0, Math.PI * 2);
+    ctx.fill();
+
+    if (isAngryAny) {
+      ctx.fillStyle = '#8c2d3c';
+      ctx.beginPath();
+      ctx.ellipse(0, 31, 13, 8.5, 0, 0, Math.PI * 2);
+      ctx.fill();
+      for (const side of [-1, 1]) {
+        const px = side * 84;
+        const py = -22 + Math.sin(worldTime * 10) * 4;
+        ctx.fillStyle = '#ff5e4d';
+        ctx.beginPath();
+        ctx.arc(px, py, 11, 0, Math.PI * 2);
+        ctx.arc(px + side * 9, py - 7, 9, 0, Math.PI * 2);
+        ctx.fill();
+      }
+    } else if (isLonelyAny) {
+      ctx.fillStyle = '#6b3b4e';
+      ctx.beginPath();
+      ctx.ellipse(0, 32, 11, 7, 0, 0, Math.PI * 2);
+      ctx.fill();
+      // 寂しくてぬいぐるみを求める吹き出しアイコン（文字なし：くまシルエット＋ハート）
+      const bx = 88;
+      const by = -24 + Math.sin(worldTime * 5) * 3.5;
+      ctx.fillStyle = 'rgba(235, 248, 255, 0.92)';
+      ctx.strokeStyle = '#7ab8ff';
+      ctx.lineWidth = 2.5;
+      ctx.beginPath();
+      ctx.arc(bx, by, 20, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.stroke();
+      ctx.fillStyle = '#b57b52';
+      ctx.beginPath();
+      ctx.arc(bx - 6, by - 6, 4.5, 0, Math.PI * 2);
+      ctx.arc(bx + 6, by - 6, 4.5, 0, Math.PI * 2);
+      ctx.arc(bx, by + 1, 9, 0, Math.PI * 2);
+      ctx.fill();
+      drawHeartShape(bx + 10, by - 10, 10, '#ff6b9d');
+    } else {
+      if (king.sootheGlowTimer > 0) {
+        ctx.strokeStyle = '#a8384b';
+        ctx.lineWidth = 3.8;
+        ctx.beginPath();
+        ctx.arc(0, 26, 10, 0.15, Math.PI - 0.15);
+        ctx.stroke();
+      } else {
+        const mouthR = 5 + Math.max(0, breath) * (4.5 + snoreAccum * 5);
+        ctx.fillStyle = '#a84c58';
+        ctx.beginPath();
+        ctx.arc(0, 30, mouthR, 0, Math.PI * 2);
+        ctx.fill();
+      }
+    }
+    ctx.restore();
+
+    // ===== 呼吸で大きく上下する巨大な「おこられ布団」本体 =====
+    const bellyLift = breathLift * 1.45;
+    const futonTopY = (isLonelyAny ? FUTON.y + 62 : FUTON.y + 74) - bellyLift * 0.52;
+
+    // 布団から出た王様の大きな両手
+    ctx.fillStyle = '#ffd2b0';
+    ctx.strokeStyle = '#d49b72';
+    ctx.lineWidth = 3;
+    const handY = futonTopY + 18;
+    ctx.beginPath();
+    ctx.arc(432, handY, 27, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.stroke();
+    ctx.beginPath();
+    ctx.arc(848, handY, 27, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.stroke();
+
+    ctx.save();
+    ctx.beginPath();
+    ctx.moveTo(FUTON.x, futonTopY + 42);
+    ctx.quadraticCurveTo(FUTON.cx, futonTopY - 34 - bellyLift, FUTON.x + FUTON.w, futonTopY + 42);
+    ctx.lineTo(FUTON.x + FUTON.w + 10, FUTON.y + FUTON.h - 24);
+    ctx.quadraticCurveTo(FUTON.cx, FUTON.y + FUTON.h + 26, FUTON.x - 10, FUTON.y + FUTON.h - 24);
+    ctx.closePath();
+
+    // 布団は上に乗る大きな玩具が見分けやすいよう少し深みのある上品なロイヤル色
+    const fGrad = ctx.createLinearGradient(FUTON.cx, futonTopY - 30, FUTON.cx, FUTON.y + FUTON.h);
+    if (isAngryAny) {
+      fGrad.addColorStop(0, '#c93838');
+      fGrad.addColorStop(0.55, '#9e1f30');
+      fGrad.addColorStop(1, '#6e1222');
+    } else if (isLonelyAny) {
+      fGrad.addColorStop(0, '#784273');
+      fGrad.addColorStop(0.55, '#572c59');
+      fGrad.addColorStop(1, '#3b1b40');
+    } else {
+      fGrad.addColorStop(0, '#ad2e50');
+      fGrad.addColorStop(0.55, '#851e3e');
+      fGrad.addColorStop(1, '#5c122b');
+    }
+    ctx.fillStyle = fGrad;
+    ctx.fill();
+
+    // 【飾り18】布団のキルティング＆刺繍模様
+    ctx.clip();
+
+    ctx.fillStyle = '#fff5e4';
+    ctx.beginPath();
+    ctx.moveTo(FUTON.x - 15, futonTopY - 40);
+    ctx.lineTo(FUTON.x + FUTON.w + 15, futonTopY - 40);
+    ctx.lineTo(FUTON.x + FUTON.w + 15, futonTopY + 50);
+    ctx.quadraticCurveTo(FUTON.cx, futonTopY + 2 - bellyLift * 0.55, FUTON.x - 15, futonTopY + 50);
+    ctx.closePath();
+    ctx.fill();
+
+    ctx.strokeStyle = 'rgba(255, 222, 130, 0.22)';
+    ctx.lineWidth = 3;
+    for (let gx = FUTON.x - 120; gx < FUTON.x + FUTON.w + 160; gx += 120) {
+      ctx.beginPath();
+      ctx.moveTo(gx, futonTopY);
+      ctx.lineTo(gx + 220, FUTON.y + FUTON.h + 30);
+      ctx.moveTo(gx + 220, futonTopY);
+      ctx.lineTo(gx, FUTON.y + FUTON.h + 30);
+      ctx.stroke();
+    }
+
+    const motifs = [
+      { x: 405, y: 475, kind: 'star' },
+      { x: 640, y: 460, kind: 'crown' },
+      { x: 875, y: 475, kind: 'star' },
+      { x: 520, y: 600, kind: 'moon' },
+      { x: 760, y: 600, kind: 'moon' },
+      { x: 360, y: 625, kind: 'diamond' },
+      { x: 920, y: 625, kind: 'diamond' }
+    ];
+    for (const m of motifs) {
+      const my = m.y - bellyLift * 0.6;
+      if (m.kind === 'crown') {
+        drawCrownShape(m.x, my, 42, 26, 'rgba(255,220,105,0.42)', 'rgba(255,130,160,0.55)');
+      } else if (m.kind === 'star') {
+        ctx.fillStyle = 'rgba(255, 226, 120, 0.36)';
+        drawStarShape(m.x, my, 5, 18, 8);
+        ctx.fill();
+      } else if (m.kind === 'moon') {
+        ctx.fillStyle = 'rgba(255, 226, 120, 0.34)';
+        ctx.beginPath();
+        ctx.arc(m.x, my, 15, 0.4, Math.PI * 1.65);
+        ctx.fill();
+      } else {
+        ctx.fillStyle = 'rgba(255, 226, 120, 0.3)';
+        ctx.beginPath();
+        ctx.moveTo(m.x, my - 14);
+        ctx.lineTo(m.x + 11, my);
+        ctx.lineTo(m.x, my + 14);
+        ctx.lineTo(m.x - 11, my);
+        ctx.closePath();
+        ctx.fill();
+      }
+    }
+    ctx.restore();
+
+    ctx.strokeStyle = '#f2c66d';
+    ctx.lineWidth = 5;
+    ctx.beginPath();
+    ctx.moveTo(FUTON.x, futonTopY + 42);
+    ctx.quadraticCurveTo(FUTON.cx, futonTopY - 34 - bellyLift, FUTON.x + FUTON.w, futonTopY + 42);
+    ctx.lineTo(FUTON.x + FUTON.w + 10, FUTON.y + FUTON.h - 24);
+    ctx.quadraticCurveTo(FUTON.cx, FUTON.y + FUTON.h + 26, FUTON.x - 10, FUTON.y + FUTON.h - 24);
+    ctx.closePath();
+    ctx.stroke();
+
+    ctx.restore();
+  }
+
+  // ==================== 玩具14種の大型＆くっきり判別イラスト描画 ====================
+  function drawToyGraphic(type, phase, isRinging, isSoothing, withBadgeRim = false) {
+    // 布団の濃い色の上でも一目で形が判別できるよう、玩具の背後に明るいソフト白縁ステッカーベースを敷く
+    if (withBadgeRim) {
+      ctx.fillStyle = isRinging
+        ? 'rgba(255, 245, 200, 0.94)'
+        : (isSoothing ? 'rgba(235, 255, 245, 0.92)' : 'rgba(255, 250, 240, 0.88)');
+      ctx.strokeStyle = isRinging ? '#ff5733' : (isSoothing ? '#4cd9a0' : '#6e4e3a');
+      ctx.lineWidth = isRinging ? 3.5 : 2.5;
+      ctx.beginPath();
+      ctx.arc(0, 2, 33, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.stroke();
+    }
+
+    switch (type) {
+      case 'alarm': {
+        const bellShake = isRinging ? Math.sin(phase * 2.4) * 0.35 : 0;
+        ctx.fillStyle = '#d98a2b';
+        ctx.fillRect(-16, 20, 7, 10);
+        ctx.fillRect(9, 20, 7, 10);
+        ctx.save();
+        ctx.rotate(bellShake);
+        ctx.fillStyle = '#ffd447';
+        ctx.strokeStyle = '#9c6212';
+        ctx.lineWidth = 2;
+        ctx.beginPath();
+        ctx.arc(-20, -22, 12, Math.PI * 0.8, Math.PI * 2.05);
+        ctx.fill();
+        ctx.stroke();
+        ctx.beginPath();
+        ctx.arc(20, -22, 12, Math.PI * 0.95, Math.PI * 2.2);
+        ctx.fill();
+        ctx.stroke();
+        ctx.strokeStyle = '#c98518';
+        ctx.lineWidth = 4;
+        ctx.beginPath();
+        ctx.moveTo(0, -22);
+        ctx.lineTo(0, -34);
+        ctx.stroke();
+        ctx.restore();
+        ctx.fillStyle = '#ef3e3e';
+        ctx.strokeStyle = '#8c1919';
+        ctx.lineWidth = 2.5;
+        ctx.beginPath();
+        ctx.arc(0, 2, 25, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.stroke();
+        ctx.fillStyle = '#ffffff';
+        ctx.beginPath();
+        ctx.arc(0, 2, 18, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.strokeStyle = '#2d1e18';
+        ctx.lineWidth = 3.2;
+        ctx.beginPath();
+        ctx.moveTo(0, 2);
+        ctx.lineTo(Math.cos(phase) * 11, 2 + Math.sin(phase) * 11);
+        ctx.moveTo(0, 2);
+        ctx.lineTo(8, -7);
+        ctx.stroke();
+        break;
+      }
+      case 'drum': {
+        ctx.fillStyle = '#e84535';
+        ctx.strokeStyle = '#871d14';
+        ctx.lineWidth = 2.5;
+        roundRect(-26, -12, 52, 34, 8);
+        ctx.fill();
+        ctx.stroke();
+        ctx.fillStyle = '#fff5d9';
+        ctx.beginPath();
+        ctx.ellipse(0, -12, 26, 9, 0, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.stroke();
+        ctx.strokeStyle = '#ffd24c';
+        ctx.lineWidth = 3.2;
+        ctx.beginPath();
+        ctx.moveTo(-22, -4);
+        ctx.lineTo(-11, 20);
+        ctx.lineTo(0, -4);
+        ctx.lineTo(11, 20);
+        ctx.lineTo(22, -4);
+        ctx.stroke();
+        const hitL = isRinging ? Math.sin(phase * 1.8) * 10 : 0;
+        const hitR = isRinging ? -Math.sin(phase * 1.8) * 10 : 0;
+        ctx.strokeStyle = '#8f5524';
+        ctx.lineWidth = 4.2;
+        ctx.beginPath();
+        ctx.moveTo(-28, -30);
+        ctx.lineTo(-7, -14 + hitL);
+        ctx.moveTo(28, -30);
+        ctx.lineTo(7, -14 + hitR);
+        ctx.stroke();
+        ctx.fillStyle = '#ffe082';
+        ctx.beginPath();
+        ctx.arc(-7, -14 + hitL, 5.5, 0, Math.PI * 2);
+        ctx.arc(7, -14 + hitR, 5.5, 0, Math.PI * 2);
+        ctx.fill();
+        break;
+      }
+      case 'trumpet': {
+        const puff = isRinging ? 1 + Math.sin(phase * 2) * 0.16 : 1;
+        ctx.save();
+        ctx.rotate(-0.28);
+        ctx.fillStyle = '#f5b82e';
+        ctx.strokeStyle = '#996508';
+        ctx.lineWidth = 2.4;
+        roundRect(-28, -5, 36, 10, 4);
+        ctx.fill();
+        ctx.stroke();
+        ctx.strokeStyle = '#c98812';
+        ctx.lineWidth = 4;
+        ctx.strokeRect(-14, 4, 20, 10);
+        ctx.fillStyle = '#fff3c4';
+        for (let p = -1; p <= 1; p++) {
+          ctx.fillRect(p * 6 - 3, -14, 4.5, 9);
+        }
+        ctx.save();
+        ctx.translate(18, 0);
+        ctx.scale(puff, puff);
+        ctx.fillStyle = '#ffd447';
+        ctx.strokeStyle = '#996508';
+        ctx.lineWidth = 2.4;
+        ctx.beginPath();
+        ctx.moveTo(-12, -5);
+        ctx.quadraticCurveTo(6, -8, 15, -21);
+        ctx.lineTo(15, 21);
+        ctx.quadraticCurveTo(6, 8, -12, 5);
+        ctx.closePath();
+        ctx.fill();
+        ctx.stroke();
+        ctx.restore();
+        ctx.restore();
+        break;
+      }
+      case 'cymbal_monkey': {
+        ctx.fillStyle = '#8f5838';
+        ctx.beginPath();
+        ctx.arc(-18, -10, 8.5, 0, Math.PI * 2);
+        ctx.arc(18, -10, 8.5, 0, Math.PI * 2);
+        ctx.arc(0, -10, 18.5, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.fillStyle = '#f5cfa8';
+        ctx.beginPath();
+        ctx.ellipse(0, -6, 13.5, 10.5, 0, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.fillStyle = '#e0354b';
+        roundRect(-10, -32, 20, 10, 3);
+        ctx.fill();
+        ctx.fillStyle = '#2e1c14';
+        ctx.beginPath();
+        ctx.arc(-5, -10, isRinging ? 3.2 : 2.3, 0, Math.PI * 2);
+        ctx.arc(5, -10, isRinging ? 3.2 : 2.3, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.fillStyle = '#d93f54';
+        roundRect(-14, 6, 28, 22, 8);
+        ctx.fill();
+        const clap = isRinging ? Math.abs(Math.sin(phase * 2)) * 12 : 11;
+        ctx.fillStyle = '#ffd54a';
+        ctx.strokeStyle = '#a37410';
+        ctx.lineWidth = 2;
+        ctx.beginPath();
+        ctx.ellipse(-4 - clap, 14, 5.5, 16, -0.15, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.stroke();
+        ctx.beginPath();
+        ctx.ellipse(4 + clap, 14, 5.5, 16, 0.15, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.stroke();
+        break;
+      }
+      case 'robot': {
+        ctx.strokeStyle = '#c99418';
+        ctx.lineWidth = 3.5;
+        ctx.beginPath();
+        ctx.moveTo(0, -22);
+        ctx.lineTo(0, -33);
+        ctx.stroke();
+        ctx.fillStyle = isRinging && Math.sin(phase * 3) > 0 ? '#ff2a2a' : '#ff6b6b';
+        ctx.beginPath();
+        ctx.arc(0, -35, 5.5, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.fillStyle = '#4da8e0';
+        ctx.strokeStyle = '#1f5a85';
+        ctx.lineWidth = 2.4;
+        roundRect(-17, -22, 34, 22, 6);
+        ctx.fill();
+        ctx.stroke();
+        ctx.fillStyle = '#3682b8';
+        roundRect(-21, 2, 42, 26, 7);
+        ctx.fill();
+        ctx.stroke();
+        ctx.fillStyle = isRinging ? '#fff059' : '#ffffff';
+        ctx.beginPath();
+        ctx.arc(-7, -12, 4.8, 0, Math.PI * 2);
+        ctx.arc(7, -12, 4.8, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.fillStyle = '#ffe17d';
+        roundRect(-12, 9, 24, 11, 3);
+        ctx.fill();
+        break;
+      }
+      case 'firetruck': {
+        ctx.fillStyle = '#e03535';
+        ctx.strokeStyle = '#821515';
+        ctx.lineWidth = 2.4;
+        roundRect(-28, -4, 54, 24, 7);
+        ctx.fill();
+        ctx.stroke();
+        roundRect(2, -18, 22, 18, 5);
+        ctx.fill();
+        ctx.stroke();
+        ctx.fillStyle = '#bfe9ff';
+        roundRect(8, -14, 13, 10, 3);
+        ctx.fill();
+        ctx.strokeStyle = '#ffffff';
+        ctx.lineWidth = 3.2;
+        ctx.strokeRect(-24, -12, 24, 6);
+        ctx.fillStyle = isRinging && Math.sin(phase * 2.5) > 0 ? '#ffea36' : '#ff5c5c';
+        ctx.beginPath();
+        ctx.arc(12, -22, 6.5, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.fillStyle = '#26222e';
+        ctx.beginPath();
+        ctx.arc(-15, 21, 8.5, 0, Math.PI * 2);
+        ctx.arc(14, 21, 8.5, 0, Math.PI * 2);
+        ctx.fill();
+        break;
+      }
+      case 'duck': {
+        ctx.fillStyle = '#ffd22b';
+        ctx.strokeStyle = '#b5840b';
+        ctx.lineWidth = 2.3;
+        ctx.beginPath();
+        ctx.ellipse(-2, 11, 24, 16, 0, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.stroke();
+        ctx.beginPath();
+        ctx.arc(10, -9, 15, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.stroke();
+        ctx.fillStyle = '#ffffff';
+        ctx.beginPath();
+        ctx.ellipse(8, -23, 12, 5, -0.15, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.fillStyle = '#2f70cc';
+        ctx.fillRect(-1, -22, 18, 4);
+        const beakOpen = isRinging ? Math.abs(Math.sin(phase * 2)) * 5 : 0;
+        ctx.fillStyle = '#ff731c';
+        ctx.beginPath();
+        ctx.ellipse(24, -9 - beakOpen * 0.4, 9.5, 4.2, -0.1, 0, Math.PI * 2);
+        ctx.ellipse(23, -6 + beakOpen * 0.5, 8.5, 3.8, 0.15, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.fillStyle = '#2b211e';
+        ctx.beginPath();
+        ctx.arc(14, -12, 3, 0, Math.PI * 2);
+        ctx.fill();
+        break;
+      }
+      case 'tambourine': {
+        const jingle = isRinging ? Math.sin(phase * 3) * 2.5 : 0;
+        for (let i = 0; i < 6; i++) {
+          const a = (i / 6) * Math.PI * 1.4 - Math.PI * 1.2;
+          const jx = Math.cos(a) * 25 + jingle;
+          const jy = Math.sin(a) * 25;
+          ctx.fillStyle = '#ffd038';
+          ctx.strokeStyle = '#9c6e0c';
+          ctx.lineWidth = 1.8;
+          ctx.beginPath();
+          ctx.arc(jx, jy, 7, 0, Math.PI * 2);
+          ctx.fill();
+          ctx.stroke();
+        }
+        ctx.fillStyle = '#fff0f5';
+        ctx.strokeStyle = '#f04e7c';
+        ctx.lineWidth = 7;
+        ctx.beginPath();
+        ctx.arc(0, 2, 22, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.stroke();
+        ctx.fillStyle = '#ff8fb1';
+        drawStarShape(0, 2, 5, 11.5, 5.2);
+        ctx.fill();
+        break;
+      }
+      case 'bear': {
+        const br = 1 + Math.sin(phase * 0.8) * 0.05;
+        ctx.save();
+        ctx.scale(br, 2 - br);
+        ctx.fillStyle = '#b57445';
+        ctx.strokeStyle = '#663a1c';
+        ctx.lineWidth = 2.2;
+        ctx.beginPath();
+        ctx.arc(-16, -18, 9, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.stroke();
+        ctx.beginPath();
+        ctx.arc(16, -18, 9, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.stroke();
+        ctx.beginPath();
+        ctx.ellipse(0, 12, 20, 16, 0, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.stroke();
+        ctx.beginPath();
+        ctx.arc(0, -6, 18.5, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.stroke();
+        ctx.fillStyle = '#f5d2b5';
+        ctx.beginPath();
+        ctx.ellipse(0, -2, 10.5, 8, 0, 0, Math.PI * 2);
+        ctx.ellipse(0, 13, 11, 10, 0, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.fillStyle = '#4f2f1a';
+        ctx.beginPath();
+        ctx.arc(0, -5, 3.8, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.strokeStyle = '#4a2c1a';
+        ctx.lineWidth = 2.6;
+        ctx.beginPath();
+        ctx.arc(-7, -9, 4, 0.2, Math.PI - 0.2);
+        ctx.stroke();
+        ctx.beginPath();
+        ctx.arc(7, -9, 4, 0.2, Math.PI - 0.2);
+        ctx.stroke();
+        if (isSoothing) {
+          ctx.fillStyle = 'rgba(180, 240, 255, 0.85)';
+          ctx.beginPath();
+          ctx.arc(12, -2, 4.5 + Math.sin(phase) * 2.2, 0, Math.PI * 2);
+          ctx.fill();
+        }
+        ctx.restore();
+        break;
+      }
+      case 'bunny': {
+        ctx.fillStyle = '#ff9ebb';
+        ctx.strokeStyle = '#a34865';
+        ctx.lineWidth = 2.2;
+        ctx.beginPath();
+        ctx.ellipse(-9, -23, 6.5, 15, -0.2, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.stroke();
+        ctx.beginPath();
+        ctx.ellipse(9, -22, 6.5, 15, 0.25, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.stroke();
+        ctx.beginPath();
+        ctx.ellipse(0, 12, 18.5, 15, 0, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.stroke();
+        ctx.beginPath();
+        ctx.arc(0, -4, 16.5, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.stroke();
+        ctx.fillStyle = '#ffe3ec';
+        ctx.beginPath();
+        ctx.ellipse(-9, -23, 3.2, 10, -0.2, 0, Math.PI * 2);
+        ctx.ellipse(9, -22, 3.2, 10, 0.25, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.fillStyle = '#ff802b';
+        ctx.beginPath();
+        ctx.moveTo(-8, 10);
+        ctx.lineTo(11, 16);
+        ctx.lineTo(-6, 21);
+        ctx.closePath();
+        ctx.fill();
+        ctx.strokeStyle = '#6e3446';
+        ctx.lineWidth = 2.4;
+        ctx.beginPath();
+        ctx.arc(-6, -5, 3.8, 0.2, Math.PI - 0.2);
+        ctx.stroke();
+        ctx.beginPath();
+        ctx.arc(6, -5, 3.8, 0.2, Math.PI - 0.2);
+        ctx.stroke();
+        break;
+      }
+      case 'musicbox': {
+        ctx.fillStyle = '#7858bd';
+        ctx.strokeStyle = '#3e2773';
+        ctx.lineWidth = 2.4;
+        roundRect(-22, -2, 44, 26, 7);
+        ctx.fill();
+        ctx.stroke();
+        ctx.strokeStyle = '#ffe27a';
+        ctx.lineWidth = 2.5;
+        roundRect(-18, 2, 36, 18, 4);
+        ctx.stroke();
+        ctx.save();
+        ctx.translate(0, -14);
+        ctx.rotate(isSoothing ? worldTime * 1.8 : worldTime * 0.4);
+        ctx.fillStyle = '#ffd94a';
+        ctx.strokeStyle = '#ad7b10';
+        ctx.lineWidth = 2;
+        drawStarShape(0, 0, 5, 13.5, 6);
+        ctx.fill();
+        ctx.stroke();
+        ctx.restore();
+        break;
+      }
+      case 'cat': {
+        const purr = 1 + Math.sin(phase * 1.1) * 0.045;
+        ctx.save();
+        ctx.scale(purr, purr);
+        ctx.fillStyle = '#f5953b';
+        ctx.strokeStyle = '#8f490c';
+        ctx.lineWidth = 2.2;
+        ctx.beginPath();
+        ctx.ellipse(0, 6, 25, 18, 0, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.stroke();
+        ctx.beginPath();
+        ctx.arc(-11, -3, 13.5, 0, Math.PI * 2);
+        ctx.moveTo(-22, -10);
+        ctx.lineTo(-18, -22);
+        ctx.lineTo(-10, -14);
+        ctx.moveTo(-10, -14);
+        ctx.lineTo(-2, -22);
+        ctx.lineTo(0, -9);
+        ctx.fill();
+        ctx.stroke();
+        ctx.strokeStyle = '#bd5f15';
+        ctx.lineWidth = 3.5;
+        ctx.beginPath();
+        ctx.arc(4, 10, 17, -0.3, Math.PI * 0.85);
+        ctx.stroke();
+        ctx.strokeStyle = '#5c3418';
+        ctx.lineWidth = 2.4;
+        ctx.beginPath();
+        ctx.arc(-15, -2, 3.2, 0.2, Math.PI - 0.2);
+        ctx.stroke();
+        ctx.beginPath();
+        ctx.arc(-6, -2, 3.2, 0.2, Math.PI - 0.2);
+        ctx.stroke();
+        ctx.restore();
+        break;
+      }
+      case 'sheep': {
+        ctx.fillStyle = '#ffffff';
+        ctx.strokeStyle = '#9e8e82';
+        ctx.lineWidth = 2.2;
+        const puffs = [
+          [-14, 0, 12], [0, -8, 14], [14, 0, 12],
+          [-12, 12, 12], [2, 14, 13], [14, 11, 11]
+        ];
+        for (const [px, py, pr] of puffs) {
+          ctx.beginPath();
+          ctx.arc(px, py, pr, 0, Math.PI * 2);
+          ctx.fill();
+          ctx.stroke();
+        }
+        for (const [px, py, pr] of puffs) {
+          ctx.beginPath();
+          ctx.arc(px, py, pr - 1.2, 0, Math.PI * 2);
+          ctx.fill();
+        }
+        ctx.fillStyle = '#736058';
+        ctx.beginPath();
+        ctx.ellipse(-4, 2, 11.5, 10.5, 0, 0, Math.PI * 2);
+        ctx.ellipse(-15, 0, 5, 3, -0.4, 0, Math.PI * 2);
+        ctx.ellipse(7, 0, 5, 3, 0.4, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.strokeStyle = '#fff8f0';
+        ctx.lineWidth = 2.2;
+        ctx.beginPath();
+        ctx.arc(-7, 2, 2.8, 0.2, Math.PI - 0.2);
+        ctx.stroke();
+        ctx.beginPath();
+        ctx.arc(0, 2, 2.8, 0.2, Math.PI - 0.2);
+        ctx.stroke();
+        break;
+      }
+      case 'turtle': {
+        const rock = Math.sin(phase * 0.9) * 0.08;
+        ctx.save();
+        ctx.rotate(rock);
+        ctx.fillStyle = '#7fd4ab';
+        ctx.strokeStyle = '#2d7050';
+        ctx.lineWidth = 2.2;
+        ctx.beginPath();
+        ctx.arc(22, 10, 9, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.stroke();
+        ctx.beginPath();
+        ctx.ellipse(-14, 18, 7, 4, 0, 0, Math.PI * 2);
+        ctx.ellipse(12, 18, 7, 4, 0, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.fillStyle = '#479e76';
+        ctx.beginPath();
+        ctx.arc(-2, 12, 21, Math.PI, 0);
+        ctx.closePath();
+        ctx.fill();
+        ctx.stroke();
+        ctx.fillStyle = '#f5b05b';
+        ctx.beginPath();
+        ctx.arc(-4, -9, 10, Math.PI, 0);
+        ctx.closePath();
+        ctx.fill();
+        ctx.stroke();
+        ctx.fillStyle = '#9fe3c4';
+        ctx.beginPath();
+        ctx.arc(7, -11, 5, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.restore();
+        break;
+      }
+    }
+  }
+
+  function drawAllToys() {
+    const sorted = [...toys].sort((a, b) => {
+      if (a.dragPointerId !== null && b.dragPointerId === null) return 1;
+      if (a.dragPointerId === null && b.dragPointerId !== null) return -1;
+      return a.y - b.y;
+    });
+
+    const BASE_TOY_SCALE = 1.36; // 布団の上でも床でも大きくはっきり見えるサイズ
+
+    for (const t of sorted) {
+      const isDragging = t.dragPointerId !== null;
+      const isRinging = t.category === 'loud' && t.state === 'ringing';
+      const isWaking = t.category === 'loud' && t.state === 'waking';
+      const isSoothing = t.category === 'quiet' && t.state === 'soothing';
+
+      let jitterX = 0;
+      let jitterY = 0;
+      let rot = 0;
+      if (isRinging) {
+        jitterX = Math.sin(t.animPhase * 2.3) * 5.5;
+        jitterY = -Math.abs(Math.cos(t.animPhase * 1.9)) * 8.5;
+        rot = Math.sin(t.animPhase * 2.1) * 0.2;
+      } else if (isWaking) {
+        jitterX = Math.sin(worldTime * 36) * 3.5;
+        rot = Math.sin(worldTime * 30) * 0.12;
+      } else if (isSoothing) {
+        jitterY = Math.sin(t.animPhase * 0.8) * 2.8;
+      } else {
+        jitterX = Math.sin(worldTime * 5 + t.uid * 3) * 0.8;
+        jitterY = Math.cos(worldTime * 2.4 + t.uid) * 1.2;
+      }
+
+      // 影
+      ctx.fillStyle = 'rgba(0,0,0,0.28)';
+      ctx.beginPath();
+      const shadowScale = Math.max(0.55, 1 - t.z / 240);
+      ctx.ellipse(t.x, t.y + 34, 38 * shadowScale, 14 * shadowScale, 0, 0, Math.PI * 2);
+      ctx.fill();
+
+      ctx.save();
+      ctx.translate(t.x + jitterX, t.y - t.z + jitterY);
+      const sc = BASE_TOY_SCALE * (isDragging ? 1.18 : (isRinging ? 1.1 : 1.0));
+      ctx.scale(sc, sc);
+      ctx.rotate(rot);
+
+      // 状態オーラ
+      if (isRinging) {
+        ctx.fillStyle = 'rgba(255, 85, 55, 0.34)';
+        ctx.beginPath();
+        ctx.arc(0, 2, 43 + Math.sin(t.animPhase) * 4, 0, Math.PI * 2);
+        ctx.fill();
+      } else if (isWaking) {
+        ctx.strokeStyle = 'rgba(255, 230, 95, 0.92)';
+        ctx.lineWidth = 3.5;
+        ctx.beginPath();
+        ctx.arc(0, 2, 39, 0, Math.PI * 2);
+        ctx.stroke();
+      } else if (isSoothing) {
+        ctx.fillStyle = 'rgba(130, 250, 205, 0.28)';
+        ctx.beginPath();
+        ctx.arc(0, 2, 40 + Math.sin(t.animPhase) * 3, 0, Math.PI * 2);
+        ctx.fill();
+      } else if (t.category === 'quiet' && !isInsideFuton(t.x, t.y) && displayNoise < NOISE_MIN_OK + 8) {
+        // 静かになってきたら床のぬいぐるみがピンク色に優しく脈打って「戻してね」とアピール
+        const glow = 0.35 + 0.25 * Math.sin(worldTime * 6);
+        ctx.fillStyle = `rgba(255, 175, 225, ${glow.toFixed(3)})`;
+        ctx.beginPath();
+        ctx.arc(0, 2, 44, 0, Math.PI * 2);
+        ctx.fill();
+      }
+
+      drawToyGraphic(t.type, t.animPhase, isRinging, isSoothing, true);
+
+      // 鳴っている玩具は大きな赤い音符も飛び出す
+      if (isRinging) {
+        const noteBob = Math.sin(t.animPhase * 1.5) * 4;
+        drawMusicNoteIcon(26, -28 + noteBob, 0.72, '#ff4d4d', true);
+      } else if (isSoothing) {
+        // 布団で寄り添う静かなぬいぐるみからは小さな優しい緑音符とハートが浮かぶ
+        const hy = -33 - ((worldTime * 15 + t.uid * 9) % 14);
+        drawHeartShape(-18, hy, 10, 'rgba(255, 170, 210, 0.9)');
+        drawMusicNoteIcon(20, hy + 2, 0.48, '#74f2b8', false);
+      }
+
+      ctx.restore();
+    }
+  }
+
+  // ==================== エフェクト・連鎖アークの描画 ====================
+  function drawEffects() {
+    // 静かすぎるときの「床のぬいぐるみ → 布団」導きハート＆音符アーチ
+    for (const ht of hintTrails) {
+      const u = ht.t / ht.dur;
+      for (let k = 0; k < 4; k++) {
+        const p = Math.max(0, Math.min(1, u * 1.25 - k * 0.13));
+        const hx = lerp(ht.sx, ht.tx, p);
+        const hy = lerp(ht.sy, ht.ty, p) - Math.sin(p * Math.PI) * 85;
+        const alpha = (1 - u) * (1 - k * 0.18);
+        drawHeartShape(hx, hy, 18 - k * 2, `rgba(255, 165, 218, ${alpha.toFixed(3)})`);
+      }
+    }
+
+    // 波紋リング
+    for (const r of ripples) {
+      const p = r.t / r.dur;
+      const rad = 16 + (r.maxR - 16) * p;
+      ctx.save();
+      ctx.globalAlpha = Math.max(0, 1 - p);
+      ctx.strokeStyle = r.color;
+      ctx.lineWidth = r.lineW * (1 - p * 0.5);
+      ctx.beginPath();
+      ctx.arc(r.x, r.y, rad, 0, Math.PI * 2);
+      ctx.stroke();
+      ctx.restore();
+    }
+
+    // うるさい玩具を外へ出した時の起床連鎖稲妻
+    for (const arc of chainArcs) {
+      const p = Math.min(1, arc.t / arc.dur);
+      ctx.save();
+      ctx.strokeStyle = '#ffbe3b';
+      ctx.lineWidth = 5.5;
+      ctx.beginPath();
+      const steps = 10;
+      for (let s = 0; s <= steps; s++) {
+        const u = (s / steps) * p;
+        const ax = lerp(arc.x1, arc.x2, u);
+        const ay = lerp(arc.y1, arc.y2, u) - Math.sin(u * Math.PI) * 58 + Math.sin(u * 28 + worldTime * 30) * 8;
+        if (s === 0) ctx.moveTo(ax, ay);
+        else ctx.lineTo(ax, ay);
+      }
+      ctx.stroke();
+      const headX = lerp(arc.x1, arc.x2, p);
+      const headY = lerp(arc.y1, arc.y2, p) - Math.sin(p * Math.PI) * 58;
+      ctx.fillStyle = '#fff380';
+      drawStarShape(headX, headY, 6, 16, 6.5, worldTime * 8);
+      ctx.fill();
+      ctx.restore();
+    }
+
+    // 静かなぬいぐるみを戻した時の「ぬいぐるみ → 王様 → 安心スター」光る音符＆ハート連鎖アーチ
+    for (const sc of sootheChains) {
+      const p = Math.min(1, sc.t / sc.dur);
+      ctx.save();
+      // パステル虹色の光リボン
+      const grad = ctx.createLinearGradient(sc.sx, sc.sy, sc.tx, sc.ty);
+      grad.addColorStop(0, 'rgba(130, 248, 205, 0.85)');
+      grad.addColorStop(0.5, 'rgba(255, 190, 225, 0.9)');
+      grad.addColorStop(1, 'rgba(255, 230, 110, 0.95)');
+      ctx.strokeStyle = grad;
+      ctx.lineWidth = 8 * (1 - p * 0.25);
+      ctx.lineCap = 'round';
+      ctx.beginPath();
+      const steps = 16;
+      for (let s = 0; s <= steps; s++) {
+        const u = (s / steps) * p;
+        const ax = lerp(sc.sx, sc.tx, u);
+        const ay = lerp(sc.sy, sc.ty, u) - Math.sin(u * Math.PI) * 95;
+        if (s === 0) ctx.moveTo(ax, ay);
+        else ctx.lineTo(ax, ay);
+      }
+      ctx.stroke();
+
+      // アーチの上を連なって飛んでいく音符・ハート・星
+      for (let k = 0; k < 3; k++) {
+        const u = Math.max(0, p - k * 0.16);
+        const ix = lerp(sc.sx, sc.tx, u);
+        const iy = lerp(sc.sy, sc.ty, u) - Math.sin(u * Math.PI) * 95;
+        if (k === 0) {
+          drawMusicNoteIcon(ix, iy, 0.85, '#ffe45e', true);
+        } else if (k === 1) {
+          drawHeartShape(ix, iy, 18, '#ff7eb6');
+        } else {
+          ctx.fillStyle = '#7ef5c4';
+          drawStarShape(ix, iy, 5, 12, 5.5);
+          ctx.fill();
+        }
+      }
+      ctx.restore();
+    }
+
+    // 王様のいびきドリームバブル
+    for (const b of sleepBubbles) {
+      const p = b.life / b.maxLife;
+      const alpha = p < 0.15 ? p / 0.15 : (p > 0.75 ? (1 - p) / 0.25 : 1);
+      const r = b.r * (0.68 + Math.min(0.45, p * 0.8));
+      ctx.save();
+      ctx.globalAlpha = alpha * 0.88;
+      ctx.fillStyle = 'rgba(215, 240, 255, 0.3)';
+      ctx.strokeStyle = 'rgba(255, 245, 195, 0.88)';
+      ctx.lineWidth = 2.6;
+      ctx.beginPath();
+      ctx.arc(b.x, b.y, r, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.stroke();
+
+      ctx.fillStyle = 'rgba(255,255,255,0.68)';
+      ctx.beginPath();
+      ctx.arc(b.x - r * 0.35, b.y - r * 0.35, r * 0.16, 0, Math.PI * 2);
+      ctx.fill();
+
+      ctx.fillStyle = '#ffe57f';
+      if (b.motif === 0) {
+        ctx.beginPath();
+        ctx.arc(b.x, b.y, r * 0.42, 0.35, Math.PI * 1.65);
+        ctx.fill();
+      } else if (b.motif === 1) {
+        drawStarShape(b.x, b.y, 5, r * 0.45, r * 0.2);
+        ctx.fill();
+      } else {
+        ctx.fillStyle = '#fff5fa';
+        ctx.beginPath();
+        ctx.arc(b.x - r * 0.15, b.y + 2, r * 0.24, 0, Math.PI * 2);
+        ctx.arc(b.x + r * 0.14, b.y + 2, r * 0.22, 0, Math.PI * 2);
+        ctx.arc(b.x, b.y - r * 0.1, r * 0.25, 0, Math.PI * 2);
+        ctx.fill();
+      }
+      ctx.restore();
+    }
+
+    // 下の明るい帯へ大きく飛んでいくコレクション玩具
+    for (const ft of flyingTokens) {
+      const p = ft.t / ft.dur;
+      const x = lerp(ft.sx, ft.tx, p);
+      const y = lerp(ft.sy, ft.ty, p) - Math.sin(p * Math.PI) * 120;
+      const sc = lerp(1.25, 0.95, p);
+      ctx.save();
+      ctx.translate(x, y);
+      ctx.scale(sc, sc);
+      drawToyGraphic(ft.type, worldTime * 5, false, false, true);
+      ctx.restore();
+    }
+
+    // 上のガーランドへ飛んでいく大きな安心スター
+    for (const fs of flyingStars) {
+      const p = fs.t / fs.dur;
+      const x = lerp(fs.sx, fs.tx, p);
+      const y = lerp(fs.sy, fs.ty, p) - Math.sin(p * Math.PI) * 80;
+      const sc = 1.25 - p * 0.25;
+      ctx.save();
+      ctx.translate(x, y);
+      ctx.scale(sc, sc);
+      ctx.rotate(p * Math.PI * 2);
+      ctx.fillStyle = 'rgba(255, 238, 120, 0.45)';
+      ctx.beginPath();
+      ctx.arc(0, 0, 26, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.fillStyle = '#ffe45e';
+      ctx.strokeStyle = '#c98614';
+      ctx.lineWidth = 3;
+      drawStarShape(0, 0, 5, 21, 9.5);
+      ctx.fill();
+      ctx.stroke();
+      ctx.restore();
+    }
+
+    for (const sp of sparkles) {
+      const p = sp.life / sp.maxLife;
+      ctx.save();
+      ctx.globalAlpha = Math.max(0, 1 - p);
+      ctx.fillStyle = sp.color;
+      drawStarShape(sp.x, sp.y, 4, sp.r * 1.4, sp.r * 0.5, sp.life * 6);
+      ctx.fill();
+      ctx.restore();
+    }
+  }
+
+  // ==================== (改修3) 音符の数と大きさで分かる騒がしさメーター ＋ 時間帯絵 ====================
+  function drawNoteMeterAndTimeIcon(env) {
+    const mx = 640;
+    const my = 104;
+    const mw = 446;
+    const mh = 68;
+    const left = mx - mw * 0.5;
+
+    const isTooQuiet = displayNoise < NOISE_MIN_OK;
+    const isTooLoud = displayNoise > NOISE_MAX_OK;
+
+    ctx.save();
+    // 明るく見やすいクリーム＆ロイヤルフレーム背景
+    ctx.fillStyle = isTooLoud
+      ? 'rgba(72, 18, 28, 0.92)'
+      : (isTooQuiet ? 'rgba(24, 38, 72, 0.92)' : 'rgba(42, 28, 64, 0.9)');
+    ctx.strokeStyle = isTooLoud ? '#ff6b6b' : (isTooQuiet ? '#7cc8ff' : '#f2c65a');
+    ctx.lineWidth = 4.5;
+    roundRect(left, my - mh * 0.5, mw, mh, 34);
+    ctx.fill();
+    ctx.stroke();
+
+    // 7つの音符スロット：左(1〜2)＝静かすぎ、中央(3〜5)＝王様安心ゾーン、右(6〜7)＝うるさすぎ！
+    // 中央3〜5番スロットの背後に「ちょうどいい安心グリーン枠」を敷いて目標が一目で分かるようにする
+    const slotStartX = left + 62;
+    const slotStep = (mw - 124) / 6;
+    ctx.fillStyle = 'rgba(110, 235, 170, 0.22)';
+    ctx.strokeStyle = 'rgba(130, 245, 185, 0.45)';
+    ctx.lineWidth = 2;
+    roundRect(slotStartX + slotStep * 1.55, my - mh * 0.5 + 7, slotStep * 2.9, mh - 14, 22);
+    ctx.fill();
+    ctx.stroke();
+
+    // 騒がしさ(0..100)から「光って踊る音符の数(1〜7個)」を算出
+    // <25 (静かすぎ) => 1個だけ小さくしょんぼり
+    // 25..68 (ちょうどいい) => 3〜5個が心地よく並んではずむ
+    // >68 (うるさすぎ) => 6〜7個すべてが巨大化して真っ赤に暴れる
+    let activeNotes = 4;
+    if (displayNoise < 16) activeNotes = 1;
+    else if (displayNoise < NOISE_MIN_OK) activeNotes = 2;
+    else if (displayNoise < 39) activeNotes = 3;
+    else if (displayNoise < 54) activeNotes = 4;
+    else if (displayNoise <= NOISE_MAX_OK) activeNotes = 5;
+    else if (displayNoise < 84) activeNotes = 6;
+    else activeNotes = 7;
+
+    for (let i = 0; i < 7; i++) {
+      const nx = slotStartX + i * slotStep;
+      // 右に行くほど音符の基礎サイズがだんだん大きくなる（小→中→特大）
+      const progressiveBase = 0.56 + i * 0.14;
+      const isLit = i < activeNotes;
+
+      if (!isLit) {
+        // まだ鳴っていない音符の薄いシルエット枠
+        drawMusicNoteIcon(nx, my + 2, progressiveBase * 0.82, 'rgba(255,255,255,0.14)', i >= 3, 'rgba(255,255,255,0.08)');
+      } else {
+        let noteColor = '#74f2b8';
+        let dynamicScale = progressiveBase;
+        let bobY = 0;
+        let shakeX = 0;
+
+        if (isTooQuiet) {
+          // 静かすぎ：青くてとても小さい音符がプルプル震える
+          noteColor = '#7ad0ff';
+          dynamicScale = progressiveBase * 0.76;
+          bobY = Math.sin(worldTime * 3 + i) * 2;
+        } else if (isTooLoud) {
+          // うるさすぎ：赤〜オレンジの巨大な音符が激しく跳ね回る
+          noteColor = i >= 5 ? '#ff3b3b' : '#ff8c3b';
+          dynamicScale = progressiveBase * (1.18 + Math.sin(worldTime * 22 + i) * 0.12);
+          bobY = Math.sin(worldTime * 18 + i * 1.4) * 6;
+          shakeX = Math.cos(worldTime * 26 + i) * 3;
+          if (i >= 5) {
+            ctx.fillStyle = 'rgba(255, 80, 60, 0.35)';
+            drawStarShape(nx + shakeX, my + bobY, 8, 26, 12, worldTime * 6);
+            ctx.fill();
+          }
+        } else {
+          // ちょうどいい：エメラルド＆ゴールドの中くらい音符が気持ちよさそうにスイング
+          noteColor = i >= 3 ? '#ffe066' : '#74f2b8';
+          dynamicScale = progressiveBase * 1.02;
+          bobY = Math.sin(worldTime * 5.5 + i * 0.9) * 4;
+        }
+
+        drawMusicNoteIcon(nx + shakeX, my + bobY, dynamicScale, noteColor, i % 2 === 1);
+      }
+    }
+
+    // 左端の絵アイコン（静かすぎ＝青い涙粒）
+    ctx.fillStyle = isTooQuiet ? '#7ad0ff' : 'rgba(135, 195, 240, 0.45)';
+    ctx.beginPath();
+    ctx.moveTo(left + 24, my - 11);
+    ctx.quadraticCurveTo(left + 34, my + 2, left + 24, my + 12);
+    ctx.quadraticCurveTo(left + 14, my + 2, left + 24, my - 11);
+    ctx.fill();
+
+    // 中央上の王冠＆育つ安心スターつぼみ
+    drawCrownShape(mx, my - mh * 0.5 - 10, 30, 17);
+    if (!isTooQuiet && !isTooLoud) {
+      const budScale = 0.4 + king.peaceProgress * 0.8;
+      ctx.save();
+      ctx.translate(mx, my - mh * 0.5 - 30);
+      ctx.scale(budScale, budScale);
+      ctx.fillStyle = '#ffe45e';
+      drawStarShape(0, 0, 5, 12, 5.5);
+      ctx.fill();
+      ctx.restore();
+    }
+
+    // 右端の絵アイコン（うるさすぎ＝赤い爆発トゲ）
+    ctx.fillStyle = isTooLoud ? '#ff4747' : 'rgba(240, 120, 115, 0.45)';
+    drawStarShape(left + mw - 24, my, 7, isTooLoud ? 15 : 11, 5.5, worldTime * (isTooLoud ? 7 : 0));
+    ctx.fill();
+
+    // メーター右横に「夕方→夜→深夜→明け方」の4段階が今どこか一目で分かる絵バッジ（文字なし）
+    const tx = left + mw + 58;
+    const ty = my;
+    for (let s = 0; s < 4; s++) {
+      const cx = tx + s * 36;
+      const isCurrent = env.stageIndex === s;
+      const r = isCurrent ? 15 : 11;
+      const bgCols = ['#ff944d', '#3b5998', '#24194d', '#ff9eb5'];
+      ctx.fillStyle = bgCols[s];
+      ctx.strokeStyle = isCurrent ? '#fff3a1' : 'rgba(255,255,255,0.3)';
+      ctx.lineWidth = isCurrent ? 3.5 : 1.5;
+      ctx.beginPath();
+      ctx.arc(cx, ty, r, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.stroke();
+
+      // 各段階のミニシンボル（0:夕日, 1:三日月, 2:深夜の星月, 3:朝日）
+      ctx.fillStyle = '#ffe875';
+      if (s === 0) {
+        ctx.beginPath();
+        ctx.arc(cx, ty + 3, r * 0.5, Math.PI, 0);
+        ctx.fill();
+      } else if (s === 1) {
+        ctx.beginPath();
+        ctx.arc(cx, ty, r * 0.48, 0.4, Math.PI * 1.65);
+        ctx.fill();
+      } else if (s === 2) {
+        drawStarShape(cx, ty, 5, r * 0.55, r * 0.25);
+        ctx.fill();
+      } else {
+        ctx.beginPath();
+        ctx.arc(cx, ty, r * 0.45, 0, Math.PI * 2);
+        ctx.fill();
+      }
+    }
+
+    ctx.restore();
+  }
+
+  // ==================== (改修1) 下の細く明るいコレクション帯（玩具が大きく溜まる） ====================
+  function drawBottomBrightRibbon() {
+    // 画面下端にごく細く（高さ54px）明るいクリーム＆ゴールドの飾りリボン帯を配置し、
+    // 溜まった玩具イラストはその細い帯から上へぷっくり大きく飛び出して並ぶ！
+    const barX = 44;
+    const barY = 776;
+    const barW = STAGE_W - 88;
+    const barH = 52;
+
+    ctx.save();
+    // 柔らかいドロップシャドウ
+    ctx.fillStyle = 'rgba(20, 10, 24, 0.32)';
+    roundRect(barX, barY + 5, barW, barH, 26);
+    ctx.fill();
+
+    // 明るいウォームクリーム〜ゴールドのグラデーション帯
+    const barGrad = ctx.createLinearGradient(0, barY, 0, barY + barH);
+    barGrad.addColorStop(0, '#fff7df');
+    barGrad.addColorStop(0.55, '#fde8b6');
+    barGrad.addColorStop(1, '#f3cf85');
+    ctx.fillStyle = barGrad;
+    ctx.strokeStyle = '#d4952a';
+    ctx.lineWidth = 4;
+    roundRect(barX, barY, barW, barH, 26);
+    ctx.fill();
+    ctx.stroke();
+
+    // 内側の明るいハイライトステッチ線
+    ctx.strokeStyle = 'rgba(255, 255, 255, 0.75)';
+    ctx.lineWidth = 2;
+    roundRect(barX + 5, barY + 4, barW - 10, barH - 8, 22);
+    ctx.stroke();
+
+    // 左端の王冠メダル
+    ctx.fillStyle = '#fff0c2';
+    ctx.strokeStyle = '#d4952a';
+    ctx.lineWidth = 3;
+    ctx.beginPath();
+    ctx.arc(78, barY + barH * 0.5, 22, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.stroke();
+    drawCrownShape(78, barY + barH * 0.5 - 1, 26, 17);
+
+    // たくさん溜まった時の金宝箱スタック（数字なし）
+    if (chestOverflowCount > 0) {
+      const stacks = Math.min(chestOverflowCount, 5);
+      for (let c = 0; c < stacks; c++) {
+        const cx = 128 + (c % 2) * 16;
+        const cy = barY + 30 - Math.floor(c / 2) * 11;
+        ctx.fillStyle = '#e09622';
+        ctx.strokeStyle = '#7d4908';
+        ctx.lineWidth = 2;
+        roundRect(cx - 13, cy - 9, 26, 18, 4);
+        ctx.fill();
+        ctx.stroke();
+        ctx.fillStyle = '#fff29c';
+        ctx.fillRect(cx - 3, cy - 2, 6, 5);
+      }
+    }
+
+    // 外へ出した玩具のイラストを大きく（前回の2倍超のスケール0.95！）くっきり並べて描画
+    for (let i = 0; i < collectedToys.length; i++) {
+      const item = collectedToys[i];
+      const pos = getShelfSlotPos(i);
+      const popScale = 0.94 + item.pop * 0.34;
+      const gentleBob = Math.sin(worldTime * 2.4 + i * 0.7) * 1.8;
+
+      ctx.save();
+      ctx.translate(pos.x, pos.y + gentleBob);
+      // 明るい帯の上で玩具が映える丸座布団影
+      ctx.fillStyle = 'rgba(180, 120, 40, 0.22)';
+      ctx.beginPath();
+      ctx.ellipse(0, 16, 26, 9, 0, 0, Math.PI * 2);
+      ctx.fill();
+
+      ctx.scale(popScale, popScale);
+      drawToyGraphic(item.type, worldTime * 1.6 + i, false, false, true);
+      ctx.restore();
+    }
+
+    ctx.restore();
+  }
+
+  // ==================== メインレンダリング ====================
+  function render() {
+    ctx.setTransform(1, 0, 0, 1, 0, 0);
+    ctx.clearRect(0, 0, canvas.width, canvas.height);
+
+    ctx.save();
+    ctx.scale(dpr, dpr);
+    ctx.translate(viewOffsetX, viewOffsetY);
+    ctx.scale(viewScale, viewScale);
+
+    const env = getBlendedStage();
+
+    drawRoomAndFurniture(env);
+    drawBedAndKing();
+    drawAllToys();
+    drawBottomBrightRibbon();
+    drawEffects();
+    drawNoteMeterAndTimeIcon(env);
+
+    ctx.restore();
+  }
+
+  // ==================== アニメーションループ ====================
+  let lastTs = performance.now();
+  function frame(ts) {
+    const dt = Math.min(0.05, Math.max(0.001, (ts - lastTs) / 1000));
+    lastTs = ts;
+    update(dt);
+    render();
+    requestAnimationFrame(frame);
+  }
+  requestAnimationFrame(frame);
+})();
+</script>
+</body>
+</html>
