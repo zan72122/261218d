@@ -1,0 +1,3032 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no, viewport-fit=cover">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+<title>長ネギをはこぶ</title>
+<style>
+  * {
+    box-sizing: border-box;
+    margin: 0;
+    padding: 0;
+    -webkit-touch-callout: none;
+    -webkit-user-select: none;
+    user-select: none;
+  }
+  html, body {
+    width: 100%;
+    height: 100%;
+    overflow: hidden;
+    background: #87CEEB;
+    touch-action: none;
+  }
+  canvas {
+    display: block;
+    width: 100vw;
+    height: 100vh;
+    touch-action: none;
+  }
+</style>
+</head>
+<body>
+<canvas id="game"></canvas>
+<script>
+(() => {
+  'use strict';
+
+  const canvas = document.getElementById('game');
+  const ctx = canvas.getContext('2d', { alpha: false });
+
+  const VIEW_H = 820;
+  let VIEW_W = 1180;
+  let dpr = 1;
+  const GROUND_Y = 684;
+
+  function resize() {
+    dpr = Math.min(window.devicePixelRatio || 1, 2);
+    const w = window.innerWidth || 1180;
+    const h = window.innerHeight || 820;
+    VIEW_W = Math.max(960, Math.round((w / h) * VIEW_H));
+    canvas.width = Math.round(w * dpr);
+    canvas.height = Math.round(h * dpr);
+  }
+  window.addEventListener('resize', resize);
+  window.addEventListener('orientationchange', () => setTimeout(resize, 120));
+  resize();
+
+  const TAU = Math.PI * 2;
+  const clamp = (v, lo, hi) => (v < lo ? lo : v > hi ? hi : v);
+  const lerp = (a, b, t) => a + (b - a) * t;
+  function angleDiff(a, b) {
+    let d = (b - a) % TAU;
+    if (d > Math.PI) d -= TAU;
+    if (d < -Math.PI) d += TAU;
+    return d;
+  }
+  function lerpColor(hexA, hexB, t) {
+    const a = parseInt(hexA.slice(1), 16);
+    const b = parseInt(hexB.slice(1), 16);
+    const ar = (a >> 16) & 255, ag = (a >> 8) & 255, ab = a & 255;
+    const br = (b >> 16) & 255, bg = (b >> 8) & 255, bb = b & 255;
+    const r = Math.round(lerp(ar, br, t));
+    const g = Math.round(lerp(ag, bg, t));
+    const bl = Math.round(lerp(ab, bb, t));
+    return `rgb(${r},${g},${bl})`;
+  }
+
+  // =========================================================================
+  // Procedural Gentle WebAudio Engine (No external assets)
+  // =========================================================================
+  const Sound = {
+    ctx: null,
+    muted: false,
+    unlocked: false,
+    lastStrainTime: 0,
+    lastStepTime: 0,
+    pentatonic: [523.25, 587.33, 659.25, 783.99, 880.0, 1046.5, 1174.66, 1318.51, 1567.98],
+
+    init() {
+      if (!this.ctx) {
+        const AC = window.AudioContext || window.webkitAudioContext;
+        if (AC) this.ctx = new AC();
+      }
+      if (this.ctx && this.ctx.state === 'suspended') {
+        this.ctx.resume();
+      }
+      if (this.ctx && !this.unlocked) {
+        const buf = this.ctx.createBuffer(1, 1, 22050);
+        const src = this.ctx.createBufferSource();
+        src.buffer = buf;
+        src.connect(this.ctx.destination);
+        src.start(0);
+        this.unlocked = true;
+      }
+    },
+
+    tone(freq, dur = 0.18, type = 'sine', vol = 0.11, freqEnd = null, delay = 0) {
+      if (this.muted || !this.ctx) return;
+      const now = this.ctx.currentTime + delay;
+      const osc = this.ctx.createOscillator();
+      const gain = this.ctx.createGain();
+      osc.type = type;
+      osc.frequency.setValueAtTime(Math.max(40, freq), now);
+      if (freqEnd !== null) {
+        osc.frequency.exponentialRampToValueAtTime(Math.max(40, freqEnd), now + dur);
+      }
+      gain.gain.setValueAtTime(0.0001, now);
+      gain.gain.linearRampToValueAtTime(vol, now + Math.min(0.018, dur * 0.25));
+      gain.gain.exponentialRampToValueAtTime(0.0001, now + dur);
+      osc.connect(gain);
+      gain.connect(this.ctx.destination);
+      osc.start(now);
+      osc.stop(now + dur + 0.02);
+    },
+
+    softNoise(dur = 0.12, vol = 0.045, centerFreq = 900) {
+      if (this.muted || !this.ctx) return;
+      const now = this.ctx.currentTime;
+      const len = Math.floor(this.ctx.sampleRate * dur);
+      const buf = this.ctx.createBuffer(1, len, this.ctx.sampleRate);
+      const data = buf.getChannelData(0);
+      for (let i = 0; i < len; i++) {
+        data[i] = (Math.random() * 2 - 1) * Math.sin((i / len) * Math.PI);
+      }
+      const src = this.ctx.createBufferSource();
+      src.buffer = buf;
+      const filter = this.ctx.createBiquadFilter();
+      filter.type = 'bandpass';
+      filter.frequency.value = centerFreq;
+      filter.Q.value = 1.4;
+      const gain = this.ctx.createGain();
+      gain.gain.setValueAtTime(vol, now);
+      gain.gain.exponentialRampToValueAtTime(0.0001, now + dur);
+      src.connect(filter);
+      filter.connect(gain);
+      gain.connect(this.ctx.destination);
+      src.start(now);
+    },
+
+    step() {
+      if (!this.ctx) return;
+      const t = this.ctx.currentTime;
+      if (t - this.lastStepTime < 0.22) return;
+      this.lastStepTime = t;
+      this.tone(190 + Math.random() * 30, 0.06, 'sine', 0.04, 130);
+    },
+
+    strain(intensity) {
+      if (!this.ctx) return;
+      const t = this.ctx.currentTime;
+      if (t - this.lastStrainTime < 0.17) return;
+      this.lastStrainTime = t;
+      const f = 220 + intensity * 180;
+      this.tone(f, 0.12, 'triangle', 0.045, f * 1.12);
+    },
+
+    boing(power = 1) {
+      const base = 210 + power * 65;
+      this.tone(base, 0.32, 'sine', 0.13, base * 2.1);
+      this.tone(base * 1.5, 0.24, 'triangle', 0.065, base * 1.1, 0.04);
+    },
+
+    hop() {
+      this.tone(280, 0.16, 'sine', 0.095, 520);
+    },
+
+    objectHit(kind, chainIndex = 0) {
+      const note = this.pentatonic[chainIndex % this.pentatonic.length];
+      switch (kind) {
+        case 'sign':
+          this.tone(390, 0.12, 'triangle', 0.09, 310);
+          this.tone(note, 0.19, 'sine', 0.075, null, 0.03);
+          break;
+        case 'laundry':
+          this.softNoise(0.15, 0.06, 750);
+          this.tone(note, 0.2, 'sine', 0.065, note * 1.15);
+          break;
+        case 'bicycle':
+          this.tone(1568, 0.2, 'sine', 0.085);
+          this.tone(1975, 0.26, 'sine', 0.085, null, 0.07);
+          break;
+        case 'plant':
+          this.softNoise(0.11, 0.045, 1300);
+          this.tone(330, 0.15, 'sine', 0.09, 460);
+          break;
+        case 'lantern':
+          this.tone(294, 0.22, 'sine', 0.1, 350);
+          this.tone(note * 0.5, 0.2, 'triangle', 0.055);
+          break;
+        case 'pole':
+          this.tone(880, 0.22, 'sine', 0.075, 920);
+          this.tone(note, 0.19, 'sine', 0.065, null, 0.03);
+          break;
+        case 'awning':
+          this.tone(180, 0.28, 'sine', 0.13, 430);
+          break;
+        case 'windbell':
+          this.tone(1760, 0.5, 'sine', 0.07);
+          this.tone(2349, 0.45, 'sine', 0.055, null, 0.04);
+          this.tone(2637, 0.42, 'sine', 0.045, null, 0.09);
+          break;
+        case 'cat':
+          this.tone(540, 0.13, 'triangle', 0.085, 760);
+          this.tone(760, 0.17, 'sine', 0.075, 590, 0.1);
+          break;
+        case 'crate':
+          this.tone(360, 0.1, 'sine', 0.1, 620);
+          this.tone(note, 0.17, 'sine', 0.075, null, 0.05);
+          break;
+        default:
+          this.tone(note, 0.18, 'sine', 0.08);
+      }
+    },
+
+    discover() {
+      const notes = [523.25, 659.25, 783.99, 1046.5];
+      notes.forEach((n, i) => this.tone(n, 0.22, 'sine', 0.09, null, i * 0.055));
+    },
+
+    stackPop(count) {
+      const f = 440 + Math.min(count, 10) * 45;
+      this.tone(f, 0.16, 'sine', 0.11, f * 1.35);
+    },
+
+    personSmile() {
+      this.tone(440, 0.12, 'sine', 0.065, 587.33);
+    },
+
+    birdChirp() {
+      this.tone(1650, 0.07, 'sine', 0.04, 2150);
+      this.tone(1900, 0.08, 'sine', 0.04, 2400, 0.08);
+    },
+
+    goalFanfare() {
+      const seq = [523.25, 659.25, 783.99, 1046.5, 880.0, 1046.5, 1318.51];
+      const times = [0, 0.1, 0.2, 0.32, 0.48, 0.6, 0.74];
+      seq.forEach((f, i) => {
+        this.tone(f, 0.34, 'sine', 0.11, null, times[i]);
+        this.tone(f * 0.5, 0.34, 'triangle', 0.055, null, times[i]);
+      });
+    }
+  };
+
+  // =========================================================================
+  // Distinct Morning -> Noon -> Sunset (+ Evening Glow) Stage Themes
+  // Clearly changes sky colors, ambient tint, shop window lights & streetlamps!
+  // =========================================================================
+  const THEMES = [
+    {
+      // (a) Fresh Morning Shopping Street
+      skyTop: '#8AD4FF',
+      skyMid: '#D8F2FF',
+      skyBot: '#FFF5DA',
+      sunColor: '#FFE57F',
+      sunPos: { x: 0.18, y: 0.24 },
+      hillColor: '#B5E2AE',
+      roadColor: '#E7DAC6',
+      ambientOverlay: 'rgba(255, 245, 210, 0.0)',
+      lightGlow: 0.0,
+      windBase: 0.25,
+      windGust: 0.18,
+      iconType: 'morning'
+    },
+    {
+      // (b) Crisp Sunny Noon (More pedestrians & parked bicycles!)
+      skyTop: '#1E90FF',
+      skyMid: '#76C7FF',
+      skyBot: '#E3F6FF',
+      sunColor: '#FFF9C4',
+      sunPos: { x: 0.52, y: 0.15 },
+      hillColor: '#86D18E',
+      roadColor: '#EDE0CA',
+      ambientOverlay: 'rgba(255, 255, 255, 0.0)',
+      lightGlow: 0.0,
+      windBase: 0.36,
+      windGust: 0.28,
+      iconType: 'noon'
+    },
+    {
+      // (c) Deep Crimson-Orange Sunset (Windy laundry + Warm shop/lantern lights ON!)
+      skyTop: '#C83E37',
+      skyMid: '#FF7B47',
+      skyBot: '#FFD180',
+      sunColor: '#FF3D00',
+      sunPos: { x: 0.82, y: 0.29 },
+      hillColor: '#9E6258',
+      roadColor: '#CFA68E',
+      ambientOverlay: 'rgba(255, 120, 50, 0.13)',
+      lightGlow: 0.92,
+      windBase: 0.96,
+      windGust: 0.72,
+      iconType: 'sunset'
+    },
+    {
+      // (d) Warm Indigo Dusk Festival (All shop windows, lanterns & streetlamps brightly glowing!)
+      skyTop: '#283566',
+      skyMid: '#6E578A',
+      skyBot: '#F29F79',
+      sunColor: '#FFF1A8',
+      sunPos: { x: 0.78, y: 0.19 },
+      hillColor: '#59557A',
+      roadColor: '#B8A39E',
+      ambientOverlay: 'rgba(35, 30, 75, 0.18)',
+      lightGlow: 1.0,
+      windBase: 0.65,
+      windGust: 0.52,
+      iconType: 'twilight'
+    }
+  ];
+
+  // 10 Collectible Snag Object Categories (>= 8 required)
+  const OBJECT_TYPES = [
+    'sign',      // 1. Hanging shop sign
+    'laundry',   // 2. Hanging laundry clothes
+    'bicycle',   // 3. Parked bicycle
+    'plant',     // 4. Potted plant
+    'lantern',   // 5. Red paper lantern
+    'pole',      // 6. Utility pole & streetlamp
+    'awning',    // 7. Striped shop awning
+    'windbell',  // 8. Glass wind chime
+    'cat',       // 9. Lucky waving cat
+    'crate'      // 10. Fruit crate & balloon
+  ];
+
+  const collectedSet = new Set();
+  const slotPulse = new Array(OBJECT_TYPES.length).fill(0);
+
+  // =========================================================================
+  // 10 Shopping Street Buildings (>= 8 required, tuned so 5yo reaches Morning->Noon->Sunset comfortably!)
+  // =========================================================================
+  const BUILDINGS = [
+    { x: 100,  w: 215, h: 420, wall: '#FFF5E1', roof: '#4CAF50', trim: '#357A38', kind: 'greengrocer', awning: '#66BB6A' },
+    { x: 345,  w: 215, h: 445, wall: '#FFF0E5', roof: '#E55D4A', trim: '#B23E2E', kind: 'bakery',      awning: '#FF7043' },
+    { x: 590,  w: 210, h: 415, wall: '#EBF7FF', roof: '#3B82C4', trim: '#265D91', kind: 'fish',        awning: '#29B6F6' },
+    { x: 830,  w: 220, h: 435, wall: '#FFF9DB', roof: '#F2B705', trim: '#BD8E00', kind: 'cycles',      awning: '#FFCA28' },
+    { x: 1080, w: 215, h: 430, wall: '#FCEEF5', roof: '#D96B8F', trim: '#A64666', kind: 'sweets',      awning: '#EC407A' },
+    { x: 1325, w: 230, h: 455, wall: '#E8F8F5', roof: '#3B9C99', trim: '#256E6C', kind: 'bathhouse',   awning: '#26A69A' },
+    { x: 1585, w: 215, h: 425, wall: '#FFF3E0', roof: '#F57C00', trim: '#BB5900', kind: 'florist',     awning: '#FFA726' },
+    { x: 1830, w: 220, h: 440, wall: '#F5ECE0', roof: '#8D5B4C', trim: '#5E3A2F', kind: 'izakaya',     awning: '#EF5350' },
+    { x: 2080, w: 215, h: 450, wall: '#F0F4FF', roof: '#7E57C2', trim: '#563791', kind: 'toyshop',     awning: '#9575CD' },
+    { x: 2325, w: 245, h: 450, wall: '#FFF0D9', roof: '#D84315', trim: '#9F2D0A', kind: 'hotpot',      awning: '#FF7043' }
+  ];
+  const WORLD_END_X = 2740;
+
+  // Reachable progressive delivery goals:
+  // Delivery 0 (Morning): Building 3 (~940px -> ~12 sec walk/snag!) -> switches to Noon!
+  // Delivery 1 (Noon):    Building 5 (~1440px -> ~18 sec walk/snag!) -> switches to Sunset!
+  // Delivery 2 (Sunset):  Building 7 (~1940px) -> switches to Evening Glow!
+  // Delivery 3+:          Building 9 (~2447px, grand hotpot shop, keeps stacking leeks!)
+  const GOAL_BUILDING_INDICES = [3, 5, 7, 9];
+
+  function getGoalBuildingIndex(d) {
+    return GOAL_BUILDING_INDICES[Math.min(d, GOAL_BUILDING_INDICES.length - 1)];
+  }
+  function getGoalXForDelivery(d) {
+    const b = BUILDINGS[getGoalBuildingIndex(d)];
+    return b.x + b.w * 0.5;
+  }
+
+  // =========================================================================
+  // Game State & Scene Leek Stacking
+  // =========================================================================
+  let deliveryCount = 0;
+  let worldTime = 0;
+  let stageGraceTimer = 0.85; // Prevents any instant snag/burst right on spawn!
+  let windForce = 0.28;
+  let themeFrom = 0;
+  let themeTo = 0;
+  let themeBlend = 1;
+  let idleSeconds = 0;
+  let celebrationTimer = 0;
+  let flyingLeek = null;
+
+  let goalX = getGoalXForDelivery(0);
+
+  // Delivered leeks stacked right in front of the active goal stall AND kept at earlier shops!
+  // Also displayed as a growing pyramid stack right at the current delivery stall so the child sees 1, 2, 3... pile up!
+  const deliveredLeeksStack = [];
+
+  const particles = [];
+  const flyingIcons = [];
+  const chainWaves = [];
+  const windRibbons = [];
+
+  for (let i = 0; i < 9; i++) {
+    windRibbons.push({
+      x: Math.random() * 1600,
+      y: 130 + Math.random() * 430,
+      len: 70 + Math.random() * 80,
+      speed: 95 + Math.random() * 80,
+      phase: Math.random() * TAU
+    });
+  }
+
+  const clouds = [];
+  for (let i = 0; i < 10; i++) {
+    clouds.push({
+      x: i * 310 + Math.random() * 100,
+      y: 95 + (i % 3) * 46 + Math.random() * 18,
+      scale: 0.75 + (i % 4) * 0.18,
+      speed: 10 + (i % 3) * 5
+    });
+  }
+
+  const birds = [];
+  for (let i = 0; i < 7; i++) {
+    birds.push({
+      x: 160 + i * 360,
+      y: 125 + (i % 3) * 40,
+      vx: (i % 2 === 0 ? 1 : -1) * (52 + (i % 3) * 20),
+      wingPhase: Math.random() * TAU,
+      color: i % 3 === 0 ? '#FFFFFF' : '#B9855A',
+      belly: i % 3 === 0 ? '#E6EEF8' : '#F5E6D3',
+      spinTimer: 0
+    });
+  }
+
+  // =========================================================================
+  // Snaggable Street Objects (30+ total, >= 18 active in Morning, 10 distinct types)
+  // Carefully positioned clear of the start point x=185 so zero startup clutter!
+  // =========================================================================
+  let streetObjects = [];
+
+  function buildStreetObjects() {
+    streetObjects = [];
+    let idCounter = 0;
+    const add = (kind, x, y, r, minStage = 0, extra = {}) => {
+      // Keep start zone (x < 330) completely obstacle-free so start is clean and calm!
+      if (x < 335) return;
+      streetObjects.push({
+        id: idCounter++,
+        kind,
+        x,
+        y,
+        r,
+        minStage,
+        ox: 0,
+        oy: 0,
+        vx: 0,
+        vy: 0,
+        angle: 0,
+        angVel: 0,
+        cooldown: 0,
+        chainCooldown: 0,
+        glow: 0,
+        phase: Math.random() * TAU,
+        ...extra
+      });
+    };
+
+    BUILDINGS.forEach((b, idx) => {
+      if (idx === 0) return; // Keep Greengrocer start front clean!
+      const cx = b.x + b.w * 0.5;
+      const roofY = GROUND_Y - b.h;
+
+      // 1. Projecting shop signs
+      if ([1, 2, 4, 5, 7, 8].includes(idx)) {
+        add('sign', b.x + b.w - 8, roofY + 190, 35, 0, {
+          color: b.awning
+        });
+      }
+
+      // 2. Striped bouncy shop awnings
+      if ([1, 3, 5, 8].includes(idx)) {
+        add('awning', cx, GROUND_Y - 196, 46, 0, {
+          color: b.awning,
+          w: 132
+        });
+      }
+
+      // 3. Hanging second-floor laundry lines (some morning, extra wave in sunset!)
+      if ([2, 4, 6, 8].includes(idx)) {
+        add('laundry', cx, roofY + 118, 42, 0, {
+          shirts: [b.awning, '#FFE082', '#4FC3F7']
+        });
+      }
+      if ([1, 3, 5, 7, 9].includes(idx)) {
+        add('laundry', cx, roofY + 112, 44, 2, {
+          shirts: ['#FF8A65', '#BA68C8', '#81C784']
+        });
+      }
+
+      // 4. Parked bicycles (morning has 2, noon adds 4 more!)
+      if ([2, 6].includes(idx)) {
+        add('bicycle', b.x + 44, GROUND_Y - 36, 38, 0, {
+          frameColor: idx === 2 ? '#E53935' : '#1E88E5'
+        });
+      }
+      if ([1, 4, 5, 8].includes(idx)) {
+        add('bicycle', b.x + b.w - 36, GROUND_Y - 36, 38, 1, {
+          frameColor: idx % 2 === 0 ? '#2E7D32' : '#F57C00'
+        });
+      }
+
+      // 5. Potted plants
+      if ([1, 4, 6, 9].includes(idx)) {
+        add('plant', b.x + 28, GROUND_Y - 34, 32, 0, {
+          flowerColor: idx % 2 === 0 ? '#EC407A' : '#FFA726'
+        });
+      }
+
+      // 6. Red hanging paper lanterns (glow warmly in sunset & evening!)
+      if ([2, 5, 7, 9].includes(idx)) {
+        add('lantern', b.x + 34, GROUND_Y - 214, 30, 0);
+      }
+      if ([1, 3, 6, 7, 9].includes(idx)) {
+        add('lantern', b.x + b.w - 30, GROUND_Y - 216, 30, 2);
+      }
+
+      // 7. Glass wind chimes
+      if ([2, 4, 6, 8].includes(idx)) {
+        add('windbell', b.x + 24, GROUND_Y - 228, 26, 0, {
+          bellColor: idx % 2 === 0 ? '#29B6F6' : '#EC407A'
+        });
+      }
+
+      // 8. Lucky waving cat stands
+      if ([3, 5, 7].includes(idx)) {
+        add('cat', cx - 56, GROUND_Y - 38, 33, 0);
+      }
+
+      // 9. Fruit crates & balloon stands
+      if ([1, 6, 8].includes(idx)) {
+        add('crate', cx + 54, GROUND_Y - 36, 34, idx === 8 ? 1 : 0, {
+          balloons: idx !== 1
+        });
+      }
+
+      // 10. Utility poles & streetlamps between buildings
+      if (idx % 2 === 1) {
+        add('pole', b.x - 15, GROUND_Y - 480, 36, 0, {
+          poleBaseY: GROUND_Y
+        });
+      }
+    });
+  }
+  buildStreetObjects();
+
+  function isObjectActive(obj) {
+    const stage = Math.min(deliveryCount, 3);
+    return stage >= obj.minStage;
+  }
+
+  // =========================================================================
+  // Passing Pedestrians (>= 5 in Morning, 9 in Noon+)
+  // Start away from x=185 so zero collision on game start!
+  // =========================================================================
+  const pedestrians = [];
+  function buildPedestrians() {
+    const palettes = [
+      { shirt: '#FF7043', hat: '#FFD54F', hair: '#5D4037', scale: 1.0,  hasBag: true,  dog: false },
+      { shirt: '#29B6F6', hat: '#FFF176', hair: '#3E2723', scale: 0.82, hasBag: false, dog: false },
+      { shirt: '#66BB6A', hat: null,      hair: '#8D6E63', scale: 1.06, hasBag: true,  dog: false },
+      { shirt: '#AB47BC', hat: '#F48FB1', hair: '#4E342E', scale: 0.94, hasBag: false, dog: true  },
+      { shirt: '#FFA726', hat: null,      hair: '#BDBDBD', scale: 0.96, hasBag: true,  dog: false },
+      { shirt: '#42A5F5', hat: '#26A69A', hair: '#3E2723', scale: 1.02, hasBag: false, dog: false },
+      // Extra Noon+ crowd
+      { shirt: '#EF5350', hat: '#FFF176', hair: '#4E342E', scale: 0.84, hasBag: false, dog: false, minStage: 1 },
+      { shirt: '#9CCC65', hat: null,      hair: '#5D4037', scale: 1.04, hasBag: true,  dog: false, minStage: 1 },
+      { shirt: '#FFCA28', hat: '#FF7043', hair: '#3E2723', scale: 0.95, hasBag: false, dog: true,  minStage: 1 }
+    ];
+    palettes.forEach((p, i) => {
+      pedestrians.push({
+        x: 430 + i * 245,
+        y: GROUND_Y,
+        vx: (i % 2 === 0 ? -1 : 1) * (38 + (i % 3) * 14),
+        walkPhase: Math.random() * TAU,
+        hopY: 0,
+        hopVy: 0,
+        smileTimer: 0,
+        hatPop: 0,
+        cooldown: 0,
+        minStage: p.minStage || 0,
+        ...p
+      });
+    });
+  }
+  buildPedestrians();
+
+  // =========================================================================
+  // Larger, Clearly Visible Player & Single-Blade Giant Leek
+  // =========================================================================
+  const player = {
+    x: 185,
+    y: GROUND_Y,
+    vx: 0,
+    vy: 0,
+    facing: 1,
+    walkPhase: 0,
+    holdAngle: -1.08, // Held forward and upward clearly away from the player's face!
+    targetAngle: -1.08,
+    handRaise: 0,
+    strainFace: 0,
+    onGround: true
+  };
+
+  // Both hands hug the base of the leek in front of the waist/chest so character is 100% visible!
+  function getLeekHoldAnchor() {
+    return {
+      x: player.x + player.facing * 28,
+      y: player.y - 60 - player.handRaise
+    };
+  }
+
+  const leek = {
+    numNodes: 16,
+    segLen: 26,
+    nodes: [],
+    bendEnergy: 0,
+    snagTimer: 0,
+    snaggedObj: null
+  };
+
+  function setupLeekForStage(stageCount) {
+    leek.numNodes = Math.min(26, 16 + stageCount * 2);
+    leek.segLen = Math.min(31, 25.5 + stageCount * 1.4);
+    leek.nodes = [];
+    const anchor = getLeekHoldAnchor();
+    for (let i = 0; i <= leek.numNodes; i++) {
+      const dist = i * leek.segLen;
+      const nx = anchor.x + Math.cos(player.holdAngle) * dist;
+      const ny = anchor.y + Math.sin(player.holdAngle) * dist;
+      leek.nodes.push({
+        x: nx,
+        y: ny,
+        px: nx,
+        py: ny,
+        snagged: false
+      });
+    }
+    leek.bendEnergy = 0;
+    leek.snagTimer = 0;
+    leek.snaggedObj = null;
+  }
+
+  setupLeekForStage(0);
+
+  const camera = { x: 0, y: 0 };
+
+  // =========================================================================
+  // Touch / Drag Input
+  // =========================================================================
+  const pointer = {
+    active: false,
+    id: null,
+    screenX: 0,
+    screenY: 0,
+    worldX: 0,
+    worldY: 0,
+    downTime: 0,
+    startScreenX: 0,
+    startScreenY: 0
+  };
+
+  function screenToWorld(clientX, clientY) {
+    const rect = canvas.getBoundingClientRect();
+    const sx = ((clientX - rect.left) / rect.width) * VIEW_W;
+    const sy = ((clientY - rect.top) / rect.height) * VIEW_H;
+    return { sx, sy, wx: sx + camera.x, wy: sy };
+  }
+
+  function checkMuteButtonTap(sx, sy) {
+    const bx = 48, by = 52, br = 30;
+    const dx = sx - bx, dy = sy - by;
+    if (dx * dx + dy * dy <= br * br) {
+      Sound.muted = !Sound.muted;
+      if (!Sound.muted) Sound.tone(659.25, 0.14, 'sine', 0.1);
+      return true;
+    }
+    return false;
+  }
+
+  canvas.addEventListener('pointerdown', (e) => {
+    e.preventDefault();
+    Sound.init();
+    idleSeconds = 0;
+
+    const pt = screenToWorld(e.clientX, e.clientY);
+    if (checkMuteButtonTap(pt.sx, pt.sy)) return;
+
+    if (!pointer.active) {
+      pointer.active = true;
+      pointer.id = e.pointerId;
+      pointer.screenX = pt.sx;
+      pointer.screenY = pt.sy;
+      pointer.startScreenX = pt.sx;
+      pointer.startScreenY = pt.sy;
+      pointer.worldX = pt.wx;
+      pointer.worldY = pt.wy;
+      pointer.downTime = performance.now();
+      try { canvas.setPointerCapture(e.pointerId); } catch (_) {}
+    }
+  }, { passive: false });
+
+  canvas.addEventListener('pointermove', (e) => {
+    e.preventDefault();
+    if (!pointer.active || e.pointerId !== pointer.id) return;
+    idleSeconds = 0;
+    const pt = screenToWorld(e.clientX, e.clientY);
+    pointer.screenX = pt.sx;
+    pointer.screenY = pt.sy;
+    pointer.worldX = pt.wx;
+    pointer.worldY = pt.wy;
+  }, { passive: false });
+
+  function endPointer(e) {
+    if (!pointer.active || (e && e.pointerId !== pointer.id)) return;
+    const elapsed = performance.now() - pointer.downTime;
+    const moved = Math.hypot(pointer.screenX - pointer.startScreenX, pointer.screenY - pointer.startScreenY);
+    if (elapsed < 260 && moved < 26 && celebrationTimer <= 0) {
+      if (player.onGround) {
+        player.vy = -310;
+        player.onGround = false;
+        Sound.hop();
+      }
+      const tip = leek.nodes[leek.nodes.length - 1];
+      if (tip) {
+        tip.py += 16;
+        tip.px -= player.facing * 12;
+      }
+    }
+    pointer.active = false;
+    pointer.id = null;
+  }
+
+  canvas.addEventListener('pointerup', endPointer, { passive: false });
+  canvas.addEventListener('pointercancel', endPointer, { passive: false });
+  window.addEventListener('touchstart', () => Sound.init(), { passive: true });
+
+  // =========================================================================
+  // Localized, Compact Hit Sparks (Only near the exact impact spot!)
+  // =========================================================================
+  function spawnHitSparks(x, y, color = '#FFD54F', count = 3, speed = 65) {
+    for (let i = 0; i < count; i++) {
+      const ang = (TAU * i) / count + Math.random() * 0.6;
+      const spd = speed * (0.45 + Math.random() * 0.55);
+      particles.push({
+        kind: i === 1 ? 'note' : 'star',
+        x: x + (Math.random() - 0.5) * 10,
+        y: y + (Math.random() - 0.5) * 10,
+        vx: Math.cos(ang) * spd,
+        vy: Math.sin(ang) * spd - 24,
+        size: 5 + Math.random() * 3.5,
+        color,
+        life: 0.42 + Math.random() * 0.16,
+        maxLife: 0.58,
+        rot: Math.random() * TAU
+      });
+    }
+  }
+
+  function registerCollection(kind, worldX, worldY) {
+    const idx = OBJECT_TYPES.indexOf(kind);
+    if (idx === -1) return;
+    const isNew = !collectedSet.has(kind);
+    collectedSet.add(kind);
+    slotPulse[idx] = 1.0;
+
+    if (isNew) {
+      Sound.discover();
+      flyingIcons.push({
+        kind,
+        idx,
+        sx: worldX - camera.x,
+        sy: worldY,
+        t: 0
+      });
+      spawnHitSparks(worldX, worldY, '#FFE082', 4, 75);
+    }
+  }
+
+  function triggerNeighborChain(sourceObj, power, chainDepth = 1) {
+    if (chainDepth > 4) return;
+    const radius = 165 + deliveryCount * 15;
+    for (const other of streetObjects) {
+      if (other.id === sourceObj.id || !isObjectActive(other)) continue;
+      if (other.chainCooldown > 0) continue;
+      const dx = other.x - sourceObj.x;
+      const dy = other.y - sourceObj.y;
+      const dist = Math.hypot(dx, dy);
+      if (dist < radius) {
+        other.chainCooldown = 0.55;
+        other.glow = 1.0;
+        const dirX = dx / (dist || 1);
+        const dirY = dy / (dist || 1);
+        other.vx += dirX * 205 * power;
+        other.vy += (dirY * 155 - 105) * power;
+        other.angVel += (dirX >= 0 ? 1 : -1) * 7.5 * power;
+
+        chainWaves.push({
+          x1: sourceObj.x,
+          y1: sourceObj.y,
+          x2: other.x,
+          y2: other.y,
+          t: 0,
+          color: '#FFE082'
+        });
+
+        Sound.objectHit(other.kind, chainDepth);
+        registerCollection(other.kind, other.x, other.y);
+        spawnHitSparks(other.x, other.y, '#80DEEA', 3, 60);
+
+        if (power > 0.74) {
+          triggerNeighborChain(other, power * 0.65, chainDepth + 1);
+        }
+      }
+    }
+  }
+
+  // =========================================================================
+  // Physics Update
+  // =========================================================================
+  function updatePhysics(dt) {
+    worldTime += dt;
+    if (stageGraceTimer > 0) stageGraceTimer = Math.max(0, stageGraceTimer - dt);
+
+    if (themeBlend < 1) {
+      themeBlend = Math.min(1, themeBlend + dt * 0.55);
+    }
+
+    const curTheme = THEMES[themeTo];
+    windForce = curTheme.windBase +
+      Math.sin(worldTime * 1.3) * curTheme.windGust * 0.6 +
+      Math.sin(worldTime * 3.1) * curTheme.windGust * 0.4;
+
+    if (!pointer.active && celebrationTimer <= 0) {
+      idleSeconds += dt;
+    }
+
+    if (pointer.active && celebrationTimer <= 0) {
+      pointer.worldX = pointer.screenX + camera.x;
+      pointer.worldY = pointer.screenY;
+
+      const chestX = player.x;
+      const chestY = player.y - 68;
+      const dx = pointer.worldX - chestX;
+      const dy = pointer.worldY - chestY;
+
+      player.targetAngle = Math.atan2(dy, dx);
+
+      const targetRaise = clamp((-dy - 40) * 0.14, -10, 18);
+      player.handRaise = lerp(player.handRaise, targetRaise, dt * 10);
+
+      if (Math.abs(dx) > 30) {
+        const walkSpeed = clamp((Math.abs(dx) - 30) * 2.15, 45, 250);
+        const dir = dx > 0 ? 1 : -1;
+        const snagSlow = clamp(1 - leek.bendEnergy * 0.42, 0.3, 1);
+        player.vx = lerp(player.vx, dir * walkSpeed * snagSlow, dt * 10);
+        player.facing = dir;
+      } else {
+        player.vx = lerp(player.vx, 0, dt * 10);
+      }
+    } else {
+      player.vx = lerp(player.vx, 0, dt * 8);
+      player.handRaise = lerp(player.handRaise, Math.sin(worldTime * 2.2) * 2.5, dt * 5);
+      if (celebrationTimer <= 0) {
+        const idleBase = player.facing >= 0 ? -1.08 : -Math.PI + 1.08;
+        player.targetAngle = idleBase + Math.sin(worldTime * 1.6) * 0.045;
+      }
+    }
+
+    const diff = angleDiff(player.holdAngle, player.targetAngle);
+    player.holdAngle += diff * Math.min(1, dt * 11);
+
+    player.vy += 980 * dt;
+    player.x += player.vx * dt;
+    player.y += player.vy * dt;
+
+    if (player.y >= GROUND_Y) {
+      player.y = GROUND_Y;
+      player.vy = 0;
+      player.onGround = true;
+    } else {
+      player.onGround = false;
+    }
+
+    player.x = clamp(player.x, 95, WORLD_END_X - 120);
+
+    if (Math.abs(player.vx) > 22 && player.onGround) {
+      player.walkPhase += Math.abs(player.vx) * dt * 0.07;
+      Sound.step();
+    }
+
+    // Multi-segment Elastic Single-Blade Leek Physics
+    const SUBSTEPS = 4;
+    const subDt = dt / SUBSTEPS;
+    const nodes = leek.nodes;
+    const N = nodes.length - 1;
+    let frameSnaggedObj = null;
+    let snagHitX = 0;
+    let snagHitY = 0;
+
+    for (const obj of streetObjects) {
+      if (obj.cooldown > 0) obj.cooldown = Math.max(0, obj.cooldown - dt);
+      if (obj.chainCooldown > 0) obj.chainCooldown = Math.max(0, obj.chainCooldown - dt);
+      if (obj.glow > 0) obj.glow = Math.max(0, obj.glow - dt * 1.8);
+    }
+
+    for (let step = 0; step < SUBSTEPS; step++) {
+      const anchor = getLeekHoldAnchor();
+      nodes[0].x = anchor.x;
+      nodes[0].y = anchor.y;
+      nodes[0].px = anchor.x;
+      nodes[0].py = anchor.y;
+
+      for (let i = 1; i <= N; i++) {
+        const nd = nodes[i];
+        const vx = (nd.x - nd.px) * 0.965;
+        const vy = (nd.y - nd.py) * 0.965;
+        nd.px = nd.x;
+        nd.py = nd.y;
+        const tipFactor = i / N;
+        nd.x += vx + windForce * (13 + tipFactor * 36) * subDt;
+        nd.y += vy + 135 * subDt;
+        nd.snagged = false;
+      }
+
+      for (let i = 1; i <= N; i++) {
+        const prev = nodes[i - 1];
+        const cur = nodes[i];
+        const parentAng = i === 1
+          ? player.holdAngle
+          : Math.atan2(prev.y - nodes[i - 2].y, prev.x - nodes[i - 2].x);
+        const desiredAng = i === 1
+          ? player.holdAngle
+          : parentAng + angleDiff(parentAng, player.holdAngle) * 0.24;
+
+        const targetX = prev.x + Math.cos(desiredAng) * leek.segLen;
+        const targetY = prev.y + Math.sin(desiredAng) * leek.segLen;
+        // Smooth taper from firm white stalk to supple whip-like green leaf tip
+        const stiffness = lerp(0.48, 0.11, i / N);
+        cur.x = lerp(cur.x, targetX, stiffness);
+        cur.y = lerp(cur.y, targetY, stiffness);
+      }
+
+      for (let iter = 0; iter < 3; iter++) {
+        nodes[0].x = anchor.x;
+        nodes[0].y = anchor.y;
+        for (let i = 1; i <= N; i++) {
+          const a = nodes[i - 1];
+          const b = nodes[i];
+          const dx = b.x - a.x;
+          const dy = b.y - a.y;
+          const d = Math.hypot(dx, dy) || 0.0001;
+          const diffLen = (d - leek.segLen) / d;
+          if (i === 1) {
+            b.x -= dx * diffLen;
+            b.y -= dy * diffLen;
+          } else {
+            a.x += dx * diffLen * 0.35;
+            a.y += dy * diffLen * 0.35;
+            b.x -= dx * diffLen * 0.65;
+            b.y -= dy * diffLen * 0.65;
+          }
+          if (b.y > GROUND_Y - 6) {
+            b.y = GROUND_Y - 6;
+          }
+        }
+      }
+
+      // Snag detection (disabled during brief startup grace period so zero spawn bursts!)
+      if (celebrationTimer <= 0 && stageGraceTimer <= 0) {
+        for (const obj of streetObjects) {
+          if (!isObjectActive(obj) || obj.cooldown > 0) continue;
+          const ocx = obj.x + obj.ox;
+          const ocy = obj.y + obj.oy;
+          const hitR = obj.r + 7;
+
+          for (let i = 2; i <= N; i++) {
+            const nd = nodes[i];
+            const dx = nd.x - ocx;
+            const dy = nd.y - ocy;
+            const distSq = dx * dx + dy * dy;
+            if (distSq < hitR * hitR) {
+              const dist = Math.sqrt(distSq) || 0.01;
+              const nx = dx / dist;
+              const ny = dy / dist;
+              const overlap = hitR - dist;
+
+              nd.x += nx * overlap * 0.85;
+              nd.y += ny * overlap * 0.85;
+              nd.px = lerp(nd.px, nd.x, 0.55);
+              nd.py = lerp(nd.py, nd.y, 0.55);
+              nd.snagged = true;
+              frameSnaggedObj = obj;
+              snagHitX = nd.x;
+              snagHitY = nd.y;
+
+              const segVx = (nd.x - nd.px) / subDt;
+              const segVy = (nd.y - nd.py) / subDt;
+              obj.vx -= nx * overlap * 16 - segVx * 0.04;
+              obj.vy -= ny * overlap * 16 - segVy * 0.04;
+              obj.angVel += clamp((-nx * 0.9 + segVx * 0.004), -1.5, 1.5);
+
+              if (obj.kind === 'awning' && step === 0) {
+                obj.cooldown = 0.36;
+                obj.vy += 210;
+                obj.glow = 1.0;
+                for (let k = Math.max(2, i - 3); k <= N; k++) {
+                  nodes[k].py = nodes[k].y + 15;
+                }
+                player.vy = Math.min(player.vy, -235);
+                player.onGround = false;
+                Sound.objectHit('awning', 0);
+                registerCollection('awning', obj.x, obj.y);
+                spawnHitSparks(nd.x, nd.y, '#FFAB91', 4, 70);
+                triggerNeighborChain(obj, 0.88, 1);
+              }
+              break;
+            }
+          }
+        }
+      }
+    }
+
+    let totalBend = 0;
+    for (let i = 1; i <= N; i++) {
+      const segAng = Math.atan2(nodes[i].y - nodes[i - 1].y, nodes[i].x - nodes[i - 1].x);
+      totalBend += Math.abs(angleDiff(player.holdAngle, segAng));
+    }
+    leek.bendEnergy = clamp(totalBend / (N * 0.42), 0, 2.2);
+
+    if (frameSnaggedObj) {
+      if (leek.snaggedObj !== frameSnaggedObj) {
+        leek.snaggedObj = frameSnaggedObj;
+        Sound.objectHit(frameSnaggedObj.kind, 0);
+        registerCollection(frameSnaggedObj.kind, frameSnaggedObj.x, frameSnaggedObj.y);
+        spawnHitSparks(snagHitX, snagHitY, '#FFF176', 3, 55);
+        frameSnaggedObj.glow = 0.85;
+      }
+      leek.snagTimer += dt;
+      player.strainFace = clamp(leek.bendEnergy, 0, 1);
+
+      if (leek.bendEnergy > 0.35) {
+        Sound.strain(leek.bendEnergy);
+      }
+
+      if (leek.bendEnergy > 0.9 || (leek.snagTimer > 0.46 && leek.bendEnergy > 0.36)) {
+        const obj = frameSnaggedObj;
+        const power = clamp(0.65 + leek.bendEnergy * 0.6 + deliveryCount * 0.1, 0.7, 1.85);
+        obj.cooldown = 0.52;
+        obj.glow = 1.0;
+
+        const whipDir = player.facing;
+        obj.vx += -whipDir * 235 * power;
+        obj.vy -= 185 * power;
+        obj.angVel += -whipDir * 11 * power;
+
+        for (let i = 2; i <= N; i++) {
+          const t = i / N;
+          const perpAng = player.holdAngle - whipDir * 1.2;
+          nodes[i].px = nodes[i].x - Math.cos(perpAng) * 15 * t * power;
+          nodes[i].py = nodes[i].y - Math.sin(perpAng) * 15 * t * power + 8 * t;
+        }
+        if (player.onGround) {
+          player.vy = -205 * Math.min(1.3, power);
+          player.onGround = false;
+        }
+        player.vx += whipDir * 90;
+
+        Sound.boing(power);
+        Sound.objectHit(obj.kind, 1);
+        spawnHitSparks(obj.x, obj.y, '#FFD54F', 4, 80);
+
+        triggerNeighborChain(obj, power, 1);
+
+        leek.snagTimer = 0;
+        leek.snaggedObj = null;
+      }
+    } else {
+      leek.snagTimer = Math.max(0, leek.snagTimer - dt * 2);
+      player.strainFace = Math.max(0, player.strainFace - dt * 3);
+      leek.snaggedObj = null;
+    }
+
+    // Whipping tip rebound check
+    if (celebrationTimer <= 0 && stageGraceTimer <= 0) {
+      const tip = nodes[N];
+      const tipSpeed = Math.hypot(tip.x - tip.px, tip.y - tip.py) / (dt || 0.016);
+      if (tipSpeed > 430) {
+        for (const obj of streetObjects) {
+          if (!isObjectActive(obj) || obj.cooldown > 0) continue;
+          const d = Math.hypot(tip.x - obj.x, tip.y - obj.y);
+          if (d < obj.r + 20) {
+            obj.cooldown = 0.45;
+            obj.glow = 1.0;
+            obj.angVel += (tip.x > tip.px ? 1 : -1) * 9;
+            obj.vy -= 135;
+            Sound.objectHit(obj.kind, 2);
+            registerCollection(obj.kind, obj.x, obj.y);
+            spawnHitSparks(tip.x, tip.y, '#A5D6A7', 3, 65);
+            triggerNeighborChain(obj, 0.85, 2);
+          }
+        }
+      }
+    }
+
+    // Ambient World Motion (continues smoothly even with 30s+ zero touch!)
+    for (const obj of streetObjects) {
+      if (!isObjectActive(obj)) continue;
+      let windSway = windForce * 0.14 * Math.sin(worldTime * 2.3 + obj.phase);
+      if (obj.kind === 'laundry' || obj.kind === 'lantern' || obj.kind === 'windbell') {
+        windSway *= 2.7;
+      } else if (obj.kind === 'sign') {
+        windSway *= 1.45;
+      } else {
+        windSway *= 0.25;
+      }
+
+      obj.vx += (-obj.ox * 58) * dt;
+      obj.vy += (-obj.oy * 58) * dt;
+      obj.vx *= Math.pow(0.06, dt);
+      obj.vy *= Math.pow(0.06, dt);
+      obj.ox = clamp(obj.ox + obj.vx * dt, -36, 36);
+      obj.oy = clamp(obj.oy + obj.vy * dt, -36, 36);
+
+      obj.angVel += ((windSway - obj.angle) * 34) * dt;
+      obj.angVel *= Math.pow(0.08, dt);
+      obj.angle = clamp(obj.angle + obj.angVel * dt, -1.15, 1.15);
+    }
+
+    const curStage = Math.min(deliveryCount, 3);
+    for (const p of pedestrians) {
+      if (curStage < p.minStage) continue;
+      if (p.cooldown > 0) p.cooldown -= dt;
+      if (p.smileTimer > 0) p.smileTimer -= dt;
+      if (p.hatPop > 0) p.hatPop = Math.max(0, p.hatPop - dt * 2.4);
+
+      p.x += p.vx * dt;
+      p.walkPhase += Math.abs(p.vx) * dt * 0.11;
+      if (p.x < 340) { p.x = 340; p.vx = Math.abs(p.vx); }
+      if (p.x > WORLD_END_X - 150) { p.x = WORLD_END_X - 150; p.vx = -Math.abs(p.vx); }
+
+      if (p.hopY < 0 || p.hopVy !== 0) {
+        p.hopVy += 750 * dt;
+        p.hopY += p.hopVy * dt;
+        if (p.hopY >= 0) {
+          p.hopY = 0;
+          p.hopVy = 0;
+        }
+      }
+
+      if (p.cooldown <= 0 && celebrationTimer <= 0 && stageGraceTimer <= 0) {
+        const headX = p.x;
+        const headY = p.y - 66 * p.scale + p.hopY;
+        for (let i = 3; i <= N; i += 2) {
+          const nd = nodes[i];
+          if (Math.hypot(nd.x - headX, nd.y - headY) < 34) {
+            p.cooldown = 0.9;
+            p.smileTimer = 1.6;
+            p.hopVy = -205;
+            p.hatPop = 1.0;
+            nd.py = nd.y + 14;
+            Sound.personSmile();
+            spawnHitSparks(nd.x, nd.y - 10, '#FFCC80', 3, 55);
+            break;
+          }
+        }
+      }
+    }
+
+    for (const b of birds) {
+      b.wingPhase += dt * 11;
+      if (b.spinTimer > 0) b.spinTimer = Math.max(0, b.spinTimer - dt * 1.8);
+      b.x += (b.vx + windForce * 18) * dt;
+      b.y += Math.sin(worldTime * 2 + b.wingPhase * 0.1) * 12 * dt;
+      if (b.x > WORLD_END_X + 120) b.x = -80;
+      if (b.x < -100) b.x = WORLD_END_X + 100;
+
+      const tip = nodes[N];
+      if (tip && stageGraceTimer <= 0 && b.spinTimer <= 0 && Math.hypot(tip.x - b.x, tip.y - b.y) < 52) {
+        b.spinTimer = 1.0;
+        Sound.birdChirp();
+        spawnHitSparks(b.x, b.y, '#FFF59D', 3, 55);
+      }
+    }
+
+    for (const c of clouds) {
+      c.x += (c.speed + windForce * 14) * dt;
+      if (c.x > WORLD_END_X + 260) c.x = -240;
+    }
+    for (const wr of windRibbons) {
+      wr.x += (wr.speed * (0.5 + windForce)) * dt;
+      if (wr.x > VIEW_W + 180) {
+        wr.x = -180;
+        wr.y = 120 + Math.random() * 440;
+      }
+    }
+
+    // Gentle hotpot steam at goal stall
+    if (Math.random() < dt * 7) {
+      particles.push({
+        kind: 'steam',
+        x: goalX - 38 + (Math.random() - 0.5) * 24,
+        y: GROUND_Y - 94,
+        vx: windForce * 20 + (Math.random() - 0.5) * 10,
+        vy: -38 - Math.random() * 18,
+        size: 9 + Math.random() * 8,
+        color: '#FFFFFF',
+        life: 1.4,
+        maxLife: 1.4,
+        rot: 0
+      });
+    }
+
+    for (let i = particles.length - 1; i >= 0; i--) {
+      const pt = particles[i];
+      pt.life -= dt;
+      if (pt.life <= 0) {
+        particles.splice(i, 1);
+        continue;
+      }
+      pt.x += pt.vx * dt;
+      pt.y += pt.vy * dt;
+      if (pt.kind !== 'steam') {
+        pt.vy += 200 * dt;
+        pt.rot += dt * 3;
+      } else {
+        pt.size += dt * 8;
+      }
+    }
+
+    for (let i = chainWaves.length - 1; i >= 0; i--) {
+      chainWaves[i].t += dt * 2.8;
+      if (chainWaves[i].t >= 1) chainWaves.splice(i, 1);
+    }
+
+    for (let i = 0; i < slotPulse.length; i++) {
+      if (slotPulse[i] > 0) slotPulse[i] = Math.max(0, slotPulse[i] - dt * 2.2);
+    }
+
+    for (let i = flyingIcons.length - 1; i >= 0; i--) {
+      const fi = flyingIcons[i];
+      fi.t += dt * 1.65;
+      if (fi.t >= 1) {
+        slotPulse[fi.idx] = 1.25;
+        flyingIcons.splice(i, 1);
+      }
+    }
+
+    // Goal Delivery Check & Visible 1-by-1 Leek Stacking Celebration
+    if (celebrationTimer <= 0) {
+      const tip = nodes[N];
+      const nearGoalPlayer = Math.abs(player.x - goalX) < 88;
+      const nearGoalTip = tip && Math.abs(tip.x - goalX) < 66 && tip.y > GROUND_Y - 210;
+      if (nearGoalPlayer || nearGoalTip) {
+        startGoalCelebration();
+      }
+    } else {
+      celebrationTimer -= dt;
+      if (flyingLeek) {
+        const prevLanded = flyingLeek.landed;
+        flyingLeek.t = Math.min(1, flyingLeek.t + dt * 1.75);
+        if (flyingLeek.t >= 1 && !prevLanded) {
+          flyingLeek.landed = true;
+          deliveredLeeksStack.push({
+            slotIndex: deliveredLeeksStack.length,
+            shopX: goalX,
+            rot: (Math.random() - 0.5) * 0.08,
+            bounce: 1.0
+          });
+          Sound.stackPop(deliveredLeeksStack.length);
+          const slot = getStackPyramidOffset(deliveredLeeksStack.length - 1);
+          spawnHitSparks(goalX + 68 + slot.ox, GROUND_Y + slot.oy, '#FFE082', 5, 85);
+        }
+      }
+      if (celebrationTimer <= 0) {
+        advanceToNextDelivery();
+      }
+    }
+
+    for (const item of deliveredLeeksStack) {
+      if (item.bounce > 0) item.bounce = Math.max(0, item.bounce - dt * 3.5);
+    }
+
+    // Camera smoothly frames player, or shifts slightly during delivery so the growing leek stack in front of the shop is front-and-center!
+    const focusX = celebrationTimer > 0
+      ? lerp(player.x, goalX + 35, 0.65)
+      : player.x - VIEW_W * 0.32 + player.facing * 80;
+    const targetCamX = clamp(
+      celebrationTimer > 0 ? focusX - VIEW_W * 0.5 : focusX,
+      0,
+      Math.max(0, WORLD_END_X - VIEW_W)
+    );
+    camera.x = lerp(camera.x, targetCamX, Math.min(1, dt * 5.2));
+  }
+
+  // Computes pyramid coordinates so each delivered leek stacks visibly 1 by 1 on the shopfront rack!
+  function getStackPyramidOffset(index) {
+    // Row 0: 4 leeks, Row 1: 3 leeks, Row 2: 2 leeks, Row 3+: pyramid continues upward!
+    const rowSizes = [4, 3, 2, 1];
+    let rem = index;
+    let row = 0;
+    let col = 0;
+    if (rem < 10) {
+      for (let r = 0; r < rowSizes.length; r++) {
+        if (rem < rowSizes[r]) {
+          row = r;
+          col = rem - (rowSizes[r] - 1) * 0.5;
+          break;
+        }
+        rem -= rowSizes[r];
+      }
+    } else {
+      const extra = rem - 10;
+      row = 4 + Math.floor(extra / 3);
+      col = (extra % 3) - 1;
+    }
+    return {
+      ox: col * 24,
+      oy: -24 - row * 17
+    };
+  }
+
+  function startGoalCelebration() {
+    celebrationTimer = 2.5;
+    pointer.active = false;
+    Sound.goalFanfare();
+
+    const slot = getStackPyramidOffset(deliveredLeeksStack.length);
+    flyingLeek = {
+      startX: player.x + 25,
+      startY: player.y - 80,
+      endX: goalX + 68 + slot.ox,
+      endY: GROUND_Y + slot.oy,
+      t: 0,
+      landed: false
+    };
+
+    spawnHitSparks(goalX - 30, GROUND_Y - 115, '#FFD54F', 5, 90);
+  }
+
+  function advanceToNextDelivery() {
+    flyingLeek = null;
+    deliveryCount++;
+
+    // Advance time of day: Morning (0) -> Noon (1) -> Sunset (2) -> Evening Glow (3) -> Morning...
+    themeFrom = themeTo;
+    themeTo = deliveryCount % THEMES.length;
+    themeBlend = 0;
+
+    goalX = getGoalXForDelivery(deliveryCount);
+
+    // Return player cleanly to greengrocer start with a longer leek & zero spawn clutter!
+    stageGraceTimer = 0.85;
+    player.x = 185;
+    player.y = GROUND_Y;
+    player.vx = 0;
+    player.vy = -140;
+    player.facing = 1;
+    player.holdAngle = -1.08;
+    player.targetAngle = -1.08;
+    setupLeekForStage(deliveryCount);
+  }
+
+  // =========================================================================
+  // Rendering Helpers
+  // =========================================================================
+  function getCurrentLightGlow() {
+    return lerp(THEMES[themeFrom].lightGlow, THEMES[themeTo].lightGlow, themeBlend);
+  }
+
+  function drawRoundRect(x, y, w, h, r) {
+    const rr = Math.min(r, w * 0.5, h * 0.5);
+    ctx.beginPath();
+    ctx.moveTo(x + rr, y);
+    ctx.arcTo(x + w, y, x + w, y + h, rr);
+    ctx.arcTo(x + w, y + h, x, y + h, rr);
+    ctx.arcTo(x, y + h, x, y, rr);
+    ctx.arcTo(x, y, x + w, y, rr);
+    ctx.closePath();
+  }
+
+  function drawSkyAndBackdrop() {
+    const tA = THEMES[themeFrom];
+    const tB = THEMES[themeTo];
+    const topCol = lerpColor(tA.skyTop, tB.skyTop, themeBlend);
+    const midCol = lerpColor(tA.skyMid, tB.skyMid, themeBlend);
+    const botCol = lerpColor(tA.skyBot, tB.skyBot, themeBlend);
+    const sunCol = lerpColor(tA.sunColor, tB.sunColor, themeBlend);
+    const hillCol = lerpColor(tA.hillColor, tB.hillColor, themeBlend);
+    const roadCol = lerpColor(tA.roadColor, tB.roadColor, themeBlend);
+    const glowAmt = getCurrentLightGlow();
+
+    const grad = ctx.createLinearGradient(0, 0, 0, GROUND_Y);
+    grad.addColorStop(0, topCol);
+    grad.addColorStop(0.55, midCol);
+    grad.addColorStop(1, botCol);
+    ctx.fillStyle = grad;
+    ctx.fillRect(0, 0, VIEW_W, VIEW_H);
+
+    // Sun / Moon
+    const sunX = lerp(tA.sunPos.x, tB.sunPos.x, themeBlend) * VIEW_W;
+    const sunY = lerp(tA.sunPos.y, tB.sunPos.y, themeBlend) * VIEW_H;
+    ctx.save();
+    ctx.fillStyle = sunCol;
+    ctx.globalAlpha = 0.28;
+    ctx.beginPath();
+    ctx.arc(sunX, sunY, 76 + Math.sin(worldTime * 2) * 5, 0, TAU);
+    ctx.fill();
+    ctx.globalAlpha = 1;
+    ctx.beginPath();
+    ctx.arc(sunX, sunY, 48, 0, TAU);
+    ctx.fill();
+
+    // Evening stars when lightGlow is high
+    if (tB.iconType === 'twilight' && themeBlend > 0.25) {
+      ctx.fillStyle = '#FFF9C4';
+      ctx.globalAlpha = themeBlend;
+      for (let i = 0; i < 20; i++) {
+        const sx = ((i * 173) % VIEW_W);
+        const sy = 96 + ((i * 97) % 180);
+        const r = 1.8 + Math.sin(worldTime * 3 + i) * 1.1;
+        ctx.beginPath();
+        ctx.arc(sx, sy, Math.max(0.5, r), 0, TAU);
+        ctx.fill();
+      }
+    }
+    ctx.restore();
+
+    // Distant hills
+    ctx.fillStyle = hillCol;
+    ctx.beginPath();
+    ctx.moveTo(0, GROUND_Y);
+    for (let x = 0; x <= VIEW_W + 80; x += 80) {
+      const wx = x + camera.x * 0.22;
+      const hy = GROUND_Y - 150 - Math.sin(wx * 0.004) * 45 - Math.cos(wx * 0.009) * 22;
+      ctx.lineTo(x, hy);
+    }
+    ctx.lineTo(VIEW_W, GROUND_Y);
+    ctx.closePath();
+    ctx.fill();
+
+    // Clouds (tinted coral-gold during sunset!)
+    ctx.fillStyle = glowAmt > 0.4
+      ? `rgba(255, ${Math.round(230 - glowAmt * 45)}, ${Math.round(215 - glowAmt * 55)}, 0.82)`
+      : 'rgba(255,255,255,0.86)';
+    for (const c of clouds) {
+      const cx = c.x - camera.x * 0.35;
+      if (cx < -200 || cx > VIEW_W + 200) continue;
+      ctx.save();
+      ctx.translate(cx, c.y);
+      ctx.scale(c.scale, c.scale);
+      ctx.beginPath();
+      ctx.arc(0, 0, 28, 0, TAU);
+      ctx.arc(26, -8, 34, 0, TAU);
+      ctx.arc(58, 0, 26, 0, TAU);
+      ctx.fill();
+      ctx.restore();
+    }
+
+    // Breezy wind ribbons during Sunset wind
+    if (windForce > 0.55) {
+      ctx.save();
+      ctx.strokeStyle = 'rgba(255,248,230,0.46)';
+      ctx.lineWidth = 3;
+      ctx.lineCap = 'round';
+      for (const wr of windRibbons) {
+        ctx.beginPath();
+        ctx.moveTo(wr.x, wr.y);
+        ctx.quadraticCurveTo(
+          wr.x + wr.len * 0.5,
+          wr.y + Math.sin(worldTime * 4 + wr.phase) * 16,
+          wr.x + wr.len,
+          wr.y
+        );
+        ctx.stroke();
+      }
+      ctx.restore();
+    }
+
+    // Cobblestone shopping street road
+    ctx.fillStyle = roadCol;
+    ctx.fillRect(0, GROUND_Y, VIEW_W, VIEW_H - GROUND_Y);
+    ctx.fillStyle = 'rgba(0,0,0,0.07)';
+    ctx.fillRect(0, GROUND_Y, VIEW_W, 8);
+
+    ctx.fillStyle = 'rgba(110,85,65,0.13)';
+    const startTile = Math.floor(camera.x / 90) * 90;
+    for (let tx = startTile; tx < camera.x + VIEW_W + 90; tx += 90) {
+      const sx = tx - camera.x;
+      drawRoundRect(sx + 10, GROUND_Y + 22, 56, 18, 6);
+      ctx.fill();
+      drawRoundRect(sx + 46, GROUND_Y + 58, 62, 20, 6);
+      ctx.fill();
+    }
+  }
+
+  function drawBuildings() {
+    const glowAmt = getCurrentLightGlow();
+
+    // Overhead power lines
+    ctx.save();
+    ctx.strokeStyle = 'rgba(70,60,55,0.34)';
+    ctx.lineWidth = 2;
+    const poles = streetObjects.filter(o => o.kind === 'pole');
+    for (let i = 0; i < poles.length - 1; i++) {
+      const p1 = poles[i], p2 = poles[i + 1];
+      const x1 = p1.x - camera.x, x2 = p2.x - camera.x;
+      if (x2 < -100 || x1 > VIEW_W + 100) continue;
+      ctx.beginPath();
+      ctx.moveTo(x1, p1.y - 12);
+      ctx.quadraticCurveTo((x1 + x2) * 0.5, p1.y + 24 + windForce * 8, x2, p2.y - 12);
+      ctx.stroke();
+    }
+    ctx.restore();
+
+    for (const b of BUILDINGS) {
+      const sx = b.x - camera.x;
+      if (sx + b.w < -120 || sx > VIEW_W + 120) continue;
+      const topY = GROUND_Y - b.h;
+
+      // Building wall (slightly shaded in sunset/dusk so warm windows pop!)
+      ctx.fillStyle = glowAmt > 0.2 ? lerpColor(b.wall, '#D7BFA8', glowAmt * 0.45) : b.wall;
+      drawRoundRect(sx, topY + 34, b.w, b.h - 34, 8);
+      ctx.fill();
+      ctx.strokeStyle = 'rgba(90,65,50,0.24)';
+      ctx.lineWidth = 3;
+      ctx.stroke();
+
+      // Roof
+      ctx.fillStyle = b.roof;
+      ctx.beginPath();
+      ctx.moveTo(sx - 15, topY + 44);
+      ctx.lineTo(sx + 18, topY);
+      ctx.lineTo(sx + b.w - 18, topY);
+      ctx.lineTo(sx + b.w + 15, topY + 44);
+      ctx.closePath();
+      ctx.fill();
+      ctx.fillStyle = b.trim;
+      ctx.fillRect(sx - 13, topY + 38, b.w + 26, 9);
+
+      // 2nd floor windows — vividly light up golden-orange in Sunset & Evening!
+      for (let wi = 0; wi < 2; wi++) {
+        const wx = sx + 32 + wi * (b.w - 114);
+        const wy = topY + 78;
+        if (glowAmt > 0.15) {
+          ctx.save();
+          ctx.fillStyle = `rgba(255, 200, 70, ${glowAmt * 0.34})`;
+          drawRoundRect(wx - 8, wy - 8, 66, 78, 12);
+          ctx.fill();
+          ctx.restore();
+        }
+        ctx.fillStyle = lerpColor('#CBE8FA', '#FFD54F', glowAmt);
+        drawRoundRect(wx, wy, 50, 62, 6);
+        ctx.fill();
+        ctx.strokeStyle = b.trim;
+        ctx.lineWidth = 3;
+        ctx.stroke();
+        ctx.beginPath();
+        ctx.moveTo(wx + 25, wy);
+        ctx.lineTo(wx + 25, wy + 62);
+        ctx.moveTo(wx, wy + 31);
+        ctx.lineTo(wx + 50, wy + 31);
+        ctx.stroke();
+      }
+
+      // Balcony railing
+      ctx.strokeStyle = '#9C7A5B';
+      ctx.lineWidth = 4;
+      ctx.strokeRect(sx + 20, topY + 124, b.w - 40, 20);
+
+      // 1st floor storefront doorway — casts warm golden spill onto pavement in Sunset/Dusk!
+      const doorW = b.w - 50;
+      const doorX = sx + 25;
+      const doorY = GROUND_Y - 172;
+
+      if (glowAmt > 0.15) {
+        ctx.save();
+        const spill = ctx.createRadialGradient(
+          sx + b.w * 0.5, GROUND_Y - 40, 15,
+          sx + b.w * 0.5, GROUND_Y - 20, 130
+        );
+        spill.addColorStop(0, `rgba(255, 205, 90, ${glowAmt * 0.48})`);
+        spill.addColorStop(1, 'rgba(255, 190, 70, 0)');
+        ctx.fillStyle = spill;
+        ctx.beginPath();
+        ctx.arc(sx + b.w * 0.5, GROUND_Y - 10, 130, 0, TAU);
+        ctx.fill();
+        ctx.restore();
+      }
+
+      ctx.fillStyle = lerpColor('#FFE8C2', '#FFC947', glowAmt);
+      drawRoundRect(doorX, doorY, doorW, 172, 6);
+      ctx.fill();
+      ctx.strokeStyle = '#8D6E63';
+      ctx.lineWidth = 4;
+      ctx.stroke();
+
+      // Hanging interior warm ceiling bulb visible inside shop in Sunset/Dusk
+      if (glowAmt > 0.2) {
+        ctx.fillStyle = `rgba(255, 250, 200, ${glowAmt})`;
+        ctx.beginPath();
+        ctx.arc(sx + b.w * 0.5, doorY + 72, 8, 0, TAU);
+        ctx.fill();
+      }
+
+      // Fluttering shop curtain (Noren)
+      const flaps = 3;
+      const flapW = (doorW - 16) / flaps;
+      for (let f = 0; f < flaps; f++) {
+        const sway = Math.sin(worldTime * 3 + f + b.x * 0.02) * (3 + windForce * 6);
+        ctx.fillStyle = b.trim;
+        ctx.beginPath();
+        const fx = doorX + 8 + f * flapW;
+        ctx.moveTo(fx, doorY + 4);
+        ctx.lineTo(fx + flapW - 4, doorY + 4);
+        ctx.lineTo(fx + flapW - 4 + sway, doorY + 54);
+        ctx.lineTo(fx + sway, doorY + 54);
+        ctx.closePath();
+        ctx.fill();
+        ctx.fillStyle = 'rgba(255,255,255,0.78)';
+        ctx.beginPath();
+        ctx.arc(fx + flapW * 0.5 + sway * 0.5, doorY + 30, 8, 0, TAU);
+        ctx.fill();
+      }
+
+      // Start shop roof leek sign (single-blade!)
+      if (b.kind === 'greengrocer') {
+        drawSingleLeekItem(sx + b.w * 0.5, topY - 12, -0.35, 1.05);
+      }
+    }
+  }
+
+  // Draws one plump, crisp single-blade leek (used in the growing shopfront stack & HUD!)
+  function drawSingleLeekItem(x, y, rot = 0, scale = 1) {
+    ctx.save();
+    ctx.translate(x, y);
+    ctx.rotate(rot);
+    ctx.scale(scale, scale);
+
+    // Dark outline
+    ctx.lineCap = 'round';
+    ctx.strokeStyle = '#2E5E32';
+    ctx.lineWidth = 15;
+    ctx.beginPath();
+    ctx.moveTo(-30, 0);
+    ctx.quadraticCurveTo(4, -2, 34, -8);
+    ctx.stroke();
+
+    // White stalk half
+    ctx.strokeStyle = '#FFFFFF';
+    ctx.lineWidth = 10.5;
+    ctx.beginPath();
+    ctx.moveTo(-30, 0);
+    ctx.lineTo(2, -1.5);
+    ctx.stroke();
+
+    // Single tapering rich green leaf blade
+    ctx.strokeStyle = '#43A047';
+    ctx.lineWidth = 9.5;
+    ctx.beginPath();
+    ctx.moveTo(0, -1.5);
+    ctx.quadraticCurveTo(18, -3.5, 34, -8);
+    ctx.stroke();
+
+    // Red delivery band around waist
+    ctx.fillStyle = '#E53935';
+    ctx.fillRect(-7, -6.5, 6, 12);
+
+    ctx.restore();
+  }
+
+  // =========================================================================
+  // Goal Stall + Scene Accumulation: Delivered Leeks Piling Up 1-by-1 in Front of Shop!
+  // =========================================================================
+  function drawGoalStallAndStacks() {
+    // 1. Keep small souvenir leek baskets at previously completed shops along the street!
+    for (let d = 0; d < Math.min(deliveryCount, GOAL_BUILDING_INDICES.length - 1); d++) {
+      const prevX = getGoalXForDelivery(d) - camera.x;
+      if (prevX > -150 && prevX < VIEW_W + 150) {
+        ctx.save();
+        ctx.translate(prevX + 62, GROUND_Y);
+        ctx.fillStyle = '#B87E52';
+        drawRoundRect(-36, -16, 72, 16, 4);
+        ctx.fill();
+        drawSingleLeekItem(0, -22, -0.08, 0.9);
+        ctx.restore();
+      }
+    }
+
+    // 2. Active Goal Shop Stall + Full Growing Pyramid of All Delivered Leeks!
+    const sx = goalX - camera.x;
+    if (sx > -260 && sx < VIEW_W + 260) {
+      const glowAmt = getCurrentLightGlow();
+      ctx.save();
+      ctx.translate(sx, GROUND_Y);
+
+      // Warm festival lantern spotlight at the goal stall in Sunset/Evening
+      if (glowAmt > 0.15) {
+        const g = ctx.createRadialGradient(15, -90, 20, 15, -60, 190);
+        g.addColorStop(0, `rgba(255, 220, 110, ${glowAmt * 0.45})`);
+        g.addColorStop(1, 'rgba(255, 190, 80, 0)');
+        ctx.fillStyle = g;
+        ctx.beginPath();
+        ctx.arc(15, -70, 190, 0, TAU);
+        ctx.fill();
+      }
+
+      // Red-white checkered goal mat
+      ctx.fillStyle = '#E53935';
+      drawRoundRect(-105, -10, 225, 16, 8);
+      ctx.fill();
+      ctx.fillStyle = '#FFF8E1';
+      for (let i = -88; i < 108; i += 32) {
+        ctx.fillRect(i, -10, 16, 16);
+      }
+
+      // Hotpot counter on left half of goal
+      ctx.save();
+      ctx.translate(-38, 0);
+      ctx.fillStyle = '#A16E4B';
+      drawRoundRect(-52, -68, 104, 60, 8);
+      ctx.fill();
+      ctx.fillStyle = '#7D5135';
+      ctx.fillRect(-58, -74, 116, 12);
+
+      // Cheering shopkeeper
+      const bounce = Math.abs(Math.sin(worldTime * 4.5)) * (celebrationTimer > 0 ? 15 : 4);
+      ctx.fillStyle = '#FFCCBC';
+      ctx.beginPath();
+      ctx.arc(0, -126 - bounce, 21, 0, TAU);
+      ctx.fill();
+      ctx.fillStyle = '#FFFFFF';
+      ctx.fillRect(-21, -140 - bounce, 42, 8);
+      ctx.strokeStyle = '#4E342E';
+      ctx.lineWidth = 2.6;
+      ctx.beginPath();
+      ctx.arc(-7, -126 - bounce, 4, Math.PI, TAU);
+      ctx.stroke();
+      ctx.beginPath();
+      ctx.arc(7, -126 - bounce, 4, Math.PI, TAU);
+      ctx.stroke();
+
+      const wave = Math.sin(worldTime * 6) * 10;
+      ctx.strokeStyle = '#FF7043';
+      ctx.lineWidth = 7;
+      ctx.lineCap = 'round';
+      ctx.beginPath();
+      ctx.moveTo(-18, -102 - bounce);
+      ctx.lineTo(-38, -130 - bounce + wave);
+      ctx.moveTo(18, -102 - bounce);
+      ctx.lineTo(38, -130 - bounce - wave);
+      ctx.stroke();
+
+      // Bubbling clay hotpot
+      ctx.fillStyle = '#3E2723';
+      ctx.beginPath();
+      ctx.ellipse(0, -82, 36, 16, 0, 0, Math.PI);
+      ctx.fill();
+      ctx.fillStyle = '#5D4037';
+      ctx.beginPath();
+      ctx.ellipse(0, -84, 38, 10, 0, 0, TAU);
+      ctx.fill();
+      ctx.fillStyle = '#FFB74D';
+      ctx.beginPath();
+      ctx.ellipse(0, -84, 31, 7, 0, 0, TAU);
+      ctx.fill();
+      ctx.restore();
+
+      // Wooden Leek Stacking Rack right in front of the shop (x = +68)
+      ctx.save();
+      ctx.translate(68, 0);
+      // Back wooden uprights of rack so child sees it's a leek stand
+      ctx.fillStyle = '#8D5B3C';
+      ctx.fillRect(-48, -56, 8, 46);
+      ctx.fillRect(40, -56, 8, 46);
+      ctx.fillStyle = '#C58F63';
+      drawRoundRect(-58, -18, 116, 18, 5);
+      ctx.fill();
+      ctx.strokeStyle = '#6D4226';
+      ctx.lineWidth = 2.5;
+      ctx.stroke();
+
+      // Draw every delivered leek stacked 1-by-1 in a clear growing pyramid!
+      for (let i = 0; i < deliveredLeeksStack.length; i++) {
+        const item = deliveredLeeksStack[i];
+        const slot = getStackPyramidOffset(i);
+        const popScale = 1 + Math.sin(item.bounce * Math.PI) * 0.32;
+        drawSingleLeekItem(slot.ox, slot.oy, item.rot, 1.06 * popScale);
+      }
+      ctx.restore();
+
+      ctx.restore();
+    }
+
+    // Flying leek arcing from player's hands onto the shopfront stack!
+    if (flyingLeek && !flyingLeek.landed) {
+      const t = flyingLeek.t;
+      const fx = lerp(flyingLeek.startX, flyingLeek.endX, t) - camera.x;
+      const fy = lerp(flyingLeek.startY, flyingLeek.endY, t) - Math.sin(t * Math.PI) * 145;
+      drawSingleLeekItem(fx, fy, (1 - t) * -0.9 + t * TAU, 1.2);
+    }
+  }
+
+  // =========================================================================
+  // High-Contrast, Bold Street Object & Collection Icon Graphics
+  // =========================================================================
+  function drawObjectGraphic(kind, obj, isIcon = false) {
+    const glowAmt = isIcon ? 0 : getCurrentLightGlow();
+
+    switch (kind) {
+      case 'sign': {
+        if (!isIcon) {
+          ctx.strokeStyle = '#4E342E';
+          ctx.lineWidth = 5;
+          ctx.beginPath();
+          ctx.moveTo(-26, -24);
+          ctx.lineTo(24, -24);
+          ctx.stroke();
+        }
+        ctx.fillStyle = (obj && obj.color) || '#FF5722';
+        drawRoundRect(-22, -20, 44, 46, 9);
+        ctx.fill();
+        ctx.strokeStyle = '#4E342E';
+        ctx.lineWidth = isIcon ? 3.5 : 3;
+        ctx.stroke();
+        ctx.fillStyle = '#FFF8E1';
+        ctx.beginPath();
+        ctx.arc(0, 3, 12, 0, TAU);
+        ctx.fill();
+        ctx.fillStyle = '#FFA000';
+        ctx.beginPath();
+        ctx.arc(2, 3, 7, 0, TAU);
+        ctx.fill();
+        break;
+      }
+
+      case 'laundry': {
+        ctx.strokeStyle = '#5D4037';
+        ctx.lineWidth = 3.5;
+        ctx.beginPath();
+        ctx.moveTo(-34, -18);
+        ctx.quadraticCurveTo(0, -12, 34, -18);
+        ctx.stroke();
+        const cols = (obj && obj.shirts) || ['#0288D1', '#FDD835', '#FF7043'];
+        ctx.fillStyle = cols[0];
+        ctx.strokeStyle = '#263238';
+        ctx.lineWidth = isIcon ? 3 : 2;
+        ctx.beginPath();
+        ctx.moveTo(-15, -15);
+        ctx.lineTo(15, -15);
+        ctx.lineTo(22, -2);
+        ctx.lineTo(13, 2);
+        ctx.lineTo(13, 20);
+        ctx.lineTo(-13, 20);
+        ctx.lineTo(-13, 2);
+        ctx.lineTo(-22, -2);
+        ctx.closePath();
+        ctx.fill();
+        ctx.stroke();
+        if (!isIcon) {
+          ctx.fillStyle = cols[1];
+          drawRoundRect(-34, -15, 13, 24, 3);
+          ctx.fill();
+          ctx.stroke();
+          ctx.fillStyle = cols[2];
+          drawRoundRect(21, -15, 13, 25, 3);
+          ctx.fill();
+          ctx.stroke();
+        }
+        break;
+      }
+
+      case 'bicycle': {
+        const wheelSpin = obj ? obj.ox * 0.15 + obj.angle * 3 : 0;
+        const col = (obj && obj.frameColor) || '#D32F2F';
+        ctx.strokeStyle = '#263238';
+        ctx.lineWidth = 4.5;
+        [-19, 19].forEach(wx => {
+          ctx.beginPath();
+          ctx.arc(wx, 12, 13.5, 0, TAU);
+          ctx.stroke();
+          if (!isIcon) {
+            ctx.save();
+            ctx.translate(wx, 12);
+            ctx.rotate(wheelSpin);
+            ctx.strokeStyle = '#78909C';
+            ctx.lineWidth = 1.8;
+            ctx.beginPath();
+            ctx.moveTo(-11, 0); ctx.lineTo(11, 0);
+            ctx.moveTo(0, -11); ctx.lineTo(0, 11);
+            ctx.stroke();
+            ctx.restore();
+          }
+        });
+        ctx.strokeStyle = col;
+        ctx.lineWidth = 4.5;
+        ctx.beginPath();
+        ctx.moveTo(-19, 12);
+        ctx.lineTo(-2, -6);
+        ctx.lineTo(15, -6);
+        ctx.lineTo(19, 12);
+        ctx.moveTo(-19, 12);
+        ctx.lineTo(2, 12);
+        ctx.lineTo(-6, -13);
+        ctx.moveTo(13, -17);
+        ctx.lineTo(19, 12);
+        ctx.stroke();
+        ctx.fillStyle = '#BCAAA4';
+        ctx.strokeStyle = '#4E342E';
+        ctx.lineWidth = 2;
+        drawRoundRect(13, -19, 14, 12, 3);
+        ctx.fill();
+        ctx.stroke();
+        ctx.fillStyle = '#FFC107';
+        ctx.beginPath();
+        ctx.arc(10, -20, 4.5, 0, TAU);
+        ctx.fill();
+        break;
+      }
+
+      case 'plant': {
+        ctx.fillStyle = '#C65D3B';
+        ctx.strokeStyle = '#5D2918';
+        ctx.lineWidth = 2.5;
+        ctx.beginPath();
+        ctx.moveTo(-16, 2);
+        ctx.lineTo(16, 2);
+        ctx.lineTo(12, 24);
+        ctx.lineTo(-12, 24);
+        ctx.closePath();
+        ctx.fill();
+        ctx.stroke();
+        ctx.fillStyle = '#A84828';
+        drawRoundRect(-19, -2, 38, 7, 3);
+        ctx.fill();
+        ctx.stroke();
+        ctx.fillStyle = '#2E7D32';
+        ctx.beginPath();
+        ctx.arc(0, -14, 16, 0, TAU);
+        ctx.arc(-12, -8, 12, 0, TAU);
+        ctx.arc(12, -8, 12, 0, TAU);
+        ctx.fill();
+        ctx.fillStyle = (obj && obj.flowerColor) || '#FF4081';
+        [[-7, -16], [8, -12], [1, -22]].forEach(([fx, fy]) => {
+          ctx.beginPath();
+          ctx.arc(fx, fy, 5, 0, TAU);
+          ctx.fill();
+        });
+        break;
+      }
+
+      case 'lantern': {
+        if (!isIcon && glowAmt > 0.15) {
+          ctx.save();
+          const g = ctx.createRadialGradient(0, 2, 6, 0, 2, 62);
+          g.addColorStop(0, `rgba(255, 190, 60, ${glowAmt * 0.65})`);
+          g.addColorStop(1, 'rgba(255, 120, 30, 0)');
+          ctx.fillStyle = g;
+          ctx.beginPath();
+          ctx.arc(0, 2, 62, 0, TAU);
+          ctx.fill();
+          ctx.restore();
+        }
+        ctx.strokeStyle = '#3E2723';
+        ctx.lineWidth = 3;
+        ctx.beginPath();
+        ctx.moveTo(0, -26);
+        ctx.lineTo(0, -16);
+        ctx.stroke();
+        ctx.fillStyle = '#E53935';
+        ctx.beginPath();
+        ctx.ellipse(0, 2, 19, 21, 0, 0, TAU);
+        ctx.fill();
+        ctx.stroke();
+        ctx.fillStyle = glowAmt > 0.2 ? '#FFF59D' : '#FFD54F';
+        ctx.beginPath();
+        ctx.ellipse(0, 2, 10, 12, 0, 0, TAU);
+        ctx.fill();
+        ctx.fillStyle = '#263238';
+        ctx.fillRect(-11, -19, 22, 5);
+        ctx.fillRect(-10, 20, 20, 5);
+        break;
+      }
+
+      case 'pole': {
+        if (!isIcon && obj) {
+          const h = obj.poleBaseY - obj.y;
+          ctx.fillStyle = '#795548';
+          ctx.fillRect(-7, -18, 14, h + 18);
+          if (glowAmt > 0.15) {
+            ctx.save();
+            const cone = ctx.createRadialGradient(20, 16, 8, 20, 95, 125);
+            cone.addColorStop(0, `rgba(255, 235, 130, ${glowAmt * 0.55})`);
+            cone.addColorStop(1, 'rgba(255, 210, 90, 0)');
+            ctx.fillStyle = cone;
+            ctx.beginPath();
+            ctx.arc(20, 55, 120, 0, TAU);
+            ctx.fill();
+            ctx.restore();
+          }
+        } else {
+          ctx.fillStyle = '#6D4C41';
+          ctx.fillRect(-10, -24, 9, 48);
+        }
+        ctx.fillStyle = '#3E2723';
+        drawRoundRect(-22, -16, 44, 7, 3);
+        ctx.fill();
+        ctx.fillStyle = '#FFEB3B';
+        ctx.strokeStyle = '#F57F17';
+        ctx.lineWidth = 3;
+        ctx.beginPath();
+        ctx.arc(16, 2, 13, 0, TAU);
+        ctx.fill();
+        ctx.stroke();
+        break;
+      }
+
+      case 'awning': {
+        const w = isIcon ? 50 : ((obj && obj.w) || 132);
+        const col = (obj && obj.color) || '#E53935';
+        const stripes = isIcon ? 4 : 6;
+        const sw = w / stripes;
+        for (let i = 0; i < stripes; i++) {
+          ctx.fillStyle = i % 2 === 0 ? col : '#FFFFFF';
+          ctx.beginPath();
+          const sx = -w * 0.5 + i * sw;
+          ctx.moveTo(sx + 2, -16);
+          ctx.lineTo(sx + sw - 2, -16);
+          ctx.lineTo(sx + sw, 8);
+          ctx.lineTo(sx, 8);
+          ctx.closePath();
+          ctx.fill();
+          ctx.beginPath();
+          ctx.arc(sx + sw * 0.5, 8, sw * 0.5, 0, Math.PI);
+          ctx.fill();
+        }
+        ctx.strokeStyle = '#4E342E';
+        ctx.lineWidth = 2.5;
+        ctx.strokeRect(-w * 0.5 + 1, -16, w - 2, 24);
+        break;
+      }
+
+      case 'windbell': {
+        ctx.strokeStyle = '#37474F';
+        ctx.lineWidth = 2.5;
+        ctx.beginPath();
+        ctx.moveTo(0, -24);
+        ctx.lineTo(0, 6);
+        ctx.stroke();
+        ctx.fillStyle = (obj && obj.bellColor) || '#039BE5';
+        ctx.beginPath();
+        ctx.arc(0, -8, 16, Math.PI, TAU);
+        ctx.lineTo(16, 1);
+        ctx.lineTo(-16, 1);
+        ctx.closePath();
+        ctx.fill();
+        ctx.stroke();
+        ctx.fillStyle = '#FF5252';
+        drawRoundRect(-7, 6, 14, 22, 3);
+        ctx.fill();
+        ctx.stroke();
+        break;
+      }
+
+      case 'cat': {
+        const pawWave = obj ? Math.sin(worldTime * 7 + obj.angle * 5) * 6 : 0;
+        ctx.fillStyle = '#FFFFFF';
+        ctx.strokeStyle = '#3E2723';
+        ctx.lineWidth = 2.5;
+        ctx.beginPath();
+        ctx.ellipse(0, 9, 18, 16, 0, 0, TAU);
+        ctx.fill();
+        ctx.stroke();
+        ctx.beginPath();
+        ctx.arc(0, -10, 14, 0, TAU);
+        ctx.fill();
+        ctx.stroke();
+        // Ears
+        ctx.fillStyle = '#FFFFFF';
+        ctx.beginPath();
+        ctx.moveTo(-12, -17); ctx.lineTo(-14, -28); ctx.lineTo(-3, -22); ctx.closePath();
+        ctx.fill(); ctx.stroke();
+        ctx.beginPath();
+        ctx.moveTo(12, -17);  ctx.lineTo(14, -28);  ctx.lineTo(3, -22);  ctx.closePath();
+        ctx.fill(); ctx.stroke();
+
+        ctx.fillStyle = '#E53935';
+        ctx.fillRect(-11, -1, 22, 5);
+        ctx.fillStyle = '#FFC107';
+        ctx.beginPath();
+        ctx.arc(0, 2, 4.5, 0, TAU);
+        ctx.fill();
+        ctx.fillStyle = '#FFFFFF';
+        ctx.beginPath();
+        ctx.ellipse(-17, -7 + pawWave, 5.5, 9, -0.3, 0, TAU);
+        ctx.fill();
+        ctx.stroke();
+        ctx.beginPath();
+        ctx.arc(-5, -11, 3, Math.PI, TAU);
+        ctx.moveTo(2, -11);
+        ctx.arc(5, -11, 3, Math.PI, TAU);
+        ctx.stroke();
+        break;
+      }
+
+      case 'crate': {
+        const pop = obj ? Math.abs(obj.oy) * 0.5 + obj.glow * 8 : 0;
+        ctx.fillStyle = '#B87A4B';
+        ctx.strokeStyle = '#5D371B';
+        ctx.lineWidth = 2.5;
+        drawRoundRect(-20, 1, 40, 23, 4);
+        ctx.fill();
+        ctx.stroke();
+        ctx.fillStyle = '#FF8F00';
+        [[-10, -3 - pop], [0, -7 - pop * 1.1], [10, -3 - pop]].forEach(([ox, oy]) => {
+          ctx.beginPath();
+          ctx.arc(ox, oy, 7.5, 0, TAU);
+          ctx.fill();
+          ctx.stroke();
+        });
+        if ((obj && obj.balloons) || isIcon) {
+          ctx.strokeStyle = '#455A64';
+          ctx.lineWidth = 2;
+          ctx.beginPath();
+          ctx.moveTo(10, -4);
+          ctx.lineTo(13, -18 - pop);
+          ctx.stroke();
+          ctx.fillStyle = '#E91E63';
+          ctx.beginPath();
+          ctx.arc(13, -23 - pop, 8.5, 0, TAU);
+          ctx.fill();
+          ctx.stroke();
+        }
+        break;
+      }
+    }
+  }
+
+  function drawStreetObjects(layer) {
+    for (const obj of streetObjects) {
+      if (!isObjectActive(obj)) continue;
+      const isBack = (obj.kind === 'pole' || obj.kind === 'awning');
+      if ((layer === 'back') !== isBack) continue;
+
+      const sx = obj.x + obj.ox - camera.x;
+      const sy = obj.y + obj.oy;
+      if (sx < -160 || sx > VIEW_W + 160) continue;
+
+      ctx.save();
+      ctx.translate(sx, sy);
+
+      if (obj.glow > 0.02) {
+        ctx.fillStyle = `rgba(255, 238, 130, ${obj.glow * 0.42})`;
+        ctx.beginPath();
+        ctx.arc(0, 0, obj.r + 10, 0, TAU);
+        ctx.fill();
+      }
+
+      if (obj.kind === 'pole') {
+        ctx.rotate(obj.angle * 0.12);
+      } else {
+        ctx.rotate(obj.angle);
+      }
+      drawObjectGraphic(obj.kind, obj, false);
+      ctx.restore();
+    }
+  }
+
+  function drawPedestrians() {
+    const curStage = Math.min(deliveryCount, 3);
+    for (const p of pedestrians) {
+      if (curStage < p.minStage) continue;
+      const sx = p.x - camera.x;
+      if (sx < -100 || sx > VIEW_W + 100) continue;
+
+      ctx.save();
+      ctx.translate(sx, p.y + p.hopY);
+      const dir = p.vx >= 0 ? 1 : -1;
+      ctx.scale(dir * p.scale, p.scale);
+
+      const legSwing = Math.sin(p.walkPhase) * 10;
+      ctx.strokeStyle = '#5D4037';
+      ctx.lineWidth = 6;
+      ctx.lineCap = 'round';
+      ctx.beginPath();
+      ctx.moveTo(-4, -22); ctx.lineTo(-4 + legSwing, 0);
+      ctx.moveTo(4, -22);  ctx.lineTo(4 - legSwing, 0);
+      ctx.stroke();
+
+      ctx.fillStyle = p.shirt;
+      drawRoundRect(-14, -50, 28, 30, 10);
+      ctx.fill();
+
+      ctx.strokeStyle = p.shirt;
+      ctx.lineWidth = 6;
+      ctx.beginPath();
+      ctx.moveTo(0, -44);
+      ctx.lineTo(12 - legSwing * 0.6, -28);
+      ctx.stroke();
+      if (p.hasBag) {
+        ctx.fillStyle = '#D7A86E';
+        drawRoundRect(6 - legSwing * 0.6, -28, 16, 14, 4);
+        ctx.fill();
+      }
+
+      ctx.fillStyle = '#FFD5B8';
+      ctx.beginPath();
+      ctx.arc(0, -64, 15, 0, TAU);
+      ctx.fill();
+
+      ctx.fillStyle = p.hair;
+      ctx.beginPath();
+      ctx.arc(0, -67, 15, Math.PI, TAU);
+      ctx.fill();
+      if (p.hat) {
+        const popY = Math.sin(p.hatPop * Math.PI) * 18;
+        ctx.fillStyle = p.hat;
+        ctx.beginPath();
+        ctx.arc(0, -72 - popY, 14, Math.PI, TAU);
+        ctx.fillRect(-14, -74 - popY, 32, 4);
+        ctx.fill();
+      }
+
+      ctx.strokeStyle = '#4E342E';
+      ctx.lineWidth = 2.2;
+      if (p.smileTimer > 0) {
+        ctx.beginPath();
+        ctx.arc(5, -65, 3.5, Math.PI, TAU);
+        ctx.stroke();
+        ctx.fillStyle = '#FF8A80';
+        ctx.beginPath();
+        ctx.arc(5, -58, 4.5, 0, Math.PI);
+        ctx.fill();
+      } else {
+        ctx.fillStyle = '#4E342E';
+        ctx.beginPath();
+        ctx.arc(6, -65, 2.3, 0, TAU);
+        ctx.fill();
+        ctx.beginPath();
+        ctx.arc(5, -59, 3.2, 0.1, Math.PI - 0.1);
+        ctx.stroke();
+      }
+
+      if (p.dog) {
+        const dx = 36;
+        const wag = Math.sin(worldTime * 12) * 5;
+        ctx.strokeStyle = '#8D6E63';
+        ctx.lineWidth = 1.5;
+        ctx.beginPath();
+        ctx.moveTo(12, -30);
+        ctx.quadraticCurveTo(24, -20, dx - 6, -18);
+        ctx.stroke();
+
+        ctx.fillStyle = '#E69A45';
+        drawRoundRect(dx - 12, -20, 24, 13, 6);
+        ctx.fill();
+        ctx.beginPath();
+        ctx.arc(dx + 12, -22, 9, 0, TAU);
+        ctx.fill();
+        ctx.strokeStyle = '#E69A45';
+        ctx.lineWidth = 4;
+        ctx.beginPath();
+        ctx.moveTo(dx - 11, -18);
+        ctx.lineTo(dx - 17, -26 + wag * 0.4);
+        ctx.moveTo(dx - 7, -8); ctx.lineTo(dx - 7 + legSwing * 0.5, 0);
+        ctx.moveTo(dx + 7, -8); ctx.lineTo(dx + 7 - legSwing * 0.5, 0);
+        ctx.stroke();
+      }
+
+      ctx.restore();
+    }
+  }
+
+  function drawBirds() {
+    for (const b of birds) {
+      const sx = b.x - camera.x;
+      if (sx < -60 || sx > VIEW_W + 60) continue;
+      ctx.save();
+      ctx.translate(sx, b.y);
+      const dir = b.vx >= 0 ? 1 : -1;
+      ctx.scale(dir, 1);
+      if (b.spinTimer > 0) {
+        ctx.rotate((1 - b.spinTimer) * TAU);
+      }
+      const flap = Math.sin(b.wingPhase) * 9;
+      ctx.fillStyle = b.color;
+      ctx.beginPath();
+      ctx.ellipse(0, 0, 12, 8, 0, 0, TAU);
+      ctx.fill();
+      ctx.fillStyle = b.belly;
+      ctx.beginPath();
+      ctx.moveTo(-3, -2);
+      ctx.lineTo(-9, -11 + flap);
+      ctx.lineTo(5, -2);
+      ctx.closePath();
+      ctx.fill();
+      ctx.fillStyle = '#FFB300';
+      ctx.beginPath();
+      ctx.moveTo(11, -2);
+      ctx.lineTo(17, 1);
+      ctx.lineTo(11, 3);
+      ctx.closePath();
+      ctx.fill();
+      ctx.fillStyle = '#3E2723';
+      ctx.beginPath();
+      ctx.arc(7, -2, 1.8, 0, TAU);
+      ctx.fill();
+      ctx.restore();
+    }
+  }
+
+  // =========================================================================
+  // FIX 1 & FIX 3: Big Clear Carrier Hugging Leek Root with Both Hands
+  // + Single Smooth Tapering Green Leaf Blade (No 3-pronged fingers!)
+  // =========================================================================
+  function drawPlayerAndLeek() {
+    const sx = player.x - camera.x;
+    const sy = player.y;
+    const anchor = getLeekHoldAnchor();
+    const anchorSX = anchor.x - camera.x;
+    const anchorSY = anchor.y;
+
+    const nodes = leek.nodes;
+    const N = nodes.length - 1;
+    const baseAng = N >= 1
+      ? Math.atan2(nodes[1].y - nodes[0].y, nodes[1].x - nodes[0].x)
+      : player.holdAngle;
+
+    // Ground shadow under big player
+    ctx.fillStyle = 'rgba(0,0,0,0.16)';
+    ctx.beginPath();
+    ctx.ellipse(sx, GROUND_Y + 4, 34, 9, 0, 0, TAU);
+    ctx.fill();
+
+    // -----------------------------------------------------------------------
+    // Layer A: Player Body, Head, Expression & Back Supporting Arm (behind leek)
+    // -----------------------------------------------------------------------
+    ctx.save();
+    ctx.translate(sx, sy);
+    ctx.scale(player.facing, 1);
+
+    const stepSwing = player.onGround ? Math.sin(player.walkPhase) * 16 : 10;
+
+    // Back leg & Front leg with chunky cute red sneakers
+    ctx.strokeStyle = '#37474F';
+    ctx.lineWidth = 11;
+    ctx.lineCap = 'round';
+    ctx.beginPath();
+    ctx.moveTo(-7, -34); ctx.lineTo(-8 - stepSwing, -7);
+    ctx.moveTo(8, -34);  ctx.lineTo(9 + stepSwing, -7);
+    ctx.stroke();
+
+    // Red sneakers
+    ctx.fillStyle = '#E53935';
+    ctx.strokeStyle = '#4E342E';
+    ctx.lineWidth = 2.5;
+    [[-8 - stepSwing, -5], [9 + stepSwing, -5]].forEach(([bx, by]) => {
+      drawRoundRect(bx - 9, by - 6, 22, 11, 5);
+      ctx.fill();
+      ctx.stroke();
+    });
+
+    // Fluttering red neckerchief behind shoulder
+    ctx.fillStyle = '#EF5350';
+    ctx.beginPath();
+    ctx.moveTo(-12, -78);
+    ctx.quadraticCurveTo(-34, -75 + Math.sin(worldTime * 7) * 6, -42, -60);
+    ctx.lineTo(-18, -63);
+    ctx.closePath();
+    ctx.fill();
+    ctx.stroke();
+
+    // Back arm reaching forward around the far side of the leek root!
+    const localAnchorX = 28;
+    const localAnchorY = -60 - player.handRaise;
+    ctx.strokeStyle = '#FFE082';
+    ctx.lineWidth = 13;
+    ctx.lineCap = 'round';
+    ctx.beginPath();
+    ctx.moveTo(8, -74);
+    ctx.quadraticCurveTo(22, localAnchorY - 10, localAnchorX + 7, localAnchorY - 5);
+    ctx.stroke();
+    // Back hand fingers curling around far side of leek
+    ctx.fillStyle = '#FFD5B8';
+    ctx.strokeStyle = '#6D4C41';
+    ctx.lineWidth = 2.5;
+    ctx.beginPath();
+    ctx.arc(localAnchorX + 9, localAnchorY - 5, 8.5, 0, TAU);
+    ctx.fill();
+    ctx.stroke();
+
+    // Torso: Bright yellow shirt + Blue denim overalls with straps & gold buttons
+    ctx.fillStyle = '#FFF176';
+    ctx.strokeStyle = '#4E342E';
+    ctx.lineWidth = 3;
+    drawRoundRect(-23, -84, 46, 50, 16);
+    ctx.fill();
+    ctx.stroke();
+
+    ctx.fillStyle = '#1E88E5';
+    drawRoundRect(-22, -64, 44, 32, 11);
+    ctx.fill();
+    ctx.stroke();
+    // Overall shoulder straps
+    ctx.fillRect(-15, -83, 8, 22);
+    ctx.fillRect(7, -83, 8, 22);
+    ctx.fillStyle = '#FFD54F';
+    ctx.beginPath();
+    ctx.arc(-11, -63, 3.5, 0, TAU);
+    ctx.arc(11, -63, 3.5, 0, TAU);
+    ctx.fill();
+
+    // Big expressive Head (completely clear of the leek!)
+    const headTilt = clamp(leek.bendEnergy * -0.1, -0.14, 0.05);
+    ctx.save();
+    ctx.translate(-2, -106);
+    ctx.rotate(headTilt);
+
+    ctx.fillStyle = '#FFD5B8';
+    ctx.strokeStyle = '#4E342E';
+    ctx.lineWidth = 3;
+    ctx.beginPath();
+    ctx.arc(0, 0, 25, 0, TAU);
+    ctx.fill();
+    ctx.stroke();
+
+    // Hair tuft
+    ctx.fillStyle = '#5D4037';
+    ctx.beginPath();
+    ctx.arc(-4, -5, 24, Math.PI * 0.85, Math.PI * 1.9);
+    ctx.fill();
+
+    // Rosy cheeks
+    ctx.fillStyle = player.strainFace > 0.4 ? '#FF7043' : '#FFAB91';
+    ctx.beginPath();
+    ctx.arc(12, 6, 6 + player.strainFace * 2.5, 0, TAU);
+    ctx.fill();
+
+    // Green grocer cap
+    ctx.fillStyle = '#43A047';
+    ctx.strokeStyle = '#2E5E32';
+    ctx.lineWidth = 2.8;
+    ctx.beginPath();
+    ctx.arc(-1, -8, 25, Math.PI, TAU);
+    ctx.closePath();
+    ctx.fill();
+    ctx.stroke();
+    ctx.fillStyle = '#2E7D32';
+    drawRoundRect(4, -12, 29, 8, 4);
+    ctx.fill();
+    ctx.stroke();
+
+    // Eyes & Mouth (clearly readable!)
+    ctx.fillStyle = '#3E2723';
+    ctx.strokeStyle = '#3E2723';
+    ctx.lineWidth = 3;
+    if (player.strainFace > 0.45) {
+      ctx.beginPath();
+      ctx.moveTo(6, -5); ctx.lineTo(14, -1); ctx.lineTo(6, 3);
+      ctx.stroke();
+      ctx.beginPath();
+      ctx.arc(10, 12, 4.5, 0, TAU);
+      ctx.stroke();
+    } else {
+      ctx.beginPath();
+      ctx.arc(10, -2, 3.8, 0, TAU);
+      ctx.fill();
+      ctx.fillStyle = '#FFFFFF';
+      ctx.beginPath();
+      ctx.arc(11.2, -3.2, 1.3, 0, TAU);
+      ctx.fill();
+      ctx.beginPath();
+      ctx.arc(9, 7, 5.5, 0.1, Math.PI - 0.1);
+      ctx.stroke();
+    }
+    ctx.restore();
+    ctx.restore();
+
+    // -----------------------------------------------------------------------
+    // Layer B: Single-Blade Giant Leek (Root butt extends behind hands, 1 green leaf tip!)
+    // -----------------------------------------------------------------------
+    if (N >= 2 && celebrationTimer <= 0) {
+      ctx.save();
+
+      // Thick white root butt extending slightly behind the hands (so it clearly sits tucked in the arms!)
+      const buttX = anchorSX - Math.cos(baseAng) * 26;
+      const buttY = anchorSY - Math.sin(baseAng) * 26;
+
+      // Cute root whiskers at the bottom butt end
+      ctx.strokeStyle = '#D7C4A3';
+      ctx.lineWidth = 2.4;
+      ctx.lineCap = 'round';
+      for (let r = -2; r <= 2; r++) {
+        const ra = baseAng + Math.PI + r * 0.24;
+        ctx.beginPath();
+        ctx.moveTo(buttX, buttY);
+        ctx.lineTo(buttX + Math.cos(ra) * 16, buttY + Math.sin(ra) * 16);
+        ctx.stroke();
+      }
+
+      // Build smooth spine points from butt -> node[0] -> node[N] (1 single continuous leaf!)
+      const pts = [{ x: buttX, y: buttY }];
+      for (let i = 0; i <= N; i++) {
+        pts.push({ x: nodes[i].x - camera.x, y: nodes[i].y });
+      }
+      const M = pts.length - 1;
+
+      // Pass 0: Crisp dark botanical outline, Pass 1: Smooth white-to-green single-blade body
+      for (let pass = 0; pass < 2; pass++) {
+        for (let i = 0; i < M; i++) {
+          const a = pts[i];
+          const b = pts[i + 1];
+          const t = i / M; // 0 at root butt -> 1 at single pointed green leaf tip
+
+          // Taper smoothly from plump 26px white root down to a sleek 5px pointed leaf tip!
+          const coreWidth = t < 0.45
+            ? lerp(26, 20, t / 0.45)
+            : lerp(20, 4.5, Math.pow((t - 0.45) / 0.55, 0.88));
+          const width = coreWidth + (pass === 0 ? 6 : 0);
+
+          let col;
+          if (pass === 0) {
+            col = '#2B5B2E';
+          } else if (t < 0.40) {
+            col = '#FFFFFF';
+          } else if (t < 0.56) {
+            col = lerpColor('#FFFFFF', '#9CCC65', (t - 0.40) / 0.16);
+          } else {
+            col = lerpColor('#66BB6A', '#2E7D32', (t - 0.56) / 0.44);
+          }
+
+          ctx.strokeStyle = col;
+          ctx.lineWidth = width;
+          ctx.lineCap = 'round';
+          ctx.beginPath();
+          ctx.moveTo(a.x, a.y);
+          ctx.lineTo(b.x, b.y);
+          ctx.stroke();
+        }
+      }
+
+      // Glossy highlight line along the white stalk & lower green blade
+      ctx.strokeStyle = 'rgba(255, 255, 255, 0.55)';
+      ctx.lineWidth = 3.5;
+      ctx.lineCap = 'round';
+      ctx.beginPath();
+      for (let i = 0; i <= Math.floor(M * 0.72); i++) {
+        const p = pts[i];
+        if (i === 0) ctx.moveTo(p.x - 2, p.y - 3);
+        else ctx.lineTo(p.x - 2, p.y - 3);
+      }
+      ctx.stroke();
+
+      // Subtle comic bend lines right at middle only when heavily bent
+      if (leek.bendEnergy > 0.5) {
+        const mid = pts[Math.floor(M * 0.55)];
+        const pulse = Math.sin(worldTime * 26) * 3;
+        ctx.strokeStyle = '#FFF176';
+        ctx.lineWidth = 2.8;
+        for (let k = 0; k < 4; k++) {
+          const a = (k * Math.PI * 0.5) + worldTime * 4;
+          ctx.beginPath();
+          ctx.moveTo(mid.x + Math.cos(a) * (15 + pulse), mid.y + Math.sin(a) * (15 + pulse));
+          ctx.lineTo(mid.x + Math.cos(a) * (24 + pulse), mid.y + Math.sin(a) * (24 + pulse));
+          ctx.stroke();
+        }
+      }
+
+      ctx.restore();
+    }
+
+    // -----------------------------------------------------------------------
+    // Layer C: Player's Front Arm & Front Hand Hugging Over the Leek Root!
+    // (Clearly shows who is holding the leek and how both arms cradle it!)
+    // -----------------------------------------------------------------------
+    ctx.save();
+    ctx.translate(sx, sy);
+    ctx.scale(player.facing, 1);
+
+    const fAnchorX = 28;
+    const fAnchorY = -60 - player.handRaise;
+
+    // Front sleeve & forearm wrapping across the front of the white leek stalk
+    ctx.strokeStyle = '#4E342E';
+    ctx.lineWidth = 18;
+    ctx.lineCap = 'round';
+    ctx.lineJoin = 'round';
+    ctx.beginPath();
+    ctx.moveTo(-10, -72);
+    ctx.lineTo(6, fAnchorY + 8);
+    ctx.lineTo(fAnchorX - 1, fAnchorY + 3);
+    ctx.stroke();
+
+    ctx.strokeStyle = '#FFF176';
+    ctx.lineWidth = 12.5;
+    ctx.beginPath();
+    ctx.moveTo(-10, -72);
+    ctx.lineTo(6, fAnchorY + 8);
+    ctx.lineTo(fAnchorX - 1, fAnchorY + 3);
+    ctx.stroke();
+
+    // Front hand clasping firmly around the leek root
+    ctx.fillStyle = '#FFD5B8';
+    ctx.strokeStyle = '#4E342E';
+    ctx.lineWidth = 2.8;
+    ctx.beginPath();
+    ctx.arc(fAnchorX + 1, fAnchorY + 3, 9.5, 0, TAU);
+    ctx.fill();
+    ctx.stroke();
+
+    ctx.restore();
+  }
+
+  // =========================================================================
+  // Ambient Overlay, Compact Effects & Enlarged Bold Collection Belt HUD
+  // =========================================================================
+  function drawAmbientLightingOverlay() {
+    const glowAmt = getCurrentLightGlow();
+    if (glowAmt <= 0.02) return;
+    const tB = THEMES[themeTo];
+    ctx.save();
+    ctx.fillStyle = tB.iconType === 'twilight'
+      ? `rgba(30, 28, 72, ${0.16 * themeBlend})`
+      : `rgba(255, 115, 45, ${0.11 * glowAmt})`;
+    ctx.fillRect(0, 0, VIEW_W, VIEW_H);
+    ctx.restore();
+  }
+
+  function drawEffects() {
+    for (const cw of chainWaves) {
+      ctx.save();
+      ctx.strokeStyle = cw.color;
+      ctx.globalAlpha = 1 - cw.t;
+      ctx.lineWidth = 4.5 * (1 - cw.t * 0.5);
+      ctx.setLineDash([9, 7]);
+      ctx.beginPath();
+      const x1 = cw.x1 - camera.x, x2 = cw.x2 - camera.x;
+      ctx.moveTo(x1, cw.y1);
+      ctx.quadraticCurveTo((x1 + x2) * 0.5, Math.min(cw.y1, cw.y2) - 40, x2, cw.y2);
+      ctx.stroke();
+      ctx.restore();
+    }
+
+    for (const pt of particles) {
+      const sx = pt.x - camera.x;
+      if (sx < -60 || sx > VIEW_W + 60) continue;
+      const alpha = clamp(pt.life / pt.maxLife, 0, 1);
+      ctx.save();
+      ctx.globalAlpha = pt.kind === 'steam' ? alpha * 0.45 : alpha;
+      ctx.translate(sx, pt.y);
+
+      if (pt.kind === 'steam') {
+        ctx.fillStyle = '#FFFFFF';
+        ctx.beginPath();
+        ctx.arc(0, 0, pt.size, 0, TAU);
+        ctx.fill();
+      } else if (pt.kind === 'note') {
+        ctx.fillStyle = pt.color;
+        ctx.beginPath();
+        ctx.ellipse(-2, 3, 4.5, 3.5, -0.3, 0, TAU);
+        ctx.fill();
+        ctx.strokeStyle = pt.color;
+        ctx.lineWidth = 2.2;
+        ctx.beginPath();
+        ctx.moveTo(2, 3);
+        ctx.lineTo(2, -8);
+        ctx.lineTo(8, -6);
+        ctx.stroke();
+      } else {
+        ctx.rotate(pt.rot);
+        ctx.fillStyle = pt.color;
+        ctx.beginPath();
+        for (let i = 0; i < 10; i++) {
+          const r = i % 2 === 0 ? pt.size : pt.size * 0.45;
+          const a = (i * Math.PI) / 5;
+          if (i === 0) ctx.moveTo(Math.cos(a) * r, Math.sin(a) * r);
+          else ctx.lineTo(Math.cos(a) * r, Math.sin(a) * r);
+        }
+        ctx.closePath();
+        ctx.fill();
+      }
+      ctx.restore();
+    }
+
+    if (pointer.active) {
+      ctx.save();
+      const anchor = getLeekHoldAnchor();
+      ctx.strokeStyle = 'rgba(255, 255, 255, 0.55)';
+      ctx.lineWidth = 3;
+      ctx.setLineDash([8, 8]);
+      ctx.beginPath();
+      ctx.moveTo(anchor.x - camera.x, anchor.y);
+      ctx.lineTo(pointer.screenX, pointer.screenY);
+      ctx.stroke();
+
+      ctx.setLineDash([]);
+      ctx.fillStyle = 'rgba(255, 245, 157, 0.38)';
+      ctx.strokeStyle = '#FFFFFF';
+      ctx.lineWidth = 3;
+      ctx.beginPath();
+      ctx.arc(pointer.screenX, pointer.screenY, 24 + Math.sin(worldTime * 8) * 3, 0, TAU);
+      ctx.fill();
+      ctx.stroke();
+      ctx.restore();
+    }
+  }
+
+  // FIX 2: Larger, Higher-Contrast Collection Belt at Top Center
+  function getCollectionSlotPos(idx) {
+    const slotGap = 68;
+    const beltW = OBJECT_TYPES.length * slotGap + 30;
+    const beltX = (VIEW_W - beltW) * 0.5 - 24;
+    return {
+      beltX,
+      beltW,
+      x: beltX + 49 + idx * slotGap,
+      y: 52
+    };
+  }
+
+  function drawHUD() {
+    // 1. Top-Left Sound Toggle Button
+    ctx.save();
+    ctx.fillStyle = 'rgba(255, 252, 242, 0.94)';
+    ctx.strokeStyle = '#6D4C41';
+    ctx.lineWidth = 3.5;
+    ctx.beginPath();
+    ctx.arc(48, 52, 27, 0, TAU);
+    ctx.fill();
+    ctx.stroke();
+
+    ctx.fillStyle = Sound.muted ? '#90A4AE' : '#4E342E';
+    ctx.beginPath();
+    ctx.moveTo(35, 47);
+    ctx.lineTo(43, 47);
+    ctx.lineTo(52, 38);
+    ctx.lineTo(52, 66);
+    ctx.lineTo(43, 57);
+    ctx.lineTo(35, 57);
+    ctx.closePath();
+    ctx.fill();
+    if (!Sound.muted) {
+      ctx.strokeStyle = '#4E342E';
+      ctx.lineWidth = 2.8;
+      ctx.beginPath();
+      ctx.arc(53, 52, 7, -0.7, 0.7);
+      ctx.stroke();
+      ctx.beginPath();
+      ctx.arc(53, 52, 12.5, -0.7, 0.7);
+      ctx.stroke();
+    } else {
+      ctx.strokeStyle = '#D32F2F';
+      ctx.lineWidth = 4;
+      ctx.beginPath();
+      ctx.moveTo(35, 39);
+      ctx.lineTo(61, 65);
+      ctx.stroke();
+    }
+    ctx.restore();
+
+    // 2. FIX 2: Enlarged, Crisp, Deeply Colored Snagged-Object Collection Belt
+    const firstSlot = getCollectionSlotPos(0);
+    ctx.save();
+    ctx.fillStyle = 'rgba(255, 250, 235, 0.96)';
+    ctx.strokeStyle = '#795548';
+    ctx.lineWidth = 4;
+    drawRoundRect(firstSlot.beltX, 10, firstSlot.beltW, 84, 26);
+    ctx.fill();
+    ctx.stroke();
+
+    if (collectedSet.size === OBJECT_TYPES.length) {
+      ctx.strokeStyle = '#FFB300';
+      ctx.lineWidth = 5;
+      ctx.stroke();
+    }
+
+    OBJECT_TYPES.forEach((kind, idx) => {
+      const pos = getCollectionSlotPos(idx);
+      const unlocked = collectedSet.has(kind);
+      const pulse = 1 + slotPulse[idx] * 0.32;
+
+      ctx.save();
+      ctx.translate(pos.x, pos.y);
+      ctx.scale(pulse, pulse);
+
+      // Bold slot medallion background
+      ctx.fillStyle = unlocked ? '#FFF8E1' : '#E6DDD0';
+      ctx.strokeStyle = unlocked ? '#F57C00' : '#A1887F';
+      ctx.lineWidth = unlocked ? 3.5 : 2.5;
+      ctx.beginPath();
+      ctx.arc(0, 0, 29, 0, TAU);
+      ctx.fill();
+      ctx.stroke();
+
+      ctx.save();
+      ctx.scale(0.84, 0.84);
+      if (!unlocked) {
+        // Clear, crisp silhouette preview before snagging, then vivid full-color after snagging!
+        ctx.globalAlpha = 0.35;
+      }
+      drawObjectGraphic(kind, null, true);
+      ctx.restore();
+
+      ctx.restore();
+    });
+    ctx.restore();
+
+    // Newly discovered icon flying into the enlarged belt
+    for (const fi of flyingIcons) {
+      const target = getCollectionSlotPos(fi.idx);
+      const x = lerp(fi.sx, target.x, fi.t);
+      const y = lerp(fi.sy, target.y, fi.t) - Math.sin(fi.t * Math.PI) * 95;
+      ctx.save();
+      ctx.translate(x, y);
+      ctx.scale(1.02, 1.02);
+      drawObjectGraphic(fi.kind, null, true);
+      ctx.restore();
+    }
+
+    // 3. Top-Right: Time-of-Day Window + Delivered Single-Leek Stack Badge
+    const rightPanelW = 186;
+    const rightPanelX = VIEW_W - rightPanelW - 16;
+    ctx.save();
+    ctx.fillStyle = 'rgba(255, 250, 235, 0.96)';
+    ctx.strokeStyle = '#795548';
+    ctx.lineWidth = 4;
+    drawRoundRect(rightPanelX, 10, rightPanelW, 84, 26);
+    ctx.fill();
+    ctx.stroke();
+
+    // Time-of-day window emblem
+    const curIcon = THEMES[themeTo].iconType;
+    const wx = rightPanelX + 42, wy = 52;
+    ctx.save();
+    ctx.beginPath();
+    ctx.arc(wx, wy, 25, 0, TAU);
+    ctx.clip();
+    ctx.fillStyle = THEMES[themeTo].skyTop;
+    ctx.fillRect(wx - 26, wy - 26, 52, 52);
+    ctx.fillStyle = THEMES[themeTo].skyBot;
+    ctx.fillRect(wx - 26, wy + 4, 52, 22);
+    ctx.fillStyle = THEMES[themeTo].sunColor;
+    if (curIcon === 'twilight') {
+      ctx.beginPath();
+      ctx.arc(wx + 2, wy - 3, 13, 0, TAU);
+      ctx.fill();
+      ctx.fillStyle = THEMES[themeTo].skyTop;
+      ctx.beginPath();
+      ctx.arc(wx + 8, wy - 7, 10, 0, TAU);
+      ctx.fill();
+    } else {
+      const syOff = curIcon === 'noon' ? -6 : (curIcon === 'sunset' ? 8 : 3);
+      ctx.beginPath();
+      ctx.arc(wx, wy + syOff, 13, 0, TAU);
+      ctx.fill();
+    }
+    ctx.restore();
+    ctx.strokeStyle = '#6D4C41';
+    ctx.lineWidth = 3;
+    ctx.beginPath();
+    ctx.arc(wx, wy, 25, 0, TAU);
+    ctx.stroke();
+
+    // Visual stacked single-leek count
+    const stackBaseX = rightPanelX + 126;
+    const stackBaseY = 70;
+    const visibleLeeks = Math.min(deliveryCount, 10);
+    if (visibleLeeks === 0) {
+      ctx.globalAlpha = 0.28;
+      drawSingleLeekItem(stackBaseX, stackBaseY - 16, 0, 0.72);
+      ctx.globalAlpha = 1;
+    } else {
+      for (let i = 0; i < visibleLeeks; i++) {
+        const slot = getStackPyramidOffset(i);
+        drawSingleLeekItem(
+          stackBaseX + slot.ox * 0.62,
+          stackBaseY + (slot.oy + 24) * 0.62 - 6,
+          0,
+          0.54
+        );
+      }
+    }
+    ctx.restore();
+
+    // 4. Bottom Picture Progress Bar
+    const barW = 340;
+    const barX = (VIEW_W - barW) * 0.5;
+    const barY = VIEW_H - 32;
+    ctx.save();
+    ctx.fillStyle = 'rgba(255, 250, 235, 0.88)';
+    drawRoundRect(barX - 18, barY - 14, barW + 36, 28, 14);
+    ctx.fill();
+
+    ctx.strokeStyle = '#BCAAA4';
+    ctx.lineWidth = 5;
+    ctx.lineCap = 'round';
+    ctx.beginPath();
+    ctx.moveTo(barX, barY);
+    ctx.lineTo(barX + barW, barY);
+    ctx.stroke();
+
+    const prog = clamp((player.x - 185) / Math.max(1, goalX - 185), 0, 1);
+    ctx.strokeStyle = '#43A047';
+    ctx.lineWidth = 5.5;
+    ctx.beginPath();
+    ctx.moveTo(barX, barY);
+    ctx.lineTo(barX + barW * prog, barY);
+    ctx.stroke();
+
+    // Goal mini hotpot icon
+    ctx.fillStyle = '#4E342E';
+    ctx.beginPath();
+    ctx.arc(barX + barW, barY + 2, 10, 0, Math.PI);
+    ctx.fill();
+    ctx.fillStyle = '#FFB74D';
+    ctx.beginPath();
+    ctx.ellipse(barX + barW, barY + 2, 9, 3.5, 0, 0, TAU);
+    ctx.fill();
+
+    const dotX = barX + barW * prog;
+    ctx.fillStyle = '#43A047';
+    ctx.beginPath();
+    ctx.arc(dotX, barY, 9, 0, TAU);
+    ctx.fill();
+    ctx.strokeStyle = '#FFFFFF';
+    ctx.lineWidth = 2.5;
+    ctx.stroke();
+    ctx.restore();
+
+    // Right-edge Goal Direction Picture Badge when goal is off-screen
+    if (goalX - camera.x > VIEW_W - 40 && celebrationTimer <= 0) {
+      const gx = VIEW_W - 54;
+      const gy = GROUND_Y - 145 + Math.sin(worldTime * 4) * 7;
+      ctx.save();
+      ctx.fillStyle = 'rgba(255, 248, 230, 0.94)';
+      ctx.strokeStyle = '#E64A19';
+      ctx.lineWidth = 3.5;
+      ctx.beginPath();
+      ctx.arc(gx, gy, 28, 0, TAU);
+      ctx.fill();
+      ctx.stroke();
+      ctx.fillStyle = '#E64A19';
+      ctx.beginPath();
+      ctx.moveTo(gx + 35, gy);
+      ctx.lineTo(gx + 24, gy - 10);
+      ctx.lineTo(gx + 24, gy + 10);
+      ctx.closePath();
+      ctx.fill();
+      ctx.fillStyle = '#4E342E';
+      ctx.beginPath();
+      ctx.arc(gx, gy + 5, 13, 0, Math.PI);
+      ctx.fill();
+      ctx.fillStyle = '#FFB74D';
+      ctx.beginPath();
+      ctx.ellipse(gx, gy + 5, 12, 4, 0, 0, TAU);
+      ctx.fill();
+      ctx.restore();
+    }
+
+    // Gentle Wordless Finger-Drag Guide
+    if (!pointer.active && celebrationTimer <= 0 && (worldTime < 5.0 || idleSeconds > 6.5)) {
+      const t = (worldTime * 0.75) % 1;
+      const hx = (player.x - camera.x) + 60 + Math.sin(t * Math.PI) * 140;
+      const hy = (player.y - 135) - Math.sin(t * TAU) * 36;
+      const alpha = Math.sin(t * Math.PI) * 0.85;
+
+      ctx.save();
+      ctx.globalAlpha = alpha;
+      ctx.strokeStyle = '#FFFFFF';
+      ctx.lineWidth = 4;
+      ctx.setLineDash([7, 7]);
+      ctx.beginPath();
+      ctx.moveTo(player.x - camera.x + 60, player.y - 135);
+      ctx.lineTo(hx, hy);
+      ctx.stroke();
+      ctx.setLineDash([]);
+
+      ctx.translate(hx, hy);
+      ctx.rotate(-0.35);
+      ctx.fillStyle = '#FFFFFF';
+      ctx.strokeStyle = '#4E342E';
+      ctx.lineWidth = 3;
+      drawRoundRect(-10, -4, 24, 24, 9);
+      ctx.fill();
+      ctx.stroke();
+      drawRoundRect(-6, -22, 10, 22, 5);
+      ctx.fill();
+      ctx.stroke();
+      ctx.restore();
+    }
+  }
+
+  // =========================================================================
+  // Main Loop
+  // =========================================================================
+  let lastTime = performance.now();
+
+  function frame(now) {
+    const dt = Math.min(0.033, Math.max(0.001, (now - lastTime) / 1000));
+    lastTime = now;
+
+    updatePhysics(dt);
+
+    ctx.save();
+    const scaleX = canvas.width / VIEW_W;
+    const scaleY = canvas.height / VIEW_H;
+    ctx.scale(scaleX, scaleY);
+
+    drawSkyAndBackdrop();
+    drawBirds();
+    drawBuildings();
+    drawStreetObjects('back');
+    drawGoalStallAndStacks();
+    drawPedestrians();
+    drawPlayerAndLeek();
+    drawStreetObjects('front');
+    drawAmbientLightingOverlay();
+    drawEffects();
+    drawHUD();
+
+    ctx.restore();
+    requestAnimationFrame(frame);
+  }
+
+  requestAnimationFrame(frame);
+})();
+</script>
+</body>
+</html>
