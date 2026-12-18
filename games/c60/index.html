@@ -1,0 +1,3217 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no, viewport-fit=cover">
+<title>ぶん回し寿司、飛ばないぎりぎり</title>
+<style>
+  * {
+    box-sizing: border-box;
+    margin: 0;
+    padding: 0;
+    user-select: none;
+    -webkit-user-select: none;
+    -webkit-touch-callout: none;
+    -webkit-tap-highlight-color: transparent;
+  }
+  html, body {
+    width: 100%;
+    height: 100%;
+    overflow: hidden;
+    background: #2b1a10;
+    touch-action: none;
+  }
+  #wrap {
+    width: 100vw;
+    height: 100vh;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    background: radial-gradient(circle at 50% 50%, #3e2617 0%, #22130a 100%);
+  }
+  canvas {
+    display: block;
+    touch-action: none;
+    box-shadow: 0 12px 40px rgba(0, 0, 0, 0.45);
+    border-radius: 12px;
+  }
+</style>
+</head>
+<body>
+<div id="wrap">
+  <canvas id="gameCanvas"></canvas>
+</div>
+<script>
+(() => {
+  'use strict';
+
+  // --- Deterministic PRNG (mulberry32) ---
+  function mulberry32(seed) {
+    let a = seed >>> 0;
+    return function() {
+      a |= 0;
+      a = (a + 0x6D2B79F5) | 0;
+      let t = Math.imul(a ^ (a >>> 15), 1 | a);
+      t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+      return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+    };
+  }
+  const rng = mulberry32(20261219);
+  const randRange = (min, max) => min + (max - min) * rng();
+  const randInt = (min, max) => Math.floor(randRange(min, max + 1));
+
+  // --- Virtual Resolution (iPad Pro Landscape 1180x820) ---
+  const VW = 1180;
+  const VH = 820;
+  const canvas = document.getElementById('gameCanvas');
+  const ctx = canvas.getContext('2d');
+
+  let viewScale = 1;
+  let dpr = 1;
+
+  function resize() {
+    dpr = Math.min(2, window.devicePixelRatio || 1);
+    const winW = window.innerWidth;
+    const winH = window.innerHeight;
+    viewScale = Math.min(winW / VW, winH / VH);
+    const cssW = Math.floor(VW * viewScale);
+    const cssH = Math.floor(VH * viewScale);
+    canvas.style.width = cssW + 'px';
+    canvas.style.height = cssH + 'px';
+    canvas.width = Math.floor(VW * dpr);
+    canvas.height = Math.floor(VH * dpr);
+  }
+  window.addEventListener('resize', resize);
+  resize();
+
+  // --- Gentle Procedural WebAudio ---
+  const Sound = (() => {
+    let actx = null;
+    let master = null;
+    let muted = false;
+
+    function ensure() {
+      if (!actx) {
+        const AC = window.AudioContext || window.webkitAudioContext;
+        if (!AC) return null;
+        actx = new AC();
+        master = actx.createGain();
+        master.gain.value = 0.22;
+        master.connect(actx.destination);
+      }
+      if (actx.state === 'suspended') {
+        actx.resume().catch(() => {});
+      }
+      return actx;
+    }
+
+    function toggleMute() {
+      muted = !muted;
+      if (master && actx) {
+        master.gain.setTargetAtTime(muted ? 0 : 0.22, actx.currentTime, 0.03);
+      }
+      if (!muted) playPop(660, 0.08);
+    }
+
+    function isMuted() {
+      return muted;
+    }
+
+    function playTone(freq, dur, type = 'sine', vol = 0.35, delay = 0, slideTo = null) {
+      if (muted) return;
+      const ac = ensure();
+      if (!ac) return;
+      const t0 = ac.currentTime + delay;
+      const osc = ac.createOscillator();
+      const g = ac.createGain();
+      osc.type = type;
+      osc.frequency.setValueAtTime(freq, t0);
+      if (slideTo !== null) {
+        osc.frequency.exponentialRampToValueAtTime(Math.max(40, slideTo), t0 + dur);
+      }
+      g.gain.setValueAtTime(0.0001, t0);
+      g.gain.linearRampToValueAtTime(vol, t0 + Math.min(0.015, dur * 0.25));
+      g.gain.exponentialRampToValueAtTime(0.0001, t0 + dur);
+      osc.connect(g);
+      g.connect(master);
+      osc.start(t0);
+      osc.stop(t0 + dur + 0.02);
+    }
+
+    function playBeltTick(speedNorm) {
+      const baseFreq = 230 + speedNorm * 310;
+      const vol = 0.065 + speedNorm * 0.07;
+      playTone(baseFreq, 0.045, 'triangle', vol, 0, baseFreq * 0.86);
+    }
+
+    function playSweetShimmer() {
+      const notes = [587.33, 659.25, 783.99, 1046.5];
+      const f = notes[randInt(0, notes.length - 1)];
+      playTone(f, 0.16, 'sine', 0.11, 0, f * 1.02);
+    }
+
+    function playPlacePlate() {
+      playTone(430, 0.06, 'triangle', 0.12, 0, 530);
+    }
+
+    function playEat(isSweet) {
+      if (isSweet) {
+        playTone(523.25, 0.11, 'sine', 0.26, 0);
+        playTone(659.25, 0.12, 'sine', 0.26, 0.055);
+        playTone(783.99, 0.16, 'triangle', 0.28, 0.11);
+        playTone(1046.5, 0.22, 'sine', 0.24, 0.165);
+      } else {
+        playTone(440, 0.11, 'sine', 0.22, 0);
+        playTone(587.33, 0.15, 'triangle', 0.24, 0.065);
+        playTone(659.25, 0.18, 'sine', 0.20, 0.13);
+      }
+    }
+
+    function playWobbleClatter() {
+      playTone(720, 0.05, 'triangle', 0.17, 0, 600);
+      playTone(840, 0.05, 'sine', 0.15, 0.045, 690);
+      playTone(780, 0.045, 'triangle', 0.13, 0.09, 640);
+    }
+
+    function playFlyLaunch() {
+      playTone(330, 0.34, 'sine', 0.24, 0, 890);
+      playTone(480, 0.14, 'triangle', 0.16, 0.05, 730);
+    }
+
+    function playFlyLandHat() {
+      playTone(520, 0.09, 'triangle', 0.22, 0, 350);
+      playTone(700, 0.15, 'sine', 0.21, 0.07, 790);
+    }
+
+    function playFlyLandLantern() {
+      playTone(460, 0.11, 'sine', 0.22, 0, 620);
+      playTone(640, 0.16, 'triangle', 0.19, 0.07, 560);
+    }
+
+    function playFlyLandCeiling() {
+      playTone(590, 0.08, 'triangle', 0.19, 0, 470);
+      playTone(880, 0.15, 'sine', 0.17, 0.06);
+    }
+
+    function playMilestone() {
+      const chord = [523.25, 659.25, 783.99, 1046.5, 1318.5];
+      chord.forEach((f, i) => {
+        playTone(f, 0.28, 'triangle', 0.22, i * 0.065);
+      });
+    }
+
+    function playPhaseRush() {
+      playTone(392.0, 0.12, 'triangle', 0.20, 0);
+      playTone(523.25, 0.18, 'triangle', 0.22, 0.09);
+    }
+
+    function playShiftTransition() {
+      const bell = [523.25, 659.25, 783.99, 1046.5, 1174.66];
+      bell.forEach((f, i) => {
+        playTone(f, 0.44, 'sine', 0.23, i * 0.105);
+      });
+    }
+
+    function playNewGuestArrive() {
+      playTone(587.33, 0.14, 'triangle', 0.22, 0);
+      playTone(783.99, 0.18, 'sine', 0.24, 0.09);
+      playTone(1046.5, 0.22, 'triangle', 0.22, 0.18);
+    }
+
+    function playPop(freq = 540, dur = 0.08) {
+      playTone(freq, dur, 'sine', 0.2, 0, freq * 1.25);
+    }
+
+    return {
+      ensure,
+      toggleMute,
+      isMuted,
+      playBeltTick,
+      playSweetShimmer,
+      playPlacePlate,
+      playEat,
+      playWobbleClatter,
+      playFlyLaunch,
+      playFlyLandHat,
+      playFlyLandLantern,
+      playFlyLandCeiling,
+      playMilestone,
+      playPhaseRush,
+      playShiftTransition,
+      playNewGuestArrive
+    };
+  })();
+
+  // --- Layout & Expanded Scene Geometry ---
+  // Right panel slimmed to just 88px (7.4% of screen width instead of 19%), opening up 1092px for the sushi shop!
+  const PANEL_X = 1092;
+  const BELT = {
+    cx: 492,
+    cy: 518,
+    rx: 288,
+    ry: 162,
+    trackW: 54,
+    outerRx: 330,
+    outerRy: 202,
+    innerRx: 242,
+    innerRy: 120,
+    seatRx: 396,
+    seatRy: 248
+  };
+
+  // Horizontal Giant Bright Speed Meter across the upper-center shop scene!
+  const H_METER = {
+    x: 244,
+    y: 124,
+    w: 500,
+    h: 44
+  };
+
+  const SHIFT_DURATION = 30.0;
+  const SWEET_MIN = 0.50;
+  const DANGER_MIN = 0.80;
+  const BASE_OMEGA = 0.44;
+  const MAX_OMEGA = 3.55;
+
+  // 8 Super-Distinct Sushi Varieties (big silhouettes, distinct shapes & high-contrast colors, zero grotesque elements)
+  const SUSHI_TYPES = [
+    { id: 0, rim: '#e53935', inner: '#fff7f5' }, // 0: Maguro (Bright Ruby Red Tuna Slab)
+    { id: 1, rim: '#fb8c00', inner: '#fff9f0' }, // 1: Salmon (Vibrant Orange with Bold White Diagonal Stripes)
+    { id: 2, rim: '#f06292', inner: '#fff5f9' }, // 2: Ebi (Curved Pink Shrimp with Big Flared Red Tail Fan)
+    { id: 3, rim: '#fdd835', inner: '#fffef2' }, // 3: Tamago (Thick Rectangular Yellow Egg Block + Wide Dark Nori Band)
+    { id: 4, rim: '#43a047', inner: '#f3fff5' }, // 4: Ikura Gunkan (Tall Dark-Green Seaweed Cup Overflowing with Big Sparkling Orange Jewels)
+    { id: 5, rim: '#26a69a', inner: '#f0fffd' }, // 5: Kappa Maki (Trio of Round Upright Rolls showing White Rice & Bright Green Star Cucumber)
+    { id: 6, rim: '#42a5f5', inner: '#f4faff' }, // 6: Corn Mayo Gunkan / Ika Shiso -> Snow-White Scallop/Squid Pillows with Big Emerald Leaf & Yuzu Lemon Slice
+    { id: 7, rim: '#ab47bc', inner: '#fcf5ff' }  // 7: Purin Tart (Tall Golden Custard Cone + Chocolate Caramel Cap + Whipped Cream + Big Red Cherry!)
+  ];
+
+  // 12 Seats around the elliptical counter (8 active at start, +1 guaranteed every new shift + tower milestones up to 12!)
+  const CUSTOMER_PALETTES = [
+    { hair: '#4a2e1b', outfit: '#ff7b9c', skin: '#ffe0c8', hat: 'tiara', hatCol: '#ffd54f' },
+    { hair: '#2f2933', outfit: '#4fc3f7', skin: '#ffd9be', hat: 'cap', hatCol: '#ff7043' },
+    { hair: '#8c6239', outfit: '#9ccc65', skin: '#ffe3cc', hat: 'cat', hatCol: '#fff3e0' },
+    { hair: '#e0e0e0', outfit: '#8d6e63', skin: '#f7d3b8', hat: 'beret', hatCol: '#5c6bc0' },
+    { hair: '#5d3a1a', outfit: '#ffb74d', skin: '#ffe0c4', hat: 'straw', hatCol: '#ffe082' },
+    { hair: '#3b252c', outfit: '#ba68c8', skin: '#ffe4cf', hat: 'ribbon', hatCol: '#ff5252' },
+    { hair: '#6d4c41', outfit: '#4dd0e1', skin: '#ffdcc2', hat: 'bowler', hatCol: '#37474f' },
+    { hair: '#4e342e', outfit: '#aed581', skin: '#ffe2ca', hat: 'bear', hatCol: '#a1887f' },
+    { hair: '#2c221e', outfit: '#ff8a65', skin: '#ffd8bc', hat: 'flower', hatCol: '#f48fb1' },
+    { hair: '#c5a059', outfit: '#7986cb', skin: '#ffe6d4', hat: 'crown', hatCol: '#ffca28' },
+    { hair: '#5c3c24', outfit: '#4db6ac', skin: '#ffdfc6', hat: 'bandana', hatCol: '#ef5350' },
+    { hair: '#3e2723', outfit: '#ffd54f', skin: '#ffe1c9', hat: 'starhat', hatCol: '#7e57c2' }
+  ];
+
+  // Initial 8 permanent seats evenly spaced around the counter; 4 extra seats unlock visibly across shifts & tower milestones!
+  const INITIAL_PERMANENT_INDICES = new Set([0, 1, 3, 4, 6, 7, 9, 10]);
+  const UNLOCK_SEAT_ORDER = [11, 2, 8, 5];
+  // Reachable in normal play! (e.g., 5, 11, 18, 26 eaten plates OR automatic +1 guest at each 30s shift transition!)
+  const TOWER_MILESTONES = [5, 11, 18, 26];
+
+  // --- World State ---
+  let worldTime = 0;
+  let idleSeconds = 0;
+  let hasEverTouched = false;
+
+  // Shift & Phase State: 0 = Day (昼), 1 = Sunset (夕方), 2 = Night (夜の提灯)
+  let shiftNumber = 0;
+  let shiftTimer = 0;
+  let currentMood = 0; // 0: Day, 1: Sunset, 2: Night
+  let prevMood = 0;
+  let moodBlend = 1.0;
+  let shiftBannerAnim = 0; // Celebratory sky/lantern wave & new guest spotlight when shift changes!
+  let shiftHistoryBadges = [];
+  let currentShiftServed = 0;
+
+  // Belt Speed State
+  let speedNorm = 0; // 0..1
+  let beltPhase = 0;
+  let tickAccum = 0;
+  let shimmerCooldown = 0;
+  let tableShake = 0;
+
+  // Touch & Circular Drag State
+  let activePointers = new Map();
+  let swirlBoost = 0;
+  let fingerTrails = [];
+  const MUTE_BTN = { x: 1136, y: 34, r: 22 };
+
+  // Collections & Accumulations
+  // (1) Eaten Plates Pagoda Tower (Positioned inside the right slim alcove / shop corner)
+  let eatenPlatesTotal = 0;
+  let towerPlates = [];
+  let flyingToTower = [];
+  let unlockedCount = 0; // 0..4 extra permanent seats
+  let festivalTier = 0;
+
+  // (2) In-Scene Flying Plate Collection! (Ceiling Rafter Display Slots + Hanging Chochin Lantern Tops + Customer Hats)
+  // Every flown plate stays visibly in the restaurant scene, and every slot on the ceiling beam shows the countable collection!
+  const CEILING_SLOTS_COUNT = 22;
+  const CEILING_SHELF = { x0: 44, x1: 1036, yRow0: 23, yRow1: 44 };
+  let ceilingPlates = []; // Plates perched on the ceiling rafters inside the shop
+  let totalFlownCount = 0; // Total flown plates sitting in the scene (ceiling + lanterns + hats)
+  let midAirFlyers = [];
+  let chainLinks = []; // Visual lightning/wobble arcs connecting a launched plate to nearby rattling plates!
+
+  // Belt Plates & Shockwave Ripples
+  let beltPlates = [];
+  let beltRipples = [];
+
+  // Chef State
+  const chef = {
+    placeAnim: 0,
+    placeTargetAngle: -Math.PI * 0.5,
+    blinkTimer: 2.1,
+    blinkDur: 0,
+    spawnCooldown: 0.2,
+    rushBounce: 0
+  };
+
+  // Decorative Props inside the Shop (26+ distinct animated items >= 15 required)
+  // 8 Large Chochin Lanterns across the shop ceiling (can also balance flown sushi plates on their flat tops!)
+  const lanterns = [];
+  for (let i = 0; i < 8; i++) {
+    lanterns.push({
+      x: 84 + i * 134,
+      y: 62 + (i % 2) * 6,
+      phase: rng() * Math.PI * 2,
+      jiggle: 0,
+      hueType: i % 2,
+      plateStack: [] // Flown sushi plates perched right on top of this lantern!
+    });
+  }
+
+  // 4 Swaying Temari Balls
+  const temariBalls = [];
+  for (let i = 0; i < 4; i++) {
+    temariBalls.push({
+      x: 151 + i * 268,
+      y: 54,
+      phase: rng() * Math.PI * 2,
+      col: ['#ff80ab', '#80d8ff', '#ffd180', '#b9f6ca'][i]
+    });
+  }
+
+  // Steam Particles (from iron tea kettle + 3 green tea cups inside counter)
+  const teaCups = [
+    { x: BELT.cx - 135, y: BELT.cy - 20 },
+    { x: BELT.cx + 138, y: BELT.cy - 16 },
+    { x: BELT.cx + 102, y: BELT.cy + 54 }
+  ];
+  const kettlePos = { x: BELT.cx - 96, y: BELT.cy + 46 };
+  let steamParticles = [];
+  let steamTimer = 0;
+
+  // Confetti & Sparkles
+  let particles = [];
+
+  // Sky Elements (Clouds, Sunset Birds, Night Stars & Glowing Fireflies)
+  const clouds = [
+    { x: 0.15, y: 0.28, s: 1.05, v: 0.020 },
+    { x: 0.55, y: 0.48, s: 0.85, v: 0.014 },
+    { x: 0.82, y: 0.25, s: 1.15, v: 0.018 }
+  ];
+  const nightStars = [];
+  for (let i = 0; i < 36; i++) {
+    nightStars.push({ rx: rng(), ry: rng() * 0.78, r: 1.2 + rng() * 1.9, tw: rng() * 6.28 });
+  }
+
+  // --- Customers Initialization (Larger, super expressive, with big clear craving bubbles!) ---
+  const seats = [];
+  for (let k = 0; k < 12; k++) {
+    const theta = -Math.PI / 2 + Math.PI / 12 + k * (Math.PI / 6);
+    const sx = BELT.cx + Math.cos(theta) * BELT.seatRx;
+    const sy = BELT.cy + Math.sin(theta) * BELT.seatRy;
+    const isPermanent = INITIAL_PERMANENT_INDICES.has(k);
+    seats.push({
+      index: k,
+      theta,
+      x: sx,
+      y: sy,
+      permanent: isPermanent,
+      rushActive: false,
+      enterProgress: isPermanent ? 1 : 0,
+      newArrivalGlow: 0, // Spotlight ring when this guest newly joins!
+      palette: CUSTOMER_PALETTES[k],
+      state: 'waiting', // 'waiting' | 'chewing'
+      wantedType: k % SUSHI_TYPES.length,
+      chewTimer: 0,
+      giggleTimer: 0,
+      blinkTimer: 1.0 + rng() * 3.5,
+      blinkOpen: true,
+      swayPhase: rng() * Math.PI * 2,
+      localEaten: 0,
+      hatStack: [], // Funny sushi plates balanced on customer's hat!
+      bubblePop: 1,
+      excited: 0
+    });
+  }
+
+  // --- Helper Math ---
+  function normAngle(a) {
+    while (a <= -Math.PI) a += Math.PI * 2;
+    while (a > Math.PI) a -= Math.PI * 2;
+    return a;
+  }
+
+  function angleDiff(a, b) {
+    return normAngle(a - b);
+  }
+
+  function lerp(a, b, t) {
+    return a + (b - a) * t;
+  }
+
+  function clamp(v, lo, hi) {
+    return v < lo ? lo : v > hi ? hi : v;
+  }
+
+  function lerpColor(hex1, hex2, t) {
+    const c1 = parseInt(hex1.slice(1), 16);
+    const c2 = parseInt(hex2.slice(1), 16);
+    const r = Math.round(lerp((c1 >> 16) & 255, (c2 >> 16) & 255, t));
+    const g = Math.round(lerp((c1 >> 8) & 255, (c2 >> 8) & 255, t));
+    const b = Math.round(lerp(c1 & 255, c2 & 255, t));
+    return `rgb(${r},${g},${b})`;
+  }
+
+  function beltPos(theta, radialOffset = 0) {
+    return {
+      x: BELT.cx + Math.cos(theta) * (BELT.rx + radialOffset),
+      y: BELT.cy + Math.sin(theta) * (BELT.ry + radialOffset)
+    };
+  }
+
+  // --- Unlock Next Permanent Guest (Triggered both by Tower Milestones AND Every 30s Shift Advance!) ---
+  function unlockNextPermanentGuest() {
+    if (unlockedCount >= UNLOCK_SEAT_ORDER.length) return false;
+    const seatIdx = UNLOCK_SEAT_ORDER[unlockedCount];
+    unlockedCount++;
+    const newSeat = seats[seatIdx];
+    newSeat.permanent = true;
+    newSeat.rushActive = false;
+    // Always play a joyous walk-in from the Noren curtain so the child clearly sees the customer count grow!
+    newSeat.enterProgress = 0.02;
+    newSeat.newArrivalGlow = 1.0;
+    newSeat.state = 'waiting';
+    newSeat.wantedType = randInt(0, SUSHI_TYPES.length - 1);
+    Sound.playNewGuestArrive();
+    spawnSparkles(492, 185, 22, ['#ffd740', '#ff80ab', '#80d8ff', '#ffffff'], 1.3);
+    spawnSparkles(newSeat.x, newSeat.y, 16, ['#ffd740', '#b9f6ca', '#ffffff'], 1.1);
+    return true;
+  }
+
+  // --- Sushi Spawning & Balancing (Always >= 13 plates on belt) ---
+  function pickNextSushiType() {
+    const activeCustomers = seats.filter(s => (s.permanent || s.rushActive) && s.enterProgress > 0.6);
+    const neededCounts = new Array(SUSHI_TYPES.length).fill(0);
+    activeCustomers.forEach(s => {
+      if (s.state === 'waiting') neededCounts[s.wantedType] += 2;
+    });
+    const onBeltCounts = new Array(SUSHI_TYPES.length).fill(0);
+    beltPlates.forEach(p => {
+      onBeltCounts[p.type]++;
+    });
+
+    if (rng() < 0.70) {
+      let candidates = [];
+      for (let t = 0; t < SUSHI_TYPES.length; t++) {
+        if (neededCounts[t] > 0 && onBeltCounts[t] < 3) {
+          candidates.push(t);
+        }
+      }
+      if (candidates.length > 0) {
+        return candidates[randInt(0, candidates.length - 1)];
+      }
+    }
+    let minCount = 999;
+    for (let t = 0; t < SUSHI_TYPES.length; t++) {
+      if (onBeltCounts[t] < minCount) minCount = onBeltCounts[t];
+    }
+    const lowTypes = [];
+    for (let t = 0; t < SUSHI_TYPES.length; t++) {
+      if (onBeltCounts[t] <= minCount + 1) lowTypes.push(t);
+    }
+    return lowTypes[randInt(0, lowTypes.length - 1)];
+  }
+
+  function findLargestBeltGapAngle() {
+    if (beltPlates.length === 0) return -Math.PI / 2;
+    const sorted = beltPlates.map(p => normAngle(p.theta)).sort((a, b) => a - b);
+    let bestMid = sorted[0];
+    let maxGap = -1;
+    for (let i = 0; i < sorted.length; i++) {
+      const a1 = sorted[i];
+      const a2 = i === sorted.length - 1 ? sorted[0] + Math.PI * 2 : sorted[i + 1];
+      const gap = a2 - a1;
+      if (gap > maxGap) {
+        maxGap = gap;
+        bestMid = normAngle(a1 + gap * 0.5);
+      }
+    }
+    return bestMid;
+  }
+
+  function spawnBeltPlate(animateFromChef = true) {
+    const theta = findLargestBeltGapAngle();
+    const type = pickNextSushiType();
+    beltPlates.push({
+      theta,
+      type,
+      instability: 0,
+      wobblePhase: rng() * Math.PI * 2,
+      spawnT: animateFromChef ? 0 : 1,
+      chainGlow: 0,
+      hopY: 0
+    });
+    if (animateFromChef) {
+      chef.placeAnim = 1.0;
+      chef.placeTargetAngle = theta;
+    }
+  }
+
+  // Populate initial 14 plates cleanly spaced around the elliptical belt
+  for (let i = 0; i < 14; i++) {
+    beltPlates.push({
+      theta: normAngle(-Math.PI + (i * Math.PI * 2) / 14),
+      type: i % SUSHI_TYPES.length,
+      instability: 0,
+      wobblePhase: rng() * Math.PI * 2,
+      spawnT: 1,
+      chainGlow: 0,
+      hopY: 0
+    });
+  }
+
+  // --- Particle & Effect Helpers ---
+  function spawnSparkles(x, y, count, colorList, speedScale = 1) {
+    for (let i = 0; i < count; i++) {
+      const ang = rng() * Math.PI * 2;
+      const spd = (45 + rng() * 115) * speedScale;
+      particles.push({
+        x,
+        y,
+        vx: Math.cos(ang) * spd,
+        vy: Math.sin(ang) * spd - 35,
+        life: 0,
+        maxLife: 0.48 + rng() * 0.45,
+        size: 4 + rng() * 5.5,
+        col: colorList[randInt(0, colorList.length - 1)],
+        shape: rng() < 0.6 ? 'star' : 'circle'
+      });
+    }
+  }
+
+  function spawnHeart(x, y) {
+    particles.push({
+      x,
+      y,
+      vx: (rng() - 0.5) * 24,
+      vy: -52 - rng() * 25,
+      life: 0,
+      maxLife: 0.9,
+      size: 11 + rng() * 4,
+      col: '#ff5c8d',
+      shape: 'heart'
+    });
+  }
+
+  // --- Launch a Plate (Fly-Off -> Stays on Hat, Lantern, or Ceiling Beam + Visible Chain Reaction!) ---
+  let flyCycle = 0;
+
+  function launchBeltPlate(plateIndex) {
+    const p = beltPlates[plateIndex];
+    if (!p) return;
+    const start = beltPos(p.theta);
+    const launchTheta = p.theta;
+    const plateType = p.type;
+
+    beltPlates.splice(plateIndex, 1);
+    Sound.playFlyLaunch();
+    tableShake = Math.min(9, tableShake + 5.0);
+
+    // 1. Explicit Visual Chain Reaction Shockwave + Connecting Wobble Arcs to Neighboring Plates!
+    beltRipples.push({
+      centerTheta: launchTheta,
+      spread: 0.06,
+      maxSpread: 0.85,
+      life: 0,
+      maxLife: 0.55
+    });
+
+    let rattledAny = false;
+    beltPlates.forEach(other => {
+      const d = Math.abs(angleDiff(other.theta, launchTheta));
+      if (d < 0.82) {
+        const factor = 1 - d / 0.82;
+        // Strong visible chain boost: neighbors jump, tilt wildly, glow orange-gold, and become much easier to fly next!
+        other.instability = clamp(other.instability + 0.46 + 0.30 * factor, 0, 1.08);
+        other.chainGlow = 1.0;
+        other.hopY = 14 + 10 * factor;
+        rattledAny = true;
+
+        const nPos = beltPos(other.theta);
+        chainLinks.push({
+          x0: start.x,
+          y0: start.y,
+          x1: nPos.x,
+          y1: nPos.y,
+          life: 0,
+          maxLife: 0.42
+        });
+      }
+    });
+    if (rattledAny) {
+      Sound.playWobbleClatter();
+    }
+
+    // 2. Funny Non-Destructive In-Scene Destination (NEVER falls on floor or disappears!):
+    // Rotates playfully across: (A) Customer's Hat -> (B) Chochin Lantern Top -> (C) Ceiling Rafter Collection Shelf!
+    const activeGuests = seats.filter(s => (s.permanent || s.rushActive) && s.enterProgress > 0.75);
+    const hatCandidates = activeGuests.filter(s => s.hatStack.length < 4);
+    const lanternCandidates = lanterns.filter(l => l.plateStack.length < 3);
+
+    let destType = 'ceiling';
+    let targetSeat = null;
+    let targetLantern = null;
+    let tx = BELT.cx;
+    let ty = 28;
+
+    const mode = flyCycle % 3;
+    flyCycle++;
+
+    if (mode === 0 && hatCandidates.length > 0) {
+      hatCandidates.sort((a, b) => {
+        const da = Math.abs(angleDiff(a.theta, launchTheta + 0.32));
+        const db = Math.abs(angleDiff(b.theta, launchTheta + 0.32));
+        return da - db;
+      });
+      targetSeat = hatCandidates[0];
+      destType = 'hat';
+      tx = targetSeat.x;
+      ty = targetSeat.y - 54 - targetSeat.hatStack.length * 13;
+    } else if (mode === 1 && lanternCandidates.length > 0) {
+      lanternCandidates.sort((a, b) => Math.abs(a.x - start.x) - Math.abs(b.x - start.x));
+      targetLantern = lanternCandidates[0];
+      destType = 'lantern';
+      tx = targetLantern.x;
+      ty = targetLantern.y - 4 - targetLantern.plateStack.length * 11;
+    } else {
+      destType = 'ceiling';
+      const slotIdx = ceilingPlates.length % (CEILING_SLOTS_COUNT * 2);
+      const row = Math.floor(slotIdx / CEILING_SLOTS_COUNT);
+      const col = slotIdx % CEILING_SLOTS_COUNT;
+      const stepX = (CEILING_SHELF.x1 - CEILING_SHELF.x0) / (CEILING_SLOTS_COUNT - 1);
+      tx = CEILING_SHELF.x0 + col * stepX;
+      ty = row === 0 ? CEILING_SHELF.yRow0 : CEILING_SHELF.yRow1;
+    }
+
+    // Jiggle nearby lanterns as plate whooshes upward
+    lanterns.forEach(lan => {
+      if (Math.abs(lan.x - lerp(start.x, tx, 0.6)) < 110) {
+        lan.jiggle = 1.0;
+      }
+    });
+
+    midAirFlyers.push({
+      type: plateType,
+      x0: start.x,
+      y0: start.y,
+      tx,
+      ty,
+      t: 0,
+      dur: 0.64,
+      arcH: destType === 'hat' ? 155 : 130,
+      spin: (rng() < 0.5 ? -1 : 1) * (4.5 + rng() * 3),
+      destType,
+      targetSeat,
+      targetLantern
+    });
+
+    spawnSparkles(start.x, start.y, 10, ['#ffd54f', '#ff8a65', '#ffffff'], 1.0);
+  }
+
+  // --- Customer Eats Plate -> Flies to Pagoda Tower -> Unlocks Guests ---
+  function customerEatPlate(seat, plateIndex, isSweet) {
+    const p = beltPlates[plateIndex];
+    const start = beltPos(p.theta);
+    const sushiType = p.type;
+    beltPlates.splice(plateIndex, 1);
+
+    seat.state = 'chewing';
+    seat.chewTimer = isSweet ? 1.0 : 1.48;
+    seat.localEaten++;
+    seat.excited = 1.0;
+    currentShiftServed++;
+
+    Sound.playEat(isSweet);
+    spawnHeart(seat.x, seat.y - 44);
+    if (isSweet) {
+      spawnSparkles(start.x, start.y, 11, ['#ffe066', '#fff59d', '#ffab91'], 1.05);
+    } else {
+      spawnSparkles(start.x, start.y, 6, ['#fff59d', '#a5d6a7'], 0.75);
+    }
+
+    // Send empty rimmed plate flying to the Pagoda Tower on the slim right alcove!
+    const towerX = 1136;
+    const visualIndex = Math.min(44, towerPlates.length);
+    const towerY = 768 - visualIndex * 11.4;
+
+    flyingToTower.push({
+      rim: SUSHI_TYPES[sushiType].rim,
+      inner: SUSHI_TYPES[sushiType].inner,
+      x0: seat.x,
+      y0: seat.y - 12,
+      tx: towerX,
+      ty: towerY,
+      t: 0,
+      dur: 0.52
+    });
+  }
+
+  function onPlateArrivedAtTower(rim, inner) {
+    eatenPlatesTotal++;
+    towerPlates.push({ rim, inner, bounce: 1.0 });
+    if (towerPlates.length > 46) {
+      towerPlates.splice(0, 12);
+      festivalTier++;
+      spawnSparkles(1136, 755, 14, ['#ffd54f', '#ff80ab', '#80d8ff'], 1.1);
+    }
+
+    // Check Tower Height Milestones to add Permanent Guests even mid-shift!
+    if (unlockedCount < TOWER_MILESTONES.length && eatenPlatesTotal >= TOWER_MILESTONES[unlockedCount]) {
+      const flagY = getMilestoneFlagY(unlockedCount);
+      if (unlockNextPermanentGuest()) {
+        Sound.playMilestone();
+        spawnSparkles(1108, flagY, 18, ['#ffd740', '#ffab40', '#ffffff', '#ff80ab'], 1.3);
+      }
+    }
+  }
+
+  function getMilestoneFlagY(idx) {
+    const heights = [695, 595, 480, 355];
+    return heights[clamp(idx, 0, 3)];
+  }
+
+  // --- Touch & Pointer Input ---
+  function clientToVirtual(clientX, clientY) {
+    const rect = canvas.getBoundingClientRect();
+    return {
+      x: ((clientX - rect.left) / rect.width) * VW,
+      y: ((clientY - rect.top) / rect.height) * VH
+    };
+  }
+
+  function onPointerDown(id, clientX, clientY) {
+    Sound.ensure();
+    const pt = clientToVirtual(clientX, clientY);
+
+    // Check top-right speaker mute icon
+    const dxm = pt.x - MUTE_BTN.x;
+    const dym = pt.y - MUTE_BTN.y;
+    if (dxm * dxm + dym * dym <= (MUTE_BTN.r + 10) * (MUTE_BTN.r + 10)) {
+      Sound.toggleMute();
+      return;
+    }
+
+    hasEverTouched = true;
+    idleSeconds = 0;
+    const ang = Math.atan2(pt.y - BELT.cy, pt.x - BELT.cx);
+    activePointers.set(id, { x: pt.x, y: pt.y, prevAng: ang });
+    fingerTrails.push({ x: pt.x, y: pt.y, life: 0, maxLife: 0.45, r: 17 });
+  }
+
+  function onPointerMove(id, clientX, clientY) {
+    if (!activePointers.has(id)) return;
+    idleSeconds = 0;
+    const pt = clientToVirtual(clientX, clientY);
+    const rec = activePointers.get(id);
+    const ang = Math.atan2(pt.y - BELT.cy, pt.x - BELT.cx);
+    const dAng = Math.abs(angleDiff(ang, rec.prevAng));
+
+    if (dAng > 0.004 && dAng < 0.9) {
+      swirlBoost = Math.min(1.0, swirlBoost + dAng * 1.4);
+    }
+
+    const moveDist = Math.hypot(pt.x - rec.x, pt.y - rec.y);
+    if (moveDist > 8) {
+      fingerTrails.push({ x: pt.x, y: pt.y, life: 0, maxLife: 0.4, r: 12 });
+      rec.x = pt.x;
+      rec.y = pt.y;
+    }
+    rec.prevAng = ang;
+  }
+
+  function onPointerUp(id) {
+    activePointers.delete(id);
+  }
+
+  canvas.addEventListener('pointerdown', e => {
+    e.preventDefault();
+    onPointerDown(e.pointerId, e.clientX, e.clientY);
+  }, { passive: false });
+
+  window.addEventListener('pointermove', e => {
+    if (activePointers.has(e.pointerId)) {
+      e.preventDefault();
+      onPointerMove(e.pointerId, e.clientX, e.clientY);
+    }
+  }, { passive: false });
+
+  window.addEventListener('pointerup', e => {
+    onPointerUp(e.pointerId);
+  });
+  window.addEventListener('pointercancel', e => {
+    onPointerUp(e.pointerId);
+  });
+  window.addEventListener('contextmenu', e => e.preventDefault());
+
+  // --- Main Simulation Update ---
+  function getIntraShiftPhase() {
+    if (shiftTimer < 10.0) return 0; // (a) Opening Calm
+    if (shiftTimer < 20.0) return 1; // (b) Mid-shift Chef Rush
+    return 2;                        // (c) Late-shift Crowd Climax
+  }
+
+  let launchCooldown = 0;
+
+  function update(dt) {
+    worldTime += dt;
+    const isHolding = activePointers.size > 0;
+    if (!isHolding) {
+      idleSeconds += dt;
+    } else {
+      idleSeconds = 0;
+    }
+
+    // Crisp, unmistakable sky & lantern transition when advancing Day -> Sunset -> Night!
+    if (moodBlend < 1.0) {
+      moodBlend = Math.min(1.0, moodBlend + dt * 0.85);
+    }
+    if (shiftBannerAnim > 0) {
+      shiftBannerAnim = Math.max(0, shiftBannerAnim - dt * 0.55);
+    }
+
+    // --- Shift Timer & 30s Phases (a -> b -> c -> d Next Shift: Day -> Sunset -> Night) ---
+    const prevPhase = getIntraShiftPhase();
+    shiftTimer += dt;
+    const curPhase = getIntraShiftPhase();
+
+    if (prevPhase !== curPhase) {
+      if (curPhase === 1) {
+        // Phase (b): Chef puts on rush headband & places plates much faster!
+        chef.rushBounce = 1.0;
+        Sound.playPhaseRush();
+        spawnSparkles(BELT.cx, BELT.cy - 28, 12, ['#ffd54f', '#ff8a65'], 0.95);
+      } else if (curPhase === 2) {
+        // Phase (c): Late rush! Remaining empty seats temporarily fill with excited guests!
+        Sound.playPhaseRush();
+        let added = 0;
+        for (let i = 0; i < UNLOCK_SEAT_ORDER.length; i++) {
+          const s = seats[UNLOCK_SEAT_ORDER[i]];
+          if (!s.permanent && !s.rushActive && added < 2) {
+            s.rushActive = true;
+            s.enterProgress = 0.02;
+            s.newArrivalGlow = 0.85;
+            added++;
+          }
+        }
+        spawnSparkles(492, 175, 16, ['#ff80ab', '#ffd54f', '#80d8ff'], 1.05);
+      }
+    }
+
+    // (d) End of 30s Shift -> Dramatic Sky & Lantern Shift (昼 -> 夕方 -> 夜) + Guaranteed New Permanent Customer!
+    if (shiftTimer >= SHIFT_DURATION) {
+      shiftTimer -= SHIFT_DURATION;
+      shiftHistoryBadges.push({
+        mood: currentMood,
+        served: currentShiftServed,
+        pop: 1.0
+      });
+      if (shiftHistoryBadges.length > 6) {
+        shiftHistoryBadges.shift();
+      }
+      currentShiftServed = 0;
+      shiftNumber++;
+      prevMood = currentMood;
+      currentMood = shiftNumber % 3;
+      moodBlend = 0.0;
+      shiftBannerAnim = 1.0;
+
+      // Reset temporary rush-only guests first, then permanently welcome a new customer for the new shift!
+      seats.forEach(s => {
+        if (!s.permanent && s.rushActive) {
+          s.rushActive = false;
+        }
+      });
+
+      // Guarantee that advancing to the next shift visibly brings a new customer through the Noren curtain!
+      const addedPermanent = unlockNextPermanentGuest();
+      if (!addedPermanent) {
+        // All 12 seats are full! All 12 customers cheer & wave together!
+        seats.forEach(s => {
+          s.newArrivalGlow = 0.9;
+          s.excited = 1.0;
+        });
+      }
+
+      // Lanterns swing joyfully as evening/night lights ignite!
+      lanterns.forEach(lan => {
+        lan.jiggle = 1.0;
+      });
+
+      Sound.playShiftTransition();
+      spawnSparkles(BELT.cx, 160, 30, ['#ffd54f', '#ff80ab', '#80d8ff', '#b9f6ca'], 1.45);
+      spawnSparkles(195, 136, 18, ['#ffd54f', '#ffffff'], 1.1);
+    }
+
+    // --- Belt Speed Control (Long-press OR Circular Drag) ---
+    swirlBoost = Math.max(0, swirlBoost - dt * 1.8);
+    if (isHolding) {
+      let accelRate = 0.60;
+      if (speedNorm >= SWEET_MIN && speedNorm < DANGER_MIN) {
+        accelRate = 0.34; // Responsive sweet-spot control right before Red!
+      } else if (speedNorm >= DANGER_MIN) {
+        accelRate = 0.42;
+      }
+      accelRate += swirlBoost * 0.32;
+      speedNorm = clamp(speedNorm + accelRate * dt, 0, 1.0);
+
+      if (rng() < dt * 14) {
+        activePointers.forEach(rec => {
+          fingerTrails.push({ x: rec.x + (rng() - 0.5) * 14, y: rec.y + (rng() - 0.5) * 14, life: 0, maxLife: 0.35, r: 9 });
+        });
+      }
+    } else {
+      const decelRate = speedNorm >= SWEET_MIN ? 0.50 : 0.36;
+      speedNorm = clamp(speedNorm - decelRate * dt, 0, 1.0);
+    }
+
+    const isSweetSpot = speedNorm >= SWEET_MIN && speedNorm < DANGER_MIN;
+    const isDanger = speedNorm >= DANGER_MIN;
+    const omega = BASE_OMEGA + Math.pow(speedNorm, 1.15) * (MAX_OMEGA - BASE_OMEGA);
+
+    beltPhase = (beltPhase + omega * dt) % (Math.PI * 2);
+
+    tickAccum += omega * dt;
+    if (tickAccum >= 0.52) {
+      tickAccum = 0;
+      Sound.playBeltTick(speedNorm);
+    }
+
+    shimmerCooldown = Math.max(0, shimmerCooldown - dt);
+    if (isSweetSpot && speedNorm > 0.62 && shimmerCooldown <= 0) {
+      shimmerCooldown = 0.42;
+      Sound.playSweetShimmer();
+    }
+
+    if (isDanger) {
+      tableShake = Math.max(tableShake, (speedNorm - DANGER_MIN) * 12);
+    }
+    tableShake = Math.max(0, tableShake - dt * 18);
+
+    // --- Chef Replenishment (Constantly >= 13 plates on belt; faster in Phase b & c!) ---
+    const targetPlates = curPhase === 0 ? 14 : curPhase === 1 ? 17 : 20;
+    const spawnInterval = curPhase === 0 ? 0.50 : curPhase === 1 ? 0.24 : 0.18;
+
+    chef.spawnCooldown -= dt;
+    while (beltPlates.length < 13) {
+      spawnBeltPlate(true);
+    }
+    if (beltPlates.length < targetPlates && chef.spawnCooldown <= 0) {
+      spawnBeltPlate(true);
+      chef.spawnCooldown = spawnInterval;
+      Sound.playPlacePlate();
+    }
+
+    chef.placeAnim = Math.max(0, chef.placeAnim - dt * 3.4);
+    chef.rushBounce = Math.max(0, chef.rushBounce - dt * 2.0);
+    chef.blinkTimer -= dt;
+    if (chef.blinkTimer <= 0) {
+      chef.blinkDur = 0.14;
+      chef.blinkTimer = 2.2 + rng() * 2.8;
+    }
+    if (chef.blinkDur > 0) chef.blinkDur -= dt;
+
+    // --- Update Belt Plates: Rotation, Spacing, Danger Wobble, Chain Fly-off ---
+    for (let i = 0; i < beltPlates.length; i++) {
+      const p = beltPlates[i];
+      p.theta = normAngle(p.theta + omega * dt);
+      p.spawnT = Math.min(1, p.spawnT + dt * 4.2);
+      p.chainGlow = Math.max(0, p.chainGlow - dt * 1.25);
+      p.hopY = Math.max(0, p.hopY - dt * 30);
+      p.wobblePhase += dt * (11 + speedNorm * 25 + p.chainGlow * 14);
+
+      if (isDanger) {
+        const excess = (speedNorm - DANGER_MIN) / (1.0 - DANGER_MIN);
+        const chainMult = p.chainGlow > 0.05 ? 2.15 : 1.0;
+        p.instability += dt * (0.66 + excess * 1.50) * chainMult;
+      } else if (p.chainGlow > 0.12 && speedNorm > 0.70) {
+        // Chain reaction visibly pushes rattled neighboring plates even if player only just eased slightly!
+        p.instability += dt * 0.42;
+      } else {
+        p.instability = Math.max(0, p.instability - dt * 1.2);
+      }
+    }
+
+    // Soft angular spacing so large sushi plates stay distinct and readable
+    if (beltPlates.length > 1) {
+      beltPlates.sort((a, b) => a.theta - b.theta);
+      const minGap = (Math.PI * 2) / Math.max(24, beltPlates.length + 3);
+      for (let i = 0; i < beltPlates.length; i++) {
+        const p1 = beltPlates[i];
+        const p2 = beltPlates[(i + 1) % beltPlates.length];
+        const diff = normAngle(p2.theta - p1.theta);
+        if (diff > 0 && diff < minGap) {
+          const push = (minGap - diff) * 0.28;
+          p1.theta = normAngle(p1.theta - push);
+          p2.theta = normAngle(p2.theta + push);
+        }
+      }
+    }
+
+    // Launch plate if instability hits 1.0!
+    launchCooldown = Math.max(0, launchCooldown - dt);
+    if (launchCooldown <= 0) {
+      let worstIdx = -1;
+      let maxInst = 0.999;
+      for (let i = 0; i < beltPlates.length; i++) {
+        if (beltPlates[i].instability >= maxInst && beltPlates[i].spawnT >= 0.95) {
+          maxInst = beltPlates[i].instability;
+          worstIdx = i;
+        }
+      }
+      if (worstIdx !== -1) {
+        launchBeltPlate(worstIdx);
+        launchCooldown = 0.19;
+        if (beltPlates.length < 13) spawnBeltPlate(true);
+      }
+    }
+
+    // Update Belt Shockwave Ripples & Chain Arcs
+    for (let i = beltRipples.length - 1; i >= 0; i--) {
+      const rp = beltRipples[i];
+      rp.life += dt;
+      rp.spread = lerp(0.06, rp.maxSpread, rp.life / rp.maxLife);
+      if (rp.life >= rp.maxLife) beltRipples.splice(i, 1);
+    }
+    for (let i = chainLinks.length - 1; i >= 0; i--) {
+      chainLinks[i].life += dt;
+      if (chainLinks[i].life >= chainLinks[i].maxLife) chainLinks.splice(i, 1);
+    }
+
+    // --- Update Customers & Sushi Grabbing ---
+    const grabArc = 0.19 + omega * dt * 0.65;
+
+    seats.forEach(s => {
+      const shouldShow = s.permanent || s.rushActive;
+      if (shouldShow) {
+        s.enterProgress = Math.min(1, s.enterProgress + dt * 1.65);
+      } else {
+        s.enterProgress = Math.max(0, s.enterProgress - dt * 2.0);
+      }
+      s.newArrivalGlow = Math.max(0, s.newArrivalGlow - dt * 0.45);
+      if (s.enterProgress <= 0.05) return;
+
+      s.swayPhase += dt * (2.2 + (isSweetSpot ? 1.8 : 0));
+      s.blinkTimer -= dt;
+      if (s.blinkTimer <= 0) {
+        s.blinkOpen = !s.blinkOpen;
+        s.blinkTimer = s.blinkOpen ? (1.8 + rng() * 3.2) : 0.13;
+      }
+      if (s.giggleTimer > 0) s.giggleTimer = Math.max(0, s.giggleTimer - dt);
+      s.excited = Math.max(0, s.excited - dt * 1.8);
+      s.bubblePop = Math.min(1, s.bubblePop + dt * 4.5);
+
+      if (s.state === 'chewing') {
+        s.chewTimer -= dt;
+        if (s.chewTimer <= 0) {
+          s.state = 'waiting';
+          if (beltPlates.length > 0 && rng() < 0.72) {
+            s.wantedType = beltPlates[randInt(0, beltPlates.length - 1)].type;
+          } else {
+            s.wantedType = randInt(0, SUSHI_TYPES.length - 1);
+          }
+          s.bubblePop = 0.15;
+        }
+      } else if (s.state === 'waiting' && s.enterProgress > 0.85) {
+        for (let i = beltPlates.length - 1; i >= 0; i--) {
+          const p = beltPlates[i];
+          if (p.type !== s.wantedType || p.spawnT < 0.85 || p.instability > 0.92) continue;
+          const dAng = Math.abs(angleDiff(p.theta, s.theta));
+          if (dAng < 0.56) {
+            s.excited = Math.max(s.excited, 0.75);
+          }
+          if (dAng <= grabArc) {
+            customerEatPlate(s, i, isSweetSpot);
+            if (beltPlates.length < 13) spawnBeltPlate(true);
+            break;
+          }
+        }
+      }
+    });
+
+    // --- Update Mid-Air Flying Plates (Land & Persist on Hats, Lanterns, or Ceiling Beam!) ---
+    for (let i = midAirFlyers.length - 1; i >= 0; i--) {
+      const f = midAirFlyers[i];
+      f.t += dt / f.dur;
+      if (f.t >= 1.0) {
+        totalFlownCount++;
+        if (f.destType === 'hat' && f.targetSeat) {
+          f.targetSeat.hatStack.push({
+            type: f.type,
+            tilt: (rng() - 0.5) * 0.22,
+            bounce: 1.0
+          });
+          f.targetSeat.giggleTimer = 1.2;
+          Sound.playFlyLandHat();
+          spawnSparkles(f.tx, f.ty, 9, ['#fff59d', '#ff80ab'], 0.85);
+        } else if (f.destType === 'lantern' && f.targetLantern) {
+          f.targetLantern.plateStack.push({
+            type: f.type,
+            tilt: (rng() - 0.5) * 0.16,
+            bounce: 1.0
+          });
+          f.targetLantern.jiggle = 1.2;
+          Sound.playFlyLandLantern();
+          spawnSparkles(f.tx, f.ty, 9, ['#ffd54f', '#ffab91'], 0.85);
+        } else {
+          ceilingPlates.push({
+            type: f.type,
+            x: f.tx,
+            y: f.ty,
+            bounce: 1.0
+          });
+          Sound.playFlyLandCeiling();
+          spawnSparkles(f.tx, f.ty, 8, ['#80d8ff', '#ffe082'], 0.8);
+        }
+        midAirFlyers.splice(i, 1);
+      }
+    }
+
+    // Update bounce on hat stacks, lantern stacks, & ceiling collection plates
+    seats.forEach(s => {
+      s.hatStack.forEach(h => {
+        h.bounce = Math.max(0, h.bounce - dt * 3.5);
+      });
+    });
+    lanterns.forEach(lan => {
+      lan.jiggle = Math.max(0, lan.jiggle - dt * 1.8);
+      lan.plateStack.forEach(lp => {
+        lp.bounce = Math.max(0, lp.bounce - dt * 3.5);
+      });
+    });
+    ceilingPlates.forEach(cp => {
+      cp.bounce = Math.max(0, cp.bounce - dt * 3.5);
+    });
+
+    // --- Update Plates Flying to Pagoda Tower ---
+    for (let i = flyingToTower.length - 1; i >= 0; i--) {
+      const ft = flyingToTower[i];
+      ft.t += dt / ft.dur;
+      if (ft.t >= 1.0) {
+        onPlateArrivedAtTower(ft.rim, ft.inner);
+        flyingToTower.splice(i, 1);
+      }
+    }
+    towerPlates.forEach(tp => {
+      tp.bounce = Math.max(0, tp.bounce - dt * 4.0);
+    });
+    shiftHistoryBadges.forEach(b => {
+      b.pop = Math.max(0, b.pop - dt * 2.5);
+    });
+
+    // --- Update Clouds, Steam, Trails, Sparkles ---
+    clouds.forEach(c => {
+      c.x = (c.x + c.v * dt) % 1.25;
+    });
+
+    steamTimer -= dt;
+    if (steamTimer <= 0) {
+      steamTimer = 0.22;
+      steamParticles.push({
+        x: kettlePos.x + (rng() - 0.5) * 8,
+        y: kettlePos.y - 16,
+        vy: -22 - rng() * 12,
+        phase: rng() * 6.28,
+        life: 0,
+        maxLife: 1.8,
+        r: 5 + rng() * 4
+      });
+      const cup = teaCups[randInt(0, teaCups.length - 1)];
+      steamParticles.push({
+        x: cup.x + (rng() - 0.5) * 5,
+        y: cup.y - 10,
+        vy: -16 - rng() * 9,
+        phase: rng() * 6.28,
+        life: 0,
+        maxLife: 1.45,
+        r: 3.5 + rng() * 2.5
+      });
+    }
+
+    for (let i = steamParticles.length - 1; i >= 0; i--) {
+      const sp = steamParticles[i];
+      sp.life += dt;
+      sp.y += sp.vy * dt;
+      sp.x += Math.sin(worldTime * 3 + sp.phase) * 9 * dt;
+      if (sp.life >= sp.maxLife) steamParticles.splice(i, 1);
+    }
+
+    for (let i = fingerTrails.length - 1; i >= 0; i--) {
+      const tr = fingerTrails[i];
+      tr.life += dt;
+      if (tr.life >= tr.maxLife) fingerTrails.splice(i, 1);
+    }
+
+    for (let i = particles.length - 1; i >= 0; i--) {
+      const pt = particles[i];
+      pt.life += dt;
+      pt.x += pt.vx * dt;
+      pt.y += pt.vy * dt;
+      if (pt.shape !== 'heart') pt.vy += 170 * dt;
+      if (pt.life >= pt.maxLife) particles.splice(i, 1);
+    }
+  }
+
+  // =========================================================================
+  // --- DRAWING FUNCTIONS (100% Wordless, High-Contrast Visuals!) ---
+  // =========================================================================
+
+  function getMoodColors() {
+    const palettes = [
+      // 0: Crisp Bright Daytime (昼)
+      {
+        skyTop: '#4fc3f7',
+        skyBot: '#e1f5fe',
+        wall: '#f8ebd2',
+        floorA: '#dfb988',
+        floorB: '#d3ab77',
+        lanternGlow: 0.05
+      },
+      // 1: Rich Crimson-Gold Sunset (夕方)
+      {
+        skyTop: '#e65100',
+        skyBot: '#ffb74d',
+        wall: '#f0c49b',
+        floorA: '#c9905c',
+        floorB: '#bc8350',
+        lanternGlow: 0.68
+      },
+      // 2: Deep Starry Indigo Lantern Night (夜の提灯の明かり)
+      {
+        skyTop: '#0d1638',
+        skyBot: '#24346b',
+        wall: '#9b826b',
+        floorA: '#87623e',
+        floorB: '#7a5735',
+        lanternGlow: 1.0
+      }
+    ];
+    const pA = palettes[prevMood];
+    const pB = palettes[currentMood];
+    const t = moodBlend;
+    return {
+      skyTop: lerpColor(pA.skyTop, pB.skyTop, t),
+      skyBot: lerpColor(pA.skyBot, pB.skyBot, t),
+      wall: lerpColor(pA.wall, pB.wall, t),
+      floorA: lerpColor(pA.floorA, pB.floorA, t),
+      floorB: lerpColor(pA.floorB, pB.floorB, t),
+      lanternGlow: lerp(pA.lanternGlow, pB.lanternGlow, t),
+      dayFactor: currentMood === 0 ? t : prevMood === 0 ? 1 - t : 0,
+      sunsetFactor: currentMood === 1 ? t : prevMood === 1 ? 1 - t : 0,
+      nightFactor: currentMood === 2 ? t : prevMood === 2 ? 1 - t : 0
+    };
+  }
+
+  function drawRoundedRect(x, y, w, h, r) {
+    ctx.beginPath();
+    ctx.moveTo(x + r, y);
+    ctx.lineTo(x + w - r, y);
+    ctx.quadraticCurveTo(x + w, y, x + w, y + r);
+    ctx.lineTo(x + w, y + h - r);
+    ctx.quadraticCurveTo(x + w, y + h, x + w - r, y + h);
+    ctx.lineTo(x + r, y + h);
+    ctx.quadraticCurveTo(x, y + h, x, y + h - r);
+    ctx.lineTo(x, y + r);
+    ctx.quadraticCurveTo(x, y, x + r, y);
+    ctx.closePath();
+  }
+
+  // --- Draw Plate + 8 Unmistakably Distinct, Bold, Large Sushi Icons ---
+  function drawSushiPlate(typeId, x, y, scale = 1, tilt = 0, showPlate = true) {
+    const id = typeId % SUSHI_TYPES.length;
+    const info = SUSHI_TYPES[id];
+    ctx.save();
+    ctx.translate(x, y);
+    if (tilt !== 0) ctx.rotate(tilt);
+    ctx.scale(scale, scale);
+
+    if (showPlate) {
+      // Soft drop shadow
+      ctx.fillStyle = 'rgba(35, 16, 4, 0.24)';
+      ctx.beginPath();
+      ctx.ellipse(0, 7, 27, 16, 0, 0, Math.PI * 2);
+      ctx.fill();
+
+      // Bold colored ceramic rim matching the sushi family
+      ctx.fillStyle = info.rim;
+      ctx.beginPath();
+      ctx.ellipse(0, 2.5, 26, 15.5, 0, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.strokeStyle = '#ffffff';
+      ctx.lineWidth = 1.8;
+      ctx.stroke();
+
+      // Inner dish well
+      ctx.fillStyle = info.inner;
+      ctx.beginPath();
+      ctx.ellipse(0, 2, 19.5, 11, 0, 0, Math.PI * 2);
+      ctx.fill();
+    }
+
+    // Bold, chunky, high-contrast sushi shapes (instantly distinguishable at a glance by a 5-year-old!)
+    switch (id) {
+      case 0: {
+        // 0: MAGURO (Deep Ruby Red Rounded Pill Slab with White Gloss)
+        drawRiceBase(0, 2);
+        ctx.fillStyle = '#d50000';
+        ctx.strokeStyle = '#8e0000';
+        ctx.lineWidth = 1.5;
+        drawRoundedRect(-17, -10, 34, 15, 7);
+        ctx.fill();
+        ctx.stroke();
+        drawGloss(-6, -6, 6.5, 2.3);
+        break;
+      }
+      case 1: {
+        // 1: SALMON (Bright Tangerine Orange with 3 Thick Cream-White Stripes)
+        drawRiceBase(0, 2);
+        ctx.fillStyle = '#ff6d00';
+        ctx.strokeStyle = '#c43e00';
+        ctx.lineWidth = 1.4;
+        drawRoundedRect(-17, -10, 34, 15, 6);
+        ctx.fill();
+        ctx.stroke();
+
+        ctx.save();
+        drawRoundedRect(-17, -10, 34, 15, 6);
+        ctx.clip();
+        ctx.strokeStyle = '#fff8e1';
+        ctx.lineWidth = 3.2;
+        for (let k = -10; k <= 10; k += 10) {
+          ctx.beginPath();
+          ctx.moveTo(k - 5, -11);
+          ctx.lineTo(k + 6, 6);
+          ctx.stroke();
+        }
+        ctx.restore();
+        break;
+      }
+      case 2: {
+        // 2: EBI (Plump Pink-Coral Shrimp with Big Spread Red Twin-Tail Fan on Right!)
+        drawRiceBase(-2, 2);
+        // Large unmistakable twin tail fan
+        ctx.fillStyle = '#ff1744';
+        ctx.strokeStyle = '#b71c1c';
+        ctx.lineWidth = 1.3;
+        ctx.beginPath();
+        ctx.moveTo(11, -3);
+        ctx.lineTo(23, -13);
+        ctx.lineTo(20, -3);
+        ctx.lineTo(24, 5);
+        ctx.lineTo(11, 2);
+        ctx.closePath();
+        ctx.fill();
+        ctx.stroke();
+
+        // Segmented pink-coral shrimp body
+        ctx.fillStyle = '#ff80ab';
+        ctx.strokeStyle = '#c94f7c';
+        ctx.lineWidth = 1.4;
+        drawRoundedRect(-17, -9.5, 29, 14, 7);
+        ctx.fill();
+        ctx.stroke();
+
+        ctx.strokeStyle = '#ffffff';
+        ctx.lineWidth = 2.4;
+        for (let k = -9; k <= 5; k += 7) {
+          ctx.beginPath();
+          ctx.moveTo(k, -9);
+          ctx.lineTo(k + 2, 3.5);
+          ctx.stroke();
+        }
+        break;
+      }
+      case 3: {
+        // 3: TAMAGO (Blocky Bright Sunshine-Yellow Rectangle + Bold Black Seaweed Belt!)
+        drawRiceBase(0, 3);
+        ctx.fillStyle = '#ffea00';
+        ctx.strokeStyle = '#f57f17';
+        ctx.lineWidth = 1.6;
+        drawRoundedRect(-17.5, -11.5, 35, 16, 3.5);
+        ctx.fill();
+        ctx.stroke();
+        // Thick unmistakable Nori belt down the middle
+        ctx.fillStyle = '#1b3022';
+        ctx.fillRect(-4.8, -12, 9.6, 18.5);
+        drawGloss(-10, -7.5, 4.5, 2.0);
+        break;
+      }
+      case 4: {
+        // 4: IKURA GUNKAN (Tall Dark-Green Seaweed Cup Overflowing with Huge Shiny Orange Bubbles!)
+        ctx.fillStyle = '#1b3b28';
+        ctx.strokeStyle = '#0d2115';
+        ctx.lineWidth = 1.5;
+        drawRoundedRect(-14.5, -9, 29, 17, 6);
+        ctx.fill();
+        ctx.stroke();
+
+        const gems = [[-8, -8], [0, -10.5], [8, -8], [-4.5, -2.5], [4.5, -2.5]];
+        gems.forEach(([gx, gy]) => {
+          ctx.fillStyle = '#ff5722';
+          ctx.strokeStyle = '#bf360c';
+          ctx.lineWidth = 1.0;
+          ctx.beginPath();
+          ctx.arc(gx, gy, 5.2, 0, Math.PI * 2);
+          ctx.fill();
+          ctx.stroke();
+          ctx.fillStyle = '#fff9c4';
+          ctx.beginPath();
+          ctx.arc(gx - 1.6, gy - 1.7, 1.7, 0, Math.PI * 2);
+          ctx.fill();
+        });
+        break;
+      }
+      case 5: {
+        // 5: KAPPA MAKI (3 Round Green-Ringed Rolls Standing Upright in a Triangle!)
+        const rolls = [[-8.5, -2], [8.5, -2], [0, 3.5]];
+        rolls.forEach(([mx, my]) => {
+          ctx.fillStyle = '#1b3b28';
+          ctx.beginPath();
+          ctx.arc(mx, my - 3, 7.6, 0, Math.PI * 2);
+          ctx.fill();
+          ctx.fillStyle = '#ffffff';
+          ctx.beginPath();
+          ctx.arc(mx, my - 3, 5.7, 0, Math.PI * 2);
+          ctx.fill();
+          ctx.fillStyle = '#00c853';
+          ctx.beginPath();
+          ctx.arc(mx, my - 3, 3.3, 0, Math.PI * 2);
+          ctx.fill();
+        });
+        break;
+      }
+      case 6: {
+        // 6: IKA SHISO (Pure Snow-White Topping + Big Pointed Emerald Green Leaf + Golden Yuzu Dot!)
+        drawRiceBase(0, 2);
+        ctx.fillStyle = '#ffffff';
+        ctx.strokeStyle = '#90caf9';
+        ctx.lineWidth = 1.8;
+        drawRoundedRect(-17, -10, 34, 15, 7);
+        ctx.fill();
+        ctx.stroke();
+
+        // Big vivid emerald leaf
+        ctx.fillStyle = '#2e7d32';
+        ctx.beginPath();
+        ctx.moveTo(-10, -1);
+        ctx.quadraticCurveTo(-2, -11, 11, -5);
+        ctx.quadraticCurveTo(2, 5, -10, -1);
+        ctx.fill();
+
+        // Bright golden yuzu dot
+        ctx.fillStyle = '#ffd600';
+        ctx.beginPath();
+        ctx.arc(0, -3, 3.0, 0, Math.PI * 2);
+        ctx.fill();
+        break;
+      }
+      case 7: {
+        // 7: PURIN DESSERT (Tall Golden Custard Cone + Dark Caramel Cap + White Cream + Big Red Cherry!)
+        ctx.fillStyle = '#ffd54f';
+        ctx.strokeStyle = '#f57f17';
+        ctx.lineWidth = 1.4;
+        ctx.beginPath();
+        ctx.moveTo(-13.5, 6);
+        ctx.lineTo(-9.5, -8.5);
+        ctx.lineTo(9.5, -8.5);
+        ctx.lineTo(13.5, 6);
+        ctx.closePath();
+        ctx.fill();
+        ctx.stroke();
+
+        // Rich chocolate-caramel top
+        ctx.fillStyle = '#5d2906';
+        ctx.beginPath();
+        ctx.ellipse(0, -8, 9.8, 3.8, 0, 0, Math.PI * 2);
+        ctx.fill();
+
+        // Fluffy whipped cream puff + big bright cherry & green stem
+        ctx.fillStyle = '#ffffff';
+        ctx.beginPath();
+        ctx.arc(0, -11, 4.8, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.fillStyle = '#ff1744';
+        ctx.beginPath();
+        ctx.arc(0, -15.5, 4.4, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.fillStyle = '#ffffff';
+        ctx.beginPath();
+        ctx.arc(-1.4, -16.8, 1.3, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.strokeStyle = '#2e7d32';
+        ctx.lineWidth = 1.8;
+        ctx.beginPath();
+        ctx.moveTo(0, -19.5);
+        ctx.quadraticCurveTo(5, -24, 8, -21);
+        ctx.stroke();
+        break;
+      }
+    }
+
+    ctx.restore();
+  }
+
+  function drawRiceBase(x, y) {
+    ctx.fillStyle = '#ffffff';
+    ctx.strokeStyle = '#e0e0e0';
+    ctx.lineWidth = 1;
+    drawRoundedRect(x - 12.5, y - 3, 25, 10.5, 5);
+    ctx.fill();
+    ctx.stroke();
+  }
+
+  function drawGloss(x, y, rx = 5, ry = 2) {
+    ctx.fillStyle = 'rgba(255, 255, 255, 0.65)';
+    ctx.beginPath();
+    ctx.ellipse(x, y, rx, ry, -0.22, 0, Math.PI * 2);
+    ctx.fill();
+  }
+
+  // --- Background Shop, Big Scenic Windows (Day/Sunset/Night), 20+ Decorations, & In-Scene Ceiling Collection ---
+  function drawBackgroundAndDecor(mood) {
+    // 1. Wide Wooden Floorboards across full 1092px shop scene
+    ctx.fillStyle = mood.floorA;
+    ctx.fillRect(0, 174, PANEL_X, VH - 174);
+    ctx.fillStyle = mood.floorB;
+    for (let y = 182; y < VH; y += 38) {
+      ctx.fillRect(0, y, PANEL_X, 3);
+    }
+
+    // 2. Back Plaster Wall & Timber Trim
+    ctx.fillStyle = mood.wall;
+    ctx.fillRect(0, 0, PANEL_X, 176);
+    ctx.fillStyle = '#5c3a21';
+    ctx.fillRect(0, 168, PANEL_X, 10);
+    [14, 392, 592, 1068].forEach(px => {
+      ctx.fillRect(px, 0, 16, 176);
+    });
+
+    // 3. Large Panoramic Scenic Windows (Unmistakable Day Sky -> Crimson Sunset -> Starry Night!)
+    drawScenicWindow(44, 58, 336, 104, mood);
+    drawScenicWindow(620, 58, 434, 104, mood);
+
+    // 4. Noren Entrance Curtain (Center doorway where new customers visibly walk in each shift!)
+    ctx.fillStyle = '#26170e';
+    ctx.fillRect(414, 56, 156, 120);
+    if (mood.lanternGlow > 0.15) {
+      ctx.fillStyle = `rgba(255, 180, 85, ${mood.lanternGlow * 0.35})`;
+      ctx.fillRect(414, 56, 156, 120);
+    }
+    // Celebratory doorway glow when a new shift brings a new customer!
+    if (shiftBannerAnim > 0.05) {
+      ctx.fillStyle = `rgba(255, 230, 110, ${shiftBannerAnim * 0.55})`;
+      ctx.fillRect(414, 56, 156, 120);
+    }
+    for (let i = 0; i < 4; i++) {
+      const nx = 417 + i * 38;
+      const sway = Math.sin(worldTime * 2.1 + i * 0.8) * 3.2 + shiftBannerAnim * Math.sin(worldTime * 14 + i) * 6;
+      ctx.save();
+      ctx.translate(nx, 56);
+      ctx.transform(1, 0, sway * 0.03, 1, 0, 0);
+      ctx.fillStyle = '#2d4b73';
+      drawRoundedRect(0, 0, 35, 64, 4);
+      ctx.fill();
+      ctx.strokeStyle = '#f4efe6';
+      ctx.lineWidth = 2;
+      ctx.beginPath();
+      ctx.arc(17.5, 34, 10, 0, Math.PI * 2);
+      ctx.stroke();
+      ctx.restore();
+    }
+
+    // 5. Wall & Shop Props (Maneki-neko, Golden Fan, 3 Sushi Art Plaques, Bamboo, Tea Jar)
+    ctx.fillStyle = '#6d4425';
+    ctx.fillRect(378, 122, 34, 6);
+    drawManekiNeko(395, 110);
+    drawGoldenFan(598, 100);
+
+    drawPicturePlaque(24, 66, 0);
+    drawPicturePlaque(1062, 66, 7);
+    drawBambooPot(34, 236);
+    drawCeramicJar(1056, 230);
+
+    // Completed Shift Medallions on Left Wooden Stand (Shows progression of Day -> Sunset -> Night shifts!)
+    shiftHistoryBadges.forEach((b, idx) => {
+      const bx = 32;
+      const by = 304 + idx * 44;
+      const sc = 1 + b.pop * 0.35;
+      ctx.save();
+      ctx.translate(bx, by);
+      ctx.scale(sc, sc);
+      ctx.fillStyle = '#fff3d6';
+      ctx.strokeStyle = '#8d5b32';
+      ctx.lineWidth = 2.5;
+      ctx.beginPath();
+      ctx.arc(0, 0, 17, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.stroke();
+      drawMoodMiniIcon(b.mood, 0, 0, 0.72);
+      ctx.restore();
+    });
+
+    // 6. In-Scene Ceiling Rafter Beam = Visible Countable Flying-Plate Collection Shelf!
+    ctx.fillStyle = '#4a2c16';
+    ctx.fillRect(0, 0, PANEL_X, 54);
+    ctx.fillStyle = '#6e4526';
+    drawRoundedRect(14, 4, PANEL_X - 28, 46, 8);
+    ctx.fill();
+    ctx.strokeStyle = '#9c683f';
+    ctx.lineWidth = 2;
+    ctx.stroke();
+
+    // Numbered-by-sight Coaster Notches along the ceiling beam so kids see how many plates have flown up!
+    const stepX = (CEILING_SHELF.x1 - CEILING_SHELF.x0) / (CEILING_SLOTS_COUNT - 1);
+    for (let c = 0; c < CEILING_SLOTS_COUNT; c++) {
+      const sx = CEILING_SHELF.x0 + c * stepX;
+      const lit = c < totalFlownCount;
+      ctx.fillStyle = lit ? 'rgba(255, 213, 79, 0.38)' : 'rgba(35, 18, 8, 0.38)';
+      ctx.beginPath();
+      ctx.ellipse(sx, CEILING_SHELF.yRow0 + 4, 15, 7.5, 0, 0, Math.PI * 2);
+      ctx.fill();
+      if (lit) {
+        ctx.strokeStyle = '#ffd54f';
+        ctx.lineWidth = 1.4;
+        ctx.stroke();
+      }
+    }
+
+    // Draw all flown plates permanently resting on the Ceiling Rafter Beam!
+    ceilingPlates.forEach(cp => {
+      const sc = 0.72 + cp.bounce * 0.22;
+      drawSushiPlate(cp.type, cp.x, cp.y - cp.bounce * 6, sc, 0, true);
+    });
+
+    // 7. 4 Hanging Temari Ornaments & 8 Large Chochin Lanterns (with warm evening/night radiance + landed sushi stacks!)
+    temariBalls.forEach(tb => {
+      const sway = Math.sin(worldTime * 1.9 + tb.phase) * 3;
+      ctx.strokeStyle = '#d7ccc8';
+      ctx.lineWidth = 1.5;
+      ctx.beginPath();
+      ctx.moveTo(tb.x, 52);
+      ctx.lineTo(tb.x + sway, tb.y + 18);
+      ctx.stroke();
+      ctx.fillStyle = tb.col;
+      ctx.beginPath();
+      ctx.arc(tb.x + sway, tb.y + 22, 9.5, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.strokeStyle = '#ffffff';
+      ctx.lineWidth = 1.4;
+      ctx.stroke();
+    });
+
+    lanterns.forEach(lan => {
+      const sway = Math.sin(worldTime * 1.6 + lan.phase) * 3.5 + Math.sin(worldTime * 18) * lan.jiggle * 7;
+      const lx = lan.x + sway;
+      const ly = lan.y + 22;
+
+      // Rich Warm Lantern Halos in Sunset & Night!
+      if (mood.lanternGlow > 0.05) {
+        const haloR = 115 + mood.lanternGlow * 25;
+        const grad = ctx.createRadialGradient(lx, ly, 6, lx, ly, haloR);
+        grad.addColorStop(0, `rgba(255, 200, 90, ${0.58 * mood.lanternGlow})`);
+        grad.addColorStop(0.5, `rgba(255, 140, 45, ${0.24 * mood.lanternGlow})`);
+        grad.addColorStop(1, 'rgba(255, 120, 30, 0)');
+        ctx.fillStyle = grad;
+        ctx.beginPath();
+        ctx.arc(lx, ly, haloR, 0, Math.PI * 2);
+        ctx.fill();
+      }
+
+      // Cord
+      ctx.strokeStyle = '#3e2413';
+      ctx.lineWidth = 2.2;
+      ctx.beginPath();
+      ctx.moveTo(lan.x, 50);
+      ctx.lineTo(lx, ly - 19);
+      ctx.stroke();
+
+      // Lantern body (glows bright warm flame-gold/coral at Sunset & Night!)
+      if (mood.lanternGlow > 0.45) {
+        ctx.fillStyle = lan.hueType === 0 ? '#ff5722' : '#ffca28';
+      } else {
+        ctx.fillStyle = lan.hueType === 0 ? '#e53935' : '#fb8c00';
+      }
+      ctx.beginPath();
+      ctx.ellipse(lx, ly, 17, 20, 0, 0, Math.PI * 2);
+      ctx.fill();
+
+      // Illuminated center band
+      ctx.fillStyle = mood.lanternGlow > 0.45 ? '#fffde7' : '#fff3e0';
+      ctx.fillRect(lx - 15.5, ly - 6, 31, 12);
+      ctx.strokeStyle = 'rgba(90, 30, 15, 0.35)';
+      ctx.lineWidth = 1.3;
+      ctx.beginPath();
+      ctx.ellipse(lx, ly, 17, 20, 0, 0, Math.PI * 2);
+      ctx.stroke();
+
+      // Top & bottom wooden caps
+      ctx.fillStyle = '#2b180d';
+      ctx.fillRect(lx - 9, ly - 21, 18, 4);
+      ctx.fillRect(lx - 8, ly + 18, 16, 4);
+
+      // Draw any flown sushi plates balancing comically on top of this Chochin Lantern!
+      lan.plateStack.forEach((lp, idx) => {
+        const py = ly - 25 - idx * 11 - lp.bounce * 7;
+        drawSushiPlate(lp.type, lx, py, 0.68, lp.tilt + sway * 0.015, true);
+      });
+    });
+
+    // Subtle Nighttime Warm Table Spotlight so sushi & customers pop vividly against cozy night ambiance!
+    if (mood.nightFactor > 0.05) {
+      const spot = ctx.createRadialGradient(BELT.cx, BELT.cy, 120, BELT.cx, BELT.cy, 560);
+      spot.addColorStop(0, 'rgba(255, 220, 150, 0.14)');
+      spot.addColorStop(1, `rgba(12, 16, 42, ${0.26 * mood.nightFactor})`);
+      ctx.fillStyle = spot;
+      ctx.fillRect(0, 54, PANEL_X, VH - 54);
+    }
+  }
+
+  function drawScenicWindow(x, y, w, h, mood) {
+    ctx.save();
+    ctx.beginPath();
+    ctx.rect(x, y, w, h);
+    ctx.clip();
+
+    const skyGrad = ctx.createLinearGradient(x, y, x, y + h);
+    skyGrad.addColorStop(0, mood.skyTop);
+    skyGrad.addColorStop(1, mood.skyBot);
+    ctx.fillStyle = skyGrad;
+    ctx.fillRect(x, y, w, h);
+
+    // 1. Daytime Radiant Sun
+    if (mood.dayFactor > 0.05) {
+      ctx.save();
+      ctx.globalAlpha = mood.dayFactor;
+      const sunX = x + w * 0.78;
+      const sunY = y + 28;
+      ctx.fillStyle = 'rgba(255, 245, 157, 0.38)';
+      ctx.beginPath();
+      ctx.arc(sunX, sunY, 28 + Math.sin(worldTime * 3) * 3, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.fillStyle = '#ffee58';
+      ctx.beginPath();
+      ctx.arc(sunX, sunY, 17, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.restore();
+    }
+
+    // 2. Sunset Big Glowing Crimson-Orange Setting Sun & Homeward Birds
+    if (mood.sunsetFactor > 0.05) {
+      ctx.save();
+      ctx.globalAlpha = mood.sunsetFactor;
+      const sunX = x + w * 0.72;
+      const sunY = y + h - 14;
+      ctx.fillStyle = 'rgba(255, 112, 67, 0.45)';
+      ctx.beginPath();
+      ctx.arc(sunX, sunY, 44, Math.PI, 0);
+      ctx.fill();
+      ctx.fillStyle = '#ff5252';
+      ctx.beginPath();
+      ctx.arc(sunX, sunY, 27, Math.PI, 0);
+      ctx.fill();
+
+      ctx.strokeStyle = '#3e1c14';
+      ctx.lineWidth = 2.0;
+      for (let b = 0; b < 3; b++) {
+        const bx = x + ((worldTime * 26 + b * 56) % (w + 40)) - 20;
+        const by = y + 26 + b * 12 + Math.sin(worldTime * 4 + b) * 3;
+        const wing = Math.sin(worldTime * 7 + b) * 4.5;
+        ctx.beginPath();
+        ctx.moveTo(bx - 8, by + wing);
+        ctx.quadraticCurveTo(bx - 3, by - 3, bx, by);
+        ctx.quadraticCurveTo(bx + 3, by - 3, bx + 8, by + wing);
+        ctx.stroke();
+      }
+      ctx.restore();
+    }
+
+    // 3. Nighttime Twinkling Stars, Big Golden Crescent Moon, & Drifting Fireflies!
+    if (mood.nightFactor > 0.05) {
+      ctx.save();
+      ctx.globalAlpha = mood.nightFactor;
+      nightStars.forEach(st => {
+        const sx = x + st.rx * w;
+        const sy = y + st.ry * h;
+        const tw = 0.5 + 0.5 * Math.sin(worldTime * 3.8 + st.tw);
+        ctx.fillStyle = `rgba(255, 252, 200, ${tw})`;
+        ctx.beginPath();
+        ctx.arc(sx, sy, st.r, 0, Math.PI * 2);
+        ctx.fill();
+      });
+      // Big Glowing Crescent Moon
+      const mx = x + w - 54;
+      const my = y + 30;
+      ctx.fillStyle = '#fff59d';
+      ctx.beginPath();
+      ctx.arc(mx, my, 18, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.fillStyle = mood.skyTop;
+      ctx.beginPath();
+      ctx.arc(mx + 7, my - 4, 15, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.restore();
+    }
+
+    // Drifting puffy clouds
+    if (mood.nightFactor < 0.85) {
+      ctx.save();
+      ctx.globalAlpha = (1 - mood.nightFactor * 0.85) * 0.88;
+      ctx.fillStyle = mood.sunsetFactor > 0.3 ? '#ffcc80' : '#ffffff';
+      clouds.forEach(c => {
+        const cx = x + ((c.x * w) % (w + 70)) - 35;
+        const cy = y + c.y * h;
+        ctx.beginPath();
+        ctx.arc(cx, cy, 14 * c.s, 0, Math.PI * 2);
+        ctx.arc(cx + 12 * c.s, cy - 3 * c.s, 12 * c.s, 0, Math.PI * 2);
+        ctx.arc(cx - 11 * c.s, cy + 1 * c.s, 10 * c.s, 0, Math.PI * 2);
+        ctx.fill();
+      });
+      ctx.restore();
+    }
+
+    // Swaying outdoor bamboo silhouettes
+    for (let b = 0; b < 3; b++) {
+      const bx = x + 28 + b * 26;
+      const sway = Math.sin(worldTime * 1.4 + b) * 4;
+      ctx.strokeStyle = mood.nightFactor > 0.5 ? '#1e3f30' : '#558b2f';
+      ctx.lineWidth = 4.5;
+      ctx.beginPath();
+      ctx.moveTo(bx, y + h);
+      ctx.quadraticCurveTo(bx + sway * 0.5, y + h * 0.5, bx + sway, y + 8);
+      ctx.stroke();
+    }
+
+    ctx.restore();
+
+    // Wooden window lattice frame
+    ctx.strokeStyle = '#5c3a21';
+    ctx.lineWidth = 5;
+    ctx.strokeRect(x, y, w, h);
+    ctx.lineWidth = 2.2;
+    for (let gx = x + w / 4; gx < x + w - 5; gx += w / 4) {
+      ctx.beginPath();
+      ctx.moveTo(gx, y);
+      ctx.lineTo(gx, y + h);
+      ctx.stroke();
+    }
+  }
+
+  // --- Prominent Top-Center Bright Horizontal Speed Meter + Shift Clock + Guest Crowd Strip! ---
+  function drawTopSceneHUD() {
+    // 1. 30-Second Shift Clock & Day/Sunset/Night Cycle Dial (Left of Speed Meter: x=178, y=144)
+    drawShiftDial(176, 144, 38);
+
+    // 2. Giant Bright Horizontal Speed Meter (Green -> Golden Yellow Sweet Spot -> Red Danger + Big Current Position Arrow!)
+    drawGiantHorizontalSpeedMeter(H_METER.x, H_METER.y, H_METER.w, H_METER.h);
+
+    // 3. Visual Customer Crowd Strip (Right of Speed Meter: x=768..1038) — clearly shows guest count growing across shifts!
+    drawGuestGrowthStrip(772, 125);
+  }
+
+  function drawShiftDial(cx, cy, r) {
+    const progress = clamp(shiftTimer / SHIFT_DURATION, 0, 1);
+    const phase = getIntraShiftPhase();
+
+    ctx.save();
+    ctx.translate(cx, cy);
+    const popSc = 1 + shiftBannerAnim * 0.22 * Math.sin(shiftBannerAnim * Math.PI);
+    ctx.scale(popSc, popSc);
+
+    // Next-mood preview arc pills above clock (昼 -> 夕方 -> 夜) so child sees the 3-stage cycle!
+    const miniX = [-26, 0, 26];
+    for (let m = 0; m < 3; m++) {
+      const isCur = currentMood === m;
+      ctx.fillStyle = isCur ? '#fff8e1' : 'rgba(60, 35, 18, 0.55)';
+      ctx.strokeStyle = isCur ? '#ffb300' : '#8d6e63';
+      ctx.lineWidth = isCur ? 2.5 : 1.2;
+      ctx.beginPath();
+      ctx.arc(miniX[m], -r - 15, isCur ? 11 : 8, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.stroke();
+      drawMoodMiniIcon(m, miniX[m], -r - 15, isCur ? 0.52 : 0.36);
+    }
+
+    // Main Clock Face
+    const bgCols = ['#e1f5fe', '#ffe0b2', '#1a237e'];
+    ctx.fillStyle = bgCols[currentMood];
+    ctx.beginPath();
+    ctx.arc(0, 0, r, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.lineWidth = 5;
+    ctx.strokeStyle = '#5c3a21';
+    ctx.stroke();
+
+    // Sweeping 30s progress ring
+    ctx.lineWidth = 6.5;
+    ctx.strokeStyle = phase === 0 ? '#43a047' : phase === 1 ? '#fb8c00' : '#ff1744';
+    ctx.beginPath();
+    ctx.arc(0, 0, r - 4.5, -Math.PI / 2, -Math.PI / 2 + progress * Math.PI * 2);
+    ctx.stroke();
+
+    // Center Day / Sunset / Night icon
+    drawMoodMiniIcon(currentMood, 0, 0, 1.05);
+
+    // Clock hand
+    const handAng = -Math.PI / 2 + progress * Math.PI * 2;
+    ctx.strokeStyle = currentMood === 2 ? '#fff59d' : '#3e2723';
+    ctx.lineWidth = 3;
+    ctx.beginPath();
+    ctx.moveTo(0, 0);
+    ctx.lineTo(Math.cos(handAng) * (r - 11), Math.sin(handAng) * (r - 11));
+    ctx.stroke();
+
+    ctx.restore();
+  }
+
+  function drawGiantHorizontalSpeedMeter(x, y, w, h) {
+    const isSweet = speedNorm >= SWEET_MIN && speedNorm < DANGER_MIN;
+    const isDanger = speedNorm >= DANGER_MIN;
+    const jitterY = isDanger ? Math.sin(worldTime * 48) * 3.5 : 0;
+
+    ctx.save();
+    ctx.translate(x, y + jitterY);
+
+    // Bright cream-and-wood backing board so the meter stands out vividly!
+    ctx.fillStyle = '#fff8e7';
+    ctx.strokeStyle = '#5c3a21';
+    ctx.lineWidth = 5;
+    drawRoundedRect(-8, -8, w + 16, h + 16, 22);
+    ctx.fill();
+    ctx.stroke();
+
+    const wGreen = w * SWEET_MIN;                    // 0.00 .. 0.50 (250px)
+    const wYellow = w * (DANGER_MIN - SWEET_MIN);    // 0.50 .. 0.80 (150px)
+    const wRed = w * (1.0 - DANGER_MIN);             // 0.80 .. 1.00 (100px)
+
+    // Clip inside rounded bar for the 3 bright color bands
+    ctx.save();
+    drawRoundedRect(0, 0, w, h, 16);
+    ctx.clip();
+
+    // Always-bright base zones so child clearly sees Green -> Yellow -> Red relationship at ALL times!
+    ctx.fillStyle = '#a5d6a7'; // Bright pastel green base
+    ctx.fillRect(0, 0, wGreen, h);
+
+    ctx.fillStyle = '#fff176'; // Bright pastel yellow sweet-spot base
+    ctx.fillRect(wGreen, 0, wYellow, h);
+
+    ctx.fillStyle = '#ff8a80'; // Bright coral-red danger base
+    ctx.fillRect(wGreen + wYellow, 0, wRed, h);
+
+    // Saturated glowing active fill up to current speedNorm!
+    const fillW = clamp(w * speedNorm, 0, w);
+    const activeGrad = ctx.createLinearGradient(0, 0, w, 0);
+    activeGrad.addColorStop(0.0, '#00c853');
+    activeGrad.addColorStop(0.49, '#64dd17');
+    activeGrad.addColorStop(0.51, '#ffd600');
+    activeGrad.addColorStop(0.79, '#ffab00');
+    activeGrad.addColorStop(0.81, '#ff1744');
+    activeGrad.addColorStop(1.0, '#d50000');
+    ctx.fillStyle = activeGrad;
+    ctx.fillRect(0, 0, fillW, h);
+
+    // Glossy top highlight along bar
+    ctx.fillStyle = 'rgba(255, 255, 255, 0.32)';
+    ctx.fillRect(0, 2, w, h * 0.36);
+
+    // Crisp white & dark zone boundary lines at Green|Yellow and Yellow|Red!
+    [wGreen, wGreen + wYellow].forEach(bx => {
+      ctx.fillStyle = '#3e2723';
+      ctx.fillRect(bx - 2.5, 0, 5, h);
+      ctx.fillStyle = '#ffffff';
+      ctx.fillRect(bx - 1, 0, 2, h);
+    });
+
+    ctx.restore();
+
+    // Pulsing Golden Frame around the Yellow Sweet-Spot Zone ("飛ばないぎりぎり" target!)
+    const sweetPulse = isSweet ? 0.7 + 0.3 * Math.sin(worldTime * 14) : 0.45;
+    ctx.strokeStyle = isSweet ? `rgba(255, 196, 0, ${sweetPulse})` : 'rgba(245, 127, 23, 0.55)';
+    ctx.lineWidth = isSweet ? 5 : 2.5;
+    drawRoundedRect(wGreen + 2, -2, wYellow - 4, h + 4, 8);
+    ctx.stroke();
+
+    // Pulsing Red Frame when entering Red Danger Zone!
+    if (isDanger) {
+      ctx.strokeStyle = '#ff1744';
+      ctx.lineWidth = 5;
+      drawRoundedRect(wGreen + wYellow, -3, wRed, h + 6, 8);
+      ctx.stroke();
+    }
+
+    // Clear Picture Icons inside each of the 3 zones:
+    // Green Zone Icon: Calm sushi plate
+    drawSushiPlate(3, wGreen * 0.45, h * 0.52, 0.52, 0, true);
+
+    // Yellow Sweet-Spot Zone Icon: Fast zooming sushi + sparkling gold crown/stars!
+    const swSc = isSweet ? 1.15 + Math.sin(worldTime * 12) * 0.08 : 0.92;
+    ctx.save();
+    ctx.translate(wGreen + wYellow * 0.5, h * 0.52);
+    ctx.scale(swSc, swSc);
+    ctx.strokeStyle = '#3e2723';
+    ctx.lineWidth = 2.4;
+    ctx.beginPath();
+    ctx.moveTo(-34, -5); ctx.lineTo(-20, -5);
+    ctx.moveTo(-38, 3); ctx.lineTo(-22, 3);
+    ctx.stroke();
+    drawSushiPlate(1, 0, 0, 0.56, 0, true);
+    drawStarShape(24, -8, 8, '#ffffff');
+    drawStarShape(24, -8, 6, '#ff6f00');
+    ctx.restore();
+
+    // Red Danger Zone Icon: Wildly tilted flying plate!
+    const redRot = -0.52 + (isDanger ? Math.sin(worldTime * 28) * 0.22 : 0);
+    drawSushiPlate(0, wGreen + wYellow + wRed * 0.54, h * 0.48, 0.54, redRot, true);
+
+    // --- HUGE Unmistakable Current-Speed Arrow Indicator! ---
+    const arrowX = clamp(w * speedNorm, 6, w - 6);
+    const arrowCol = isDanger ? '#ff1744' : isSweet ? '#ffd600' : '#00e676';
+
+    // Vertical marker bar across the meter at current speed
+    ctx.fillStyle = '#ffffff';
+    ctx.strokeStyle = '#2b180d';
+    ctx.lineWidth = 2.5;
+    drawRoundedRect(arrowX - 4, -5, 8, h + 10, 4);
+    ctx.fill();
+    ctx.stroke();
+
+    // Giant Bold Downward-Pointing Arrow above & Big Upward-Pointing Arrow below!
+    ctx.save();
+    ctx.translate(arrowX, h + 4);
+    const bounce = isSweet ? Math.sin(worldTime * 14) * 2.5 : isDanger ? Math.sin(worldTime * 30) * 3 : 0;
+    ctx.translate(0, bounce);
+
+    ctx.fillStyle = arrowCol;
+    ctx.strokeStyle = '#2b180d';
+    ctx.lineWidth = 3.2;
+    ctx.beginPath();
+    ctx.moveTo(0, -4);          // Sharp tip pointing straight at current speed!
+    ctx.lineTo(-17, 16);
+    ctx.lineTo(-7, 16);
+    ctx.lineTo(-7, 27);
+    ctx.lineTo(7, 27);
+    ctx.lineTo(7, 16);
+    ctx.lineTo(17, 16);
+    ctx.closePath();
+    ctx.fill();
+    ctx.stroke();
+    ctx.restore();
+
+    ctx.restore();
+  }
+
+  function drawGuestGrowthStrip(x, y) {
+    // Shows 12 cute guest head icons in 2 neat rows of 6 so kids clearly see guests increasing from 8 -> 9 -> 10 -> 11 -> 12!
+    ctx.save();
+    ctx.translate(x, y);
+    ctx.fillStyle = 'rgba(255, 248, 231, 0.88)';
+    ctx.strokeStyle = '#5c3a21';
+    ctx.lineWidth = 3;
+    drawRoundedRect(0, 0, 174, 46, 12);
+    ctx.fill();
+    ctx.stroke();
+
+    const activeCount = seats.filter(s => s.permanent || s.rushActive).length;
+    for (let i = 0; i < 12; i++) {
+      const row = Math.floor(i / 6);
+      const col = i % 6;
+      const gx = 19 + col * 27;
+      const gy = 13 + row * 20;
+      const filled = i < activeCount;
+      const isNewest = filled && i === activeCount - 1 && shiftBannerAnim > 0.05;
+      const sc = isNewest ? 1.35 + Math.sin(worldTime * 16) * 0.15 : 1.0;
+
+      ctx.save();
+      ctx.translate(gx, gy);
+      ctx.scale(sc, sc);
+      ctx.fillStyle = filled ? CUSTOMER_PALETTES[i].outfit : 'rgba(120, 90, 70, 0.25)';
+      ctx.beginPath();
+      ctx.arc(0, 0, 7.5, 0, Math.PI * 2);
+      ctx.fill();
+      if (filled) {
+        ctx.fillStyle = CUSTOMER_PALETTES[i].skin;
+        ctx.beginPath();
+        ctx.arc(0, -1, 5.2, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.fillStyle = '#3e2723';
+        ctx.beginPath();
+        ctx.arc(-1.8, -1.5, 1.0, 0, Math.PI * 2);
+        ctx.arc(1.8, -1.5, 1.0, 0, Math.PI * 2);
+        ctx.fill();
+      }
+      ctx.restore();
+    }
+    ctx.restore();
+  }
+
+  function drawManekiNeko(x, y) {
+    ctx.save();
+    ctx.translate(x, y);
+    ctx.fillStyle = '#fff8e7';
+    ctx.beginPath();
+    ctx.ellipse(0, 4, 11, 12, 0, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.beginPath();
+    ctx.arc(0, -8, 9, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.fillStyle = '#e53935';
+    ctx.beginPath();
+    ctx.moveTo(-8, -12); ctx.lineTo(-5, -20); ctx.lineTo(-1, -14); ctx.fill();
+    ctx.beginPath();
+    ctx.moveTo(8, -12); ctx.lineTo(5, -20); ctx.lineTo(1, -14); ctx.fill();
+    ctx.fillRect(-7, -1, 14, 3);
+    ctx.fillStyle = '#ffd54f';
+    ctx.beginPath();
+    ctx.arc(0, 1, 2.5, 0, Math.PI * 2);
+    ctx.fill();
+    const pawY = -7 + Math.sin(worldTime * 5.5) * 4;
+    ctx.fillStyle = '#fff8e7';
+    ctx.strokeStyle = '#d7ccc8';
+    ctx.lineWidth = 1.2;
+    ctx.beginPath();
+    ctx.arc(-10, pawY, 4, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.stroke();
+    ctx.strokeStyle = '#3e2723';
+    ctx.lineWidth = 1.3;
+    ctx.beginPath();
+    ctx.arc(-3.5, -8, 2, Math.PI, 0);
+    ctx.stroke();
+    ctx.beginPath();
+    ctx.arc(3.5, -8, 2, Math.PI, 0);
+    ctx.stroke();
+    ctx.restore();
+  }
+
+  function drawGoldenFan(x, y) {
+    ctx.save();
+    ctx.translate(x, y);
+    ctx.fillStyle = '#ffd54f';
+    ctx.beginPath();
+    ctx.moveTo(0, 10);
+    ctx.arc(0, 10, 20, -Math.PI * 0.82, -Math.PI * 0.18);
+    ctx.closePath();
+    ctx.fill();
+    ctx.fillStyle = '#e53935';
+    ctx.beginPath();
+    ctx.arc(0, -1, 4.5, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.restore();
+  }
+
+  function drawPicturePlaque(x, y, sushiType) {
+    ctx.save();
+    ctx.translate(x, y);
+    ctx.fillStyle = '#deb887';
+    ctx.strokeStyle = '#6d4425';
+    ctx.lineWidth = 2;
+    drawRoundedRect(-14, 0, 28, 48, 5);
+    ctx.fill();
+    ctx.stroke();
+    drawSushiPlate(sushiType, 0, 26, 0.48, 0, false);
+    ctx.restore();
+  }
+
+  function drawBambooPot(x, y) {
+    ctx.save();
+    ctx.translate(x, y);
+    ctx.fillStyle = '#6d4c41';
+    drawRoundedRect(-16, -8, 32, 24, 5);
+    ctx.fill();
+    const sway = Math.sin(worldTime * 1.8) * 3;
+    ctx.strokeStyle = '#66bb6a';
+    ctx.lineWidth = 4;
+    ctx.beginPath();
+    ctx.moveTo(-4, -8);
+    ctx.quadraticCurveTo(-6 + sway, -28, -4 + sway, -46);
+    ctx.moveTo(5, -8);
+    ctx.quadraticCurveTo(7 + sway, -24, 6 + sway, -38);
+    ctx.stroke();
+    ctx.restore();
+  }
+
+  function drawCeramicJar(x, y) {
+    ctx.save();
+    ctx.translate(x, y);
+    ctx.fillStyle = '#5d7a8c';
+    ctx.beginPath();
+    ctx.ellipse(0, 0, 16, 20, 0, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.fillStyle = '#eceff1';
+    ctx.fillRect(-10, -21, 20, 6);
+    ctx.restore();
+  }
+
+  // --- Draw Kaiten-Zushi Counter, Moving Belt, Chain Arcs, Chef, & Steaming Tea ---
+  function drawCounterAndBelt() {
+    const isSweet = speedNorm >= SWEET_MIN && speedNorm < DANGER_MIN;
+    const isDanger = speedNorm >= DANGER_MIN;
+
+    ctx.fillStyle = 'rgba(30, 15, 5, 0.24)';
+    ctx.beginPath();
+    ctx.ellipse(BELT.cx, BELT.cy + 16, BELT.outerRx + 10, BELT.outerRy + 12, 0, 0, Math.PI * 2);
+    ctx.fill();
+
+    // Outer Wooden Dining Counter
+    ctx.fillStyle = '#e5be8a';
+    ctx.beginPath();
+    ctx.ellipse(BELT.cx, BELT.cy, BELT.outerRx, BELT.outerRy, 0, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.lineWidth = 6;
+    ctx.strokeStyle = '#9c6738';
+    ctx.stroke();
+
+    // Conveyor Track Channel
+    ctx.lineWidth = BELT.trackW + 8;
+    ctx.strokeStyle = '#4f3522';
+    ctx.beginPath();
+    ctx.ellipse(BELT.cx, BELT.cy, BELT.rx, BELT.ry, 0, 0, Math.PI * 2);
+    ctx.stroke();
+
+    ctx.lineWidth = BELT.trackW;
+    ctx.strokeStyle = isDanger ? '#7a2f2b' : isSweet ? '#755f32' : '#57625c';
+    ctx.beginPath();
+    ctx.ellipse(BELT.cx, BELT.cy, BELT.rx, BELT.ry, 0, 0, Math.PI * 2);
+    ctx.stroke();
+
+    // Moving Belt Slats
+    const slatCount = 38;
+    for (let i = 0; i < slatCount; i++) {
+      const th = beltPhase + (i * Math.PI * 2) / slatCount;
+      const pIn = beltPos(th, -BELT.trackW * 0.42);
+      const pOut = beltPos(th, BELT.trackW * 0.42);
+      ctx.strokeStyle = isDanger
+        ? 'rgba(255, 138, 128, 0.62)'
+        : isSweet
+        ? 'rgba(255, 230, 102, 0.72)'
+        : 'rgba(215, 230, 220, 0.36)';
+      ctx.lineWidth = 2.6;
+      ctx.beginPath();
+      ctx.moveTo(pIn.x, pIn.y);
+      ctx.lineTo(pOut.x, pOut.y);
+      ctx.stroke();
+    }
+
+    // Sweet-Spot Golden Aura Ring OR Red Danger Pulsing Ring directly on the belt!
+    if (isSweet) {
+      const pulse = 0.5 + 0.5 * Math.sin(worldTime * 11);
+      ctx.save();
+      ctx.strokeStyle = `rgba(255, 215, 64, ${0.46 + pulse * 0.35})`;
+      ctx.lineWidth = 6.5;
+      ctx.setLineDash([24, 14]);
+      ctx.lineDashOffset = -beltPhase * 180;
+      ctx.beginPath();
+      ctx.ellipse(BELT.cx, BELT.cy, BELT.rx + 29, BELT.ry + 27, 0, 0, Math.PI * 2);
+      ctx.stroke();
+      ctx.restore();
+    } else if (isDanger) {
+      const pulse = 0.5 + 0.5 * Math.sin(worldTime * 22);
+      ctx.save();
+      ctx.strokeStyle = `rgba(255, 61, 61, ${0.6 + pulse * 0.38})`;
+      ctx.lineWidth = 7.5;
+      ctx.beginPath();
+      ctx.ellipse(BELT.cx, BELT.cy, BELT.rx + 29, BELT.ry + 27, 0, 0, Math.PI * 2);
+      ctx.stroke();
+      ctx.restore();
+    }
+
+    // Chain Shockwave Ripple Arcs + Visible Chain-Reaction Wobble Waves connecting neighboring plates!
+    beltRipples.forEach(rp => {
+      const alpha = 1 - rp.life / rp.maxLife;
+      ctx.save();
+      ctx.strokeStyle = `rgba(255, 196, 0, ${alpha * 0.95})`;
+      ctx.lineWidth = 12 * alpha;
+      ctx.beginPath();
+      for (let s = -rp.spread; s <= rp.spread; s += 0.05) {
+        const pt = beltPos(rp.centerTheta + s);
+        if (s === -rp.spread) ctx.moveTo(pt.x, pt.y);
+        else ctx.lineTo(pt.x, pt.y);
+      }
+      ctx.stroke();
+      ctx.restore();
+    });
+
+    chainLinks.forEach(cl => {
+      const alpha = 1 - cl.life / cl.maxLife;
+      ctx.save();
+      ctx.strokeStyle = `rgba(255, 110, 64, ${alpha * 0.92})`;
+      ctx.lineWidth = 4.5 * alpha;
+      ctx.setLineDash([8, 6]);
+      ctx.beginPath();
+      ctx.moveTo(cl.x0, cl.y0);
+      ctx.quadraticCurveTo((cl.x0 + cl.x1) * 0.5, (cl.y0 + cl.y1) * 0.5 - 26, cl.x1, cl.y1);
+      ctx.stroke();
+      ctx.restore();
+    });
+
+    // Inner Chef Island Counter
+    ctx.fillStyle = '#cfa36e';
+    ctx.beginPath();
+    ctx.ellipse(BELT.cx, BELT.cy, BELT.innerRx, BELT.innerRy, 0, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.lineWidth = 4;
+    ctx.strokeStyle = '#8c5a2f';
+    ctx.stroke();
+
+    drawIronKettle(kettlePos.x, kettlePos.y);
+    teaCups.forEach(c => drawTeaCup(c.x, c.y));
+    drawRiceTub(BELT.cx + 90, BELT.cy - 32);
+
+    drawChef(BELT.cx, BELT.cy + 6);
+
+    // Rising White Steam Wisps (always drifting, even during 30s+ idle!)
+    steamParticles.forEach(sp => {
+      const prog = sp.life / sp.maxLife;
+      const alpha = Math.sin(prog * Math.PI) * 0.55;
+      ctx.fillStyle = `rgba(255, 255, 255, ${alpha})`;
+      ctx.beginPath();
+      ctx.arc(sp.x, sp.y, sp.r * (0.8 + prog * 0.8), 0, Math.PI * 2);
+      ctx.fill();
+    });
+  }
+
+  function drawIronKettle(x, y) {
+    ctx.save();
+    ctx.translate(x, y);
+    ctx.fillStyle = '#37474f';
+    ctx.beginPath();
+    ctx.ellipse(0, 0, 20, 16, 0, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.fillStyle = '#78909c';
+    ctx.beginPath();
+    ctx.ellipse(0, -10, 11, 5, 0, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.strokeStyle = '#263238';
+    ctx.lineWidth = 2.5;
+    ctx.beginPath();
+    ctx.arc(0, -10, 13, Math.PI, 0);
+    ctx.stroke();
+    ctx.restore();
+  }
+
+  function drawTeaCup(x, y) {
+    ctx.save();
+    ctx.translate(x, y);
+    ctx.fillStyle = '#dce775';
+    drawRoundedRect(-7, -8, 14, 15, 3.5);
+    ctx.fill();
+    ctx.fillStyle = '#7cb342';
+    ctx.beginPath();
+    ctx.ellipse(0, -5, 5, 2.5, 0, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.restore();
+  }
+
+  function drawRiceTub(x, y) {
+    ctx.save();
+    ctx.translate(x, y);
+    ctx.fillStyle = '#e6be8a';
+    ctx.strokeStyle = '#b8860b';
+    ctx.lineWidth = 2.5;
+    ctx.beginPath();
+    ctx.ellipse(0, 0, 22, 14, 0, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.stroke();
+    ctx.fillStyle = '#ffffff';
+    ctx.beginPath();
+    ctx.ellipse(0, -2, 17, 10, 0, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.restore();
+  }
+
+  function drawChef(x, y) {
+    const phase = getIntraShiftPhase();
+    const isRush = phase >= 1;
+    const bob = Math.sin(worldTime * (isRush ? 9 : 3.2)) * (isRush ? 3.5 : 1.8) - chef.rushBounce * 10;
+
+    ctx.save();
+    ctx.translate(x, y + bob);
+
+    if (isRush) {
+      const pulse = 0.5 + 0.5 * Math.sin(worldTime * 10);
+      ctx.fillStyle = `rgba(255, 213, 79, ${0.20 + pulse * 0.15})`;
+      ctx.beginPath();
+      ctx.arc(0, -14, 50, 0, Math.PI * 2);
+      ctx.fill();
+    }
+
+    ctx.fillStyle = '#deb887';
+    drawRoundedRect(-30, 12, 60, 18, 4);
+    ctx.fill();
+
+    ctx.fillStyle = '#ffffff';
+    ctx.strokeStyle = '#cfd8dc';
+    ctx.lineWidth = 2;
+    ctx.beginPath();
+    ctx.moveTo(-26, 14);
+    ctx.quadraticCurveTo(-28, -17, 0, -19);
+    ctx.quadraticCurveTo(28, -17, 26, 14);
+    ctx.closePath();
+    ctx.fill();
+    ctx.stroke();
+
+    const handReach = chef.placeAnim * 26;
+    const hx = Math.cos(chef.placeTargetAngle) * (16 + handReach);
+    const hy = Math.sin(chef.placeTargetAngle) * (10 + handReach * 0.6);
+    ctx.fillStyle = '#ffdcc2';
+    ctx.beginPath();
+    ctx.arc(-17 + hx * 0.3, 4 + hy * 0.3, 7, 0, Math.PI * 2);
+    ctx.arc(17 + hx * 0.5, 4 + hy * 0.5, 7, 0, Math.PI * 2);
+    ctx.fill();
+
+    ctx.fillStyle = '#ffdcc2';
+    ctx.beginPath();
+    ctx.arc(0, -29, 20, 0, Math.PI * 2);
+    ctx.fill();
+
+    ctx.fillStyle = 'rgba(255, 110, 130, 0.45)';
+    ctx.beginPath();
+    ctx.arc(-11.5, -25, 4.2, 0, Math.PI * 2);
+    ctx.arc(11.5, -25, 4.2, 0, Math.PI * 2);
+    ctx.fill();
+
+    ctx.strokeStyle = '#3e2723';
+    ctx.lineWidth = 2.2;
+    if (chef.blinkDur > 0 || isRush) {
+      ctx.beginPath();
+      ctx.arc(-7, -30, 3.8, Math.PI, 0);
+      ctx.stroke();
+      ctx.beginPath();
+      ctx.arc(7, -30, 3.8, Math.PI, 0);
+      ctx.stroke();
+    } else {
+      ctx.fillStyle = '#3e2723';
+      ctx.beginPath();
+      ctx.arc(-7, -30, 2.7, 0, Math.PI * 2);
+      ctx.arc(7, -30, 2.7, 0, Math.PI * 2);
+      ctx.fill();
+    }
+    ctx.beginPath();
+    ctx.arc(0, -24, 5.2, 0.15, Math.PI - 0.15);
+    ctx.stroke();
+
+    ctx.fillStyle = '#ffffff';
+    drawRoundedRect(-18, -52, 36, 13, 5);
+    ctx.fill();
+    ctx.fillStyle = isRush ? '#ef5350' : '#42a5f5';
+    ctx.fillRect(-19, -42, 38, 5.5);
+    if (isRush) {
+      const flutter = Math.sin(worldTime * 16) * 5;
+      ctx.strokeStyle = '#ef5350';
+      ctx.lineWidth = 4;
+      ctx.beginPath();
+      ctx.moveTo(19, -40);
+      ctx.lineTo(31, -45 + flutter);
+      ctx.moveTo(19, -39);
+      ctx.lineTo(30, -34 - flutter);
+      ctx.stroke();
+    }
+
+    ctx.restore();
+  }
+
+  // --- Draw Enlarged Customer (~30% bigger!) + Balanced Hat Stack + Enlarged Craving Bubble ---
+  function drawCustomer(s) {
+    if (s.enterProgress <= 0.05) return;
+    const pal = s.palette;
+    const swayX = Math.sin(s.swayPhase) * 2.8;
+    const chewBounce = s.state === 'chewing' ? Math.abs(Math.sin(worldTime * 14)) * 4.2 : 0;
+    const giggleShake = s.giggleTimer > 0 ? Math.sin(worldTime * 28) * 3.5 : 0;
+
+    // Walk-in interpolation from Noren doorway (492, 165) so new shift guests make a grand entrance!
+    const px = lerp(492, s.x, s.enterProgress) + swayX + giggleShake;
+    const py = lerp(165, s.y, s.enterProgress) - chewBounce;
+
+    ctx.save();
+    ctx.translate(px, py);
+    const baseScale = 1.24; // Significantly larger, clearer customer figures!
+    const sc = baseScale * (0.72 + 0.28 * s.enterProgress);
+    ctx.scale(sc, sc);
+
+    // Golden welcome halo when a new customer joins on the new shift!
+    if (s.newArrivalGlow > 0.05) {
+      ctx.fillStyle = `rgba(255, 230, 100, ${s.newArrivalGlow * 0.48})`;
+      ctx.beginPath();
+      ctx.arc(0, -8, 38 + Math.sin(worldTime * 12) * 4, 0, Math.PI * 2);
+      ctx.fill();
+    }
+
+    // Stool shadow
+    ctx.fillStyle = 'rgba(30, 15, 5, 0.22)';
+    ctx.beginPath();
+    ctx.ellipse(0, 26, 23, 10, 0, 0, Math.PI * 2);
+    ctx.fill();
+
+    // Outfit / Shoulders
+    ctx.fillStyle = pal.outfit;
+    ctx.strokeStyle = 'rgba(40, 20, 10, 0.25)';
+    ctx.lineWidth = 1.4;
+    ctx.beginPath();
+    ctx.moveTo(-22, 24);
+    ctx.quadraticCurveTo(-23, -2, 0, -4);
+    ctx.quadraticCurveTo(23, -2, 22, 24);
+    ctx.closePath();
+    ctx.fill();
+    ctx.stroke();
+
+    if (s.state === 'chewing' || s.excited > 0.3) {
+      const hy = s.state === 'chewing' ? -4 - chewBounce * 0.4 : 2;
+      ctx.fillStyle = pal.skin;
+      ctx.beginPath();
+      ctx.arc(-14, hy, 5.5, 0, Math.PI * 2);
+      ctx.arc(14, hy, 5.5, 0, Math.PI * 2);
+      ctx.fill();
+    }
+
+    // Hair back
+    ctx.fillStyle = pal.hair;
+    ctx.beginPath();
+    ctx.arc(0, -18, 21, 0, Math.PI * 2);
+    ctx.fill();
+
+    // Expressive Face turned slightly toward the sushi belt
+    const lookX = clamp((BELT.cx - s.x) * 0.012, -3.8, 3.8);
+    ctx.fillStyle = pal.skin;
+    ctx.beginPath();
+    ctx.arc(lookX, -16, 18, 0, Math.PI * 2);
+    ctx.fill();
+
+    // Puffed rosy cheeks
+    const cheekR = s.state === 'chewing' ? 6.0 : 4.2;
+    ctx.fillStyle = 'rgba(255, 110, 138, 0.55)';
+    ctx.beginPath();
+    ctx.arc(lookX - 10.5, -12, cheekR, 0, Math.PI * 2);
+    ctx.arc(lookX + 10.5, -12, cheekR, 0, Math.PI * 2);
+    ctx.fill();
+
+    // Eyes
+    ctx.strokeStyle = '#3e2723';
+    ctx.fillStyle = '#3e2723';
+    ctx.lineWidth = 2.2;
+    if (s.state === 'chewing' || s.giggleTimer > 0 || !s.blinkOpen) {
+      ctx.beginPath();
+      ctx.arc(lookX - 6.2, -17, 3.5, Math.PI, 0);
+      ctx.stroke();
+      ctx.beginPath();
+      ctx.arc(lookX + 6.2, -17, 3.5, Math.PI, 0);
+      ctx.stroke();
+    } else {
+      ctx.beginPath();
+      ctx.arc(lookX - 6.2, -17, 2.8, 0, Math.PI * 2);
+      ctx.arc(lookX + 6.2, -17, 2.8, 0, Math.PI * 2);
+      ctx.fill();
+      if (s.excited > 0.35) {
+        ctx.fillStyle = '#ffffff';
+        ctx.beginPath();
+        ctx.arc(lookX - 7.0, -17.9, 1.1, 0, Math.PI * 2);
+        ctx.arc(lookX + 5.4, -17.9, 1.1, 0, Math.PI * 2);
+        ctx.fill();
+      }
+    }
+
+    // Mouth
+    ctx.strokeStyle = '#5d4037';
+    ctx.lineWidth = 2.0;
+    if (s.state === 'chewing') {
+      ctx.beginPath();
+      ctx.arc(lookX, -10 + (chewBounce > 1.5 ? 1 : 0), 3.8, 0, Math.PI);
+      ctx.stroke();
+    } else if (s.excited > 0.35) {
+      ctx.fillStyle = '#ef5350';
+      ctx.beginPath();
+      ctx.arc(lookX, -10, 4.2, 0, Math.PI * 2);
+      ctx.fill();
+    } else {
+      ctx.beginPath();
+      ctx.arc(lookX, -11, 3.8, 0.2, Math.PI - 0.2);
+      ctx.stroke();
+    }
+
+    // Distinct Hat / Hair Accessory
+    drawCustomerHat(pal.hat, pal.hatCol);
+
+    // Funny Stacked Flown Sushi Plates permanently perched on top of the Customer's Hat!
+    s.hatStack.forEach((hs, idx) => {
+      const hy = -44 - idx * 11.5 - hs.bounce * 8;
+      const wobble = Math.sin(worldTime * 4 + idx) * 0.08 + hs.tilt;
+      drawSushiPlate(hs.type, 0, hy, 0.64, wobble, true);
+    });
+
+    ctx.restore();
+  }
+
+  function drawCustomerHat(hatType, col) {
+    ctx.save();
+    ctx.translate(0, -33);
+    ctx.fillStyle = col;
+    switch (hatType) {
+      case 'tiara':
+      case 'crown':
+        ctx.beginPath();
+        ctx.moveTo(-12, 2);
+        ctx.lineTo(-9.5, -10);
+        ctx.lineTo(-3.5, -3);
+        ctx.lineTo(0, -13);
+        ctx.lineTo(3.5, -3);
+        ctx.lineTo(9.5, -10);
+        ctx.lineTo(12, 2);
+        ctx.closePath();
+        ctx.fill();
+        ctx.fillStyle = '#ff4081';
+        ctx.beginPath();
+        ctx.arc(0, -4, 2.5, 0, Math.PI * 2);
+        ctx.fill();
+        break;
+      case 'cap':
+        ctx.beginPath();
+        ctx.arc(0, 2, 16, Math.PI, 0);
+        ctx.fill();
+        ctx.fillRect(-17, -1, 25, 4);
+        break;
+      case 'cat':
+        ctx.beginPath();
+        ctx.arc(0, 3, 16, Math.PI, 0);
+        ctx.fill();
+        ctx.beginPath();
+        ctx.moveTo(-14, 0); ctx.lineTo(-10, -12); ctx.lineTo(-3, -3); ctx.fill();
+        ctx.beginPath();
+        ctx.moveTo(14, 0); ctx.lineTo(10, -12); ctx.lineTo(3, -3); ctx.fill();
+        break;
+      case 'straw':
+        ctx.beginPath();
+        ctx.ellipse(0, 1, 23, 5.5, 0, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.beginPath();
+        ctx.arc(0, 1, 14, Math.PI, 0);
+        ctx.fill();
+        ctx.fillStyle = '#ef5350';
+        ctx.fillRect(-13, -2, 26, 3);
+        break;
+      case 'ribbon':
+        ctx.beginPath();
+        ctx.moveTo(0, -2); ctx.lineTo(-14, -10); ctx.lineTo(-12, 3); ctx.closePath(); ctx.fill();
+        ctx.beginPath();
+        ctx.moveTo(0, -2); ctx.lineTo(14, -10); ctx.lineTo(12, 3); ctx.closePath(); ctx.fill();
+        ctx.beginPath();
+        ctx.arc(0, -2, 4.5, 0, Math.PI * 2);
+        ctx.fill();
+        break;
+      case 'bear':
+        ctx.beginPath();
+        ctx.arc(-12, -4, 6.5, 0, Math.PI * 2);
+        ctx.arc(12, -4, 6.5, 0, Math.PI * 2);
+        ctx.fill();
+        break;
+      default:
+        ctx.beginPath();
+        ctx.ellipse(0, -2, 17, 8.5, -0.1, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.fillStyle = '#fff59d';
+        ctx.beginPath();
+        ctx.arc(9.5, -4, 3.4, 0, Math.PI * 2);
+        ctx.fill();
+        break;
+    }
+    ctx.restore();
+  }
+
+  // --- Large, Crystal-Clear Craving Speech Bubble with Color-Coded Rim & Giant Sushi Drawing! ---
+  function drawCustomerBubble(s) {
+    if (s.enterProgress < 0.85 || s.state !== 'waiting') return;
+
+    const side = Math.cos(s.theta) >= 0 ? 1 : -1;
+    let bx = s.x + side * 66;
+    let by = s.y - 30;
+    bx = clamp(bx, 54, PANEL_X - 54);
+    by = clamp(by, 206, 772);
+
+    const isSweet = speedNorm >= SWEET_MIN && speedNorm < DANGER_MIN;
+    const bounce = s.excited > 0.2 ? Math.sin(worldTime * 14) * 4 : Math.sin(worldTime * 3 + s.index) * 1.8;
+    const sc = s.bubblePop * (1 + s.excited * 0.12);
+    const sushiInfo = SUSHI_TYPES[s.wantedType % SUSHI_TYPES.length];
+
+    ctx.save();
+    ctx.translate(bx, by + bounce);
+    ctx.scale(sc, sc);
+
+    //Bubble drop shadow
+    ctx.fillStyle = 'rgba(25, 12, 4, 0.22)';
+    ctx.beginPath();
+    ctx.arc(0, 4, 35, 0, Math.PI * 2);
+    ctx.fill();
+
+    // Pointer tail dots toward customer
+    ctx.fillStyle = '#ffffff';
+    ctx.strokeStyle = sushiInfo.rim;
+    ctx.lineWidth = 2;
+    ctx.beginPath();
+    ctx.arc(-side * 31, 13, 6.5, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.stroke();
+
+    // Large White Craving Bubble (Radius 34px instead of 25px -> nearly 2x area!)
+    // Color-coded outer border matches the sushi's rim color for instant visual matching!
+    ctx.fillStyle = '#ffffff';
+    ctx.strokeStyle = (s.excited > 0.25 && isSweet) ? '#ffb300' : sushiInfo.rim;
+    ctx.lineWidth = (s.excited > 0.25) ? 4.8 : 3.6;
+    ctx.beginPath();
+    ctx.arc(0, 0, 34, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.stroke();
+
+    // Subtle tinted halo inside bubble
+    ctx.fillStyle = sushiInfo.inner;
+    ctx.beginPath();
+    ctx.arc(0, 0, 29, 0, Math.PI * 2);
+    ctx.fill();
+
+    // Big, crisp sushi artwork inside the bubble (scale 1.28!)
+    drawSushiPlate(s.wantedType, 0, 4, 1.28, 0, false);
+
+    ctx.restore();
+  }
+
+  // --- Draw Enlarged Belt Plates & Mid-Air Flyers ---
+  function drawBeltSushiPlates() {
+    const drawList = beltPlates.map(p => {
+      const radialTilt = p.instability * 15;
+      const pos = beltPos(p.theta, radialTilt);
+      return { p, x: pos.x, y: pos.y };
+    }).sort((a, b) => a.y - b.y);
+
+    drawList.forEach(({ p, x, y }) => {
+      const px = lerp(BELT.cx, x, p.spawnT);
+      const py = lerp(BELT.cy - 10, y, p.spawnT) - Math.sin(p.spawnT * Math.PI) * 26 - p.hopY;
+
+      let wobbleRot = 0;
+      if (p.instability > 0.08 || p.chainGlow > 0.08) {
+        wobbleRot = Math.sin(p.wobblePhase) * Math.max(p.instability, p.chainGlow * 0.7) * 0.48;
+      }
+
+      // Vivid Chain-Reaction Rattle Ring so child clearly sees nearby plates shaking & ready to fly!
+      if (p.chainGlow > 0.08 || p.instability > 0.42) {
+        const glowA = Math.max(p.chainGlow * 0.75, (p.instability - 0.35) * 0.9);
+        ctx.fillStyle = `rgba(255, 145, 0, ${clamp(glowA, 0, 0.82)})`;
+        ctx.beginPath();
+        ctx.ellipse(px, py + 3, 35, 22, 0, 0, Math.PI * 2);
+        ctx.fill();
+      }
+
+      // Enlarged sushi plate on the belt (scale 1.08) for crystal-clear type recognition!
+      drawSushiPlate(p.type, px, py, 1.08, wobbleRot, true);
+
+      // Bold comic shake lines when wobbling from high speed or chain impact!
+      if (p.instability > 0.45 || p.chainGlow > 0.25) {
+        ctx.strokeStyle = p.instability > 0.65 ? '#ff1744' : '#ff9100';
+        ctx.lineWidth = 2.6;
+        const j = Math.sin(worldTime * 36 + p.theta) * 3.5;
+        ctx.beginPath();
+        ctx.moveTo(px - 31, py - 11 + j);
+        ctx.lineTo(px - 39, py - 17 + j);
+        ctx.moveTo(px + 31, py - 11 - j);
+        ctx.lineTo(px + 39, py - 17 - j);
+        ctx.stroke();
+      }
+    });
+  }
+
+  function drawFlyingPlates() {
+    midAirFlyers.forEach(f => {
+      const x = lerp(f.x0, f.tx, f.t);
+      const y = lerp(f.y0, f.ty, f.t) - Math.sin(f.t * Math.PI) * f.arcH;
+      const sc = 1.05 + Math.sin(f.t * Math.PI) * 0.35;
+      drawSushiPlate(f.type, x, y, sc, f.t * f.spin, true);
+    });
+
+    flyingToTower.forEach(ft => {
+      const x = lerp(ft.x0, ft.tx, ft.t);
+      const y = lerp(ft.y0, ft.ty, ft.t) - Math.sin(ft.t * Math.PI) * 95;
+      ctx.save();
+      ctx.translate(x, y);
+      ctx.fillStyle = ft.rim;
+      ctx.beginPath();
+      ctx.ellipse(0, 0, 20, 8.5, 0, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.fillStyle = ft.inner;
+      ctx.beginPath();
+      ctx.ellipse(0, -1, 14, 5, 0, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.restore();
+    });
+  }
+
+  // --- Slim Right Alcove (Only 88px wide = 7.4% of screen!): Mute Button + Tall Eaten Plate Pagoda Tower ---
+  function drawSlimRightTowerAlcove() {
+    ctx.fillStyle = '#4a2c16';
+    ctx.fillRect(PANEL_X, 0, VW - PANEL_X, VH);
+    ctx.fillStyle = '#684125';
+    drawRoundedRect(PANEL_X + 6, 8, VW - PANEL_X - 12, VH - 16, 12);
+    ctx.fill();
+    ctx.strokeStyle = '#96623c';
+    ctx.lineWidth = 2;
+    ctx.stroke();
+
+    // Top-Right Mute Speaker Button
+    ctx.save();
+    ctx.translate(MUTE_BTN.x, MUTE_BTN.y);
+    ctx.fillStyle = 'rgba(255, 245, 225, 0.20)';
+    ctx.beginPath();
+    ctx.arc(0, 0, MUTE_BTN.r, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.fillStyle = '#ffe0b2';
+    ctx.beginPath();
+    ctx.moveTo(-8, -4);
+    ctx.lineTo(-3, -4);
+    ctx.lineTo(3, -9);
+    ctx.lineTo(3, 9);
+    ctx.lineTo(-3, 4);
+    ctx.lineTo(-8, 4);
+    ctx.closePath();
+    ctx.fill();
+    if (Sound.isMuted()) {
+      ctx.strokeStyle = '#ff8a80';
+      ctx.lineWidth = 2.5;
+      ctx.beginPath();
+      ctx.moveTo(6, -5); ctx.lineTo(13, 5);
+      ctx.moveTo(13, -5); ctx.lineTo(6, 5);
+      ctx.stroke();
+    } else {
+      ctx.strokeStyle = '#ffe0b2';
+      ctx.lineWidth = 2;
+      ctx.beginPath();
+      ctx.arc(4, 0, 6, -0.7, 0.7);
+      ctx.stroke();
+      ctx.beginPath();
+      ctx.arc(4, 0, 10, -0.7, 0.7);
+      ctx.stroke();
+    }
+    ctx.restore();
+
+    // Spin Taiko Medallion at top of slim alcove
+    drawSpinMedallion(1136, 104, 28);
+
+    // Tall Eaten Plate Pagoda Tower!
+    drawPagodaTower(1138, 774);
+  }
+
+  function drawMoodMiniIcon(moodId, x, y, sc = 1) {
+    ctx.save();
+    ctx.translate(x, y);
+    ctx.scale(sc, sc);
+    if (moodId === 0) {
+      ctx.fillStyle = '#ffb300';
+      ctx.beginPath();
+      ctx.arc(0, 0, 11, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.strokeStyle = '#ffb300';
+      ctx.lineWidth = 2.4;
+      for (let i = 0; i < 8; i++) {
+        const a = (i * Math.PI) / 4;
+        ctx.beginPath();
+        ctx.moveTo(Math.cos(a) * 14, Math.sin(a) * 14);
+        ctx.lineTo(Math.cos(a) * 19, Math.sin(a) * 19);
+        ctx.stroke();
+      }
+    } else if (moodId === 1) {
+      ctx.fillStyle = '#ff5722';
+      ctx.beginPath();
+      ctx.arc(0, 4, 13, Math.PI, 0);
+      ctx.fill();
+      ctx.strokeStyle = '#ffa726';
+      ctx.lineWidth = 2.5;
+      ctx.beginPath();
+      ctx.moveTo(-18, 5); ctx.lineTo(18, 5);
+      ctx.moveTo(-12, 10); ctx.lineTo(12, 10);
+      ctx.stroke();
+    } else {
+      ctx.fillStyle = '#ff5252';
+      ctx.beginPath();
+      ctx.ellipse(-3, 2, 9, 11, 0, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.fillStyle = '#fff59d';
+      ctx.fillRect(-10, -1, 14, 6);
+      ctx.beginPath();
+      ctx.arc(11, -9, 6, 0, Math.PI * 2);
+      ctx.fill();
+    }
+    ctx.restore();
+  }
+
+  function drawSpinMedallion(cx, cy, r) {
+    const isHolding = activePointers.size > 0;
+    const isSweet = speedNorm >= SWEET_MIN && speedNorm < DANGER_MIN;
+    const isDanger = speedNorm >= DANGER_MIN;
+
+    ctx.save();
+    ctx.translate(cx, cy);
+    const sc = isHolding ? 0.93 : 1.0 + Math.sin(worldTime * 3) * 0.03;
+    ctx.scale(sc, sc);
+
+    ctx.fillStyle = isDanger ? '#ff5252' : isSweet ? '#ffd54f' : '#81c784';
+    ctx.beginPath();
+    ctx.arc(0, 0, r, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.lineWidth = 3.2;
+    ctx.strokeStyle = '#fff8e1';
+    ctx.stroke();
+
+    ctx.rotate(beltPhase * 1.4);
+    ctx.strokeStyle = '#3e2723';
+    ctx.lineWidth = 3.2;
+    for (let i = 0; i < 2; i++) {
+      ctx.save();
+      ctx.rotate(i * Math.PI);
+      ctx.beginPath();
+      ctx.arc(0, 0, r * 0.56, 0.2, Math.PI * 0.78);
+      ctx.stroke();
+      const tipA = Math.PI * 0.78;
+      const tx = Math.cos(tipA) * r * 0.56;
+      const ty = Math.sin(tipA) * r * 0.56;
+      ctx.fillStyle = '#3e2723';
+      ctx.beginPath();
+      ctx.moveTo(tx, ty);
+      ctx.lineTo(tx + 7, ty - 2);
+      ctx.lineTo(tx + 2, ty + 7);
+      ctx.closePath();
+      ctx.fill();
+      ctx.restore();
+    }
+    ctx.restore();
+  }
+
+  function drawPagodaTower(baseX, baseY) {
+    ctx.fillStyle = '#432816';
+    drawRoundedRect(baseX - 7, 156, 14, baseY - 152, 6);
+    ctx.fill();
+
+    ctx.fillStyle = festivalTier > 0 ? '#ffd54f' : '#b87a44';
+    drawRoundedRect(baseX - 30, baseY, 60, 15, 5);
+    ctx.fill();
+    if (festivalTier > 0) {
+      for (let t = 0; t < Math.min(3, festivalTier); t++) {
+        drawStarShape(baseX - 15 + t * 15, baseY + 7.5, 5, '#ff6f00');
+      }
+    }
+
+    // 4 Guest-Unlock Milestone Badges projecting cleanly onto the tower edge
+    for (let m = 0; m < TOWER_MILESTONES.length; m++) {
+      const fy = getMilestoneFlagY(m);
+      const reached = unlockedCount > m || eatenPlatesTotal >= TOWER_MILESTONES[m];
+
+      ctx.strokeStyle = reached ? '#ffd54f' : 'rgba(255, 235, 205, 0.35)';
+      ctx.lineWidth = 2;
+      ctx.setLineDash([4, 3]);
+      ctx.beginPath();
+      ctx.moveTo(baseX - 34, fy);
+      ctx.lineTo(baseX + 28, fy);
+      ctx.stroke();
+      ctx.setLineDash([]);
+
+      ctx.save();
+      ctx.translate(baseX - 32, fy);
+      ctx.fillStyle = reached ? '#ffd54f' : '#6d4c41';
+      ctx.strokeStyle = reached ? '#fffde7' : '#a1887f';
+      ctx.lineWidth = 2;
+      ctx.beginPath();
+      ctx.arc(0, 0, 12, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.stroke();
+
+      ctx.fillStyle = reached ? '#4e342e' : '#bcaaa4';
+      ctx.beginPath();
+      ctx.arc(0, -2.5, 4.2, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.beginPath();
+      ctx.arc(0, 7, 6, Math.PI, 0);
+      ctx.fill();
+      ctx.restore();
+    }
+
+    // Stacked Eaten Plates on the Pagoda Tower!
+    for (let i = 0; i < towerPlates.length; i++) {
+      const tp = towerPlates[i];
+      const py = baseY - 6 - i * 11.4 - tp.bounce * 7;
+      ctx.fillStyle = 'rgba(25, 12, 5, 0.25)';
+      ctx.beginPath();
+      ctx.ellipse(baseX, py + 3, 24, 7.2, 0, 0, Math.PI * 2);
+      ctx.fill();
+
+      ctx.fillStyle = tp.rim;
+      ctx.beginPath();
+      ctx.ellipse(baseX, py, 23, 7.2, 0, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.strokeStyle = '#ffffff';
+      ctx.lineWidth = 1.2;
+      ctx.stroke();
+
+      ctx.fillStyle = tp.inner;
+      ctx.beginPath();
+      ctx.ellipse(baseX, py - 1.2, 15, 4.0, 0, 0, Math.PI * 2);
+      ctx.fill();
+    }
+  }
+
+  function drawStarShape(x, y, r, col) {
+    ctx.save();
+    ctx.translate(x, y);
+    ctx.fillStyle = col;
+    ctx.beginPath();
+    for (let i = 0; i < 10; i++) {
+      const rad = i % 2 === 0 ? r : r * 0.45;
+      const a = -Math.PI / 2 + (i * Math.PI) / 5;
+      if (i === 0) ctx.moveTo(Math.cos(a) * rad, Math.sin(a) * rad);
+      else ctx.lineTo(Math.cos(a) * rad, Math.sin(a) * rad);
+    }
+    ctx.closePath();
+    ctx.fill();
+    ctx.restore();
+  }
+
+  // --- Effects, Finger Trails, & Gentle Pictorial First-Touch Hint ---
+  function drawParticlesAndHints() {
+    fingerTrails.forEach(tr => {
+      const alpha = 1 - tr.life / tr.maxLife;
+      ctx.fillStyle = `rgba(255, 230, 128, ${alpha * 0.55})`;
+      ctx.beginPath();
+      ctx.arc(tr.x, tr.y, tr.r * (0.6 + alpha * 0.6), 0, Math.PI * 2);
+      ctx.fill();
+    });
+
+    particles.forEach(pt => {
+      const alpha = 1 - pt.life / pt.maxLife;
+      ctx.save();
+      ctx.globalAlpha = clamp(alpha, 0, 1);
+      if (pt.shape === 'star') {
+        drawStarShape(pt.x, pt.y, pt.size, pt.col);
+      } else if (pt.shape === 'heart') {
+        ctx.translate(pt.x, pt.y);
+        ctx.fillStyle = pt.col;
+        const s = pt.size * 0.55;
+        ctx.beginPath();
+        ctx.moveTo(0, s);
+        ctx.bezierCurveTo(-s * 2, -s * 0.6, -s, -s * 2, 0, -s * 0.7);
+        ctx.bezierCurveTo(s, -s * 2, s * 2, -s * 0.6, 0, s);
+        ctx.fill();
+      } else {
+        ctx.fillStyle = pt.col;
+        ctx.beginPath();
+        ctx.arc(pt.x, pt.y, pt.size * 0.6, 0, Math.PI * 2);
+        ctx.fill();
+      }
+      ctx.restore();
+    });
+
+    if (!hasEverTouched) {
+      const a = worldTime * 2.2;
+      const hx = BELT.cx + Math.cos(a) * 200;
+      const hy = BELT.cy + Math.sin(a) * 114;
+      const pulse = 0.5 + 0.5 * Math.sin(worldTime * 5);
+
+      ctx.save();
+      ctx.globalAlpha = 0.76;
+      ctx.strokeStyle = '#fff59d';
+      ctx.lineWidth = 3.2;
+      ctx.beginPath();
+      ctx.arc(hx, hy, 19 + pulse * 8, 0, Math.PI * 2);
+      ctx.stroke();
+
+      ctx.translate(hx + 8, hy + 10);
+      ctx.fillStyle = '#ffffff';
+      ctx.strokeStyle = '#5d4037';
+      ctx.lineWidth = 2.2;
+      drawRoundedRect(-9, -4, 18, 20, 7);
+      ctx.fill();
+      ctx.stroke();
+      drawRoundedRect(-4, -17, 8, 16, 4);
+      ctx.fill();
+      ctx.stroke();
+      ctx.restore();
+    }
+  }
+
+  // --- Main Render Loop ---
+  function render() {
+    ctx.save();
+    ctx.scale(dpr, dpr);
+
+    const mood = getMoodColors();
+
+    const sx = tableShake > 0.1 ? (Math.sin(worldTime * 55) * tableShake) : 0;
+    const sy = tableShake > 0.1 ? (Math.cos(worldTime * 48) * tableShake * 0.6) : 0;
+
+    ctx.save();
+    ctx.translate(sx, sy);
+
+    // 1. Wide Shop Wall, Floor, Scenic Windows (Day/Sunset/Night), 20+ Decorations, Lanterns & Ceiling Collection!
+    drawBackgroundAndDecor(mood);
+
+    // 2. Prominent Bright Horizontal Speed Meter + Shift Clock + Guest Crowd Strip inside the upper shop scene!
+    drawTopSceneHUD();
+
+    // 3. Back-row Enlarged Customers
+    const backSeats = seats.filter(s => s.y < BELT.cy).sort((a, b) => a.y - b.y);
+    const frontSeats = seats.filter(s => s.y >= BELT.cy).sort((a, b) => a.y - b.y);
+
+    backSeats.forEach(drawCustomer);
+
+    // 4. Kaiten-Zushi Counter, Moving Belt, Chain Arcs, Chef, & Steaming Tea
+    drawCounterAndBelt();
+
+    // 5. Large, Distinct Sushi Plates riding on the Belt
+    drawBeltSushiPlates();
+
+    // 6. Front-row Enlarged Customers
+    frontSeats.forEach(drawCustomer);
+
+    // 7. Big, Color-Coded Customer Craving Speech Bubbles
+    seats.forEach(drawCustomerBubble);
+
+    // 8. Mid-air Flying Plates (To Hats, Chochin Lanterns, Ceiling Shelf, & Pagoda Tower)
+    drawFlyingPlates();
+
+    ctx.restore();
+
+    // 9. Slim 88px Right Alcove (Mute Icon, Spin Medallion, & Tall Eaten-Plate Pagoda Tower)
+    drawSlimRightTowerAlcove();
+
+    // 10. Sparkles, Finger Trails, & First-Touch Picture Hint
+    drawParticlesAndHints();
+
+    ctx.restore();
+  }
+
+  // --- Animation Frame Loop with strict dt >= 0 clamping ---
+  let lastTime = performance.now();
+  function frame(now) {
+    const dt = Math.max(0, Math.min(0.05, (now - lastTime) / 1000));
+    lastTime = now;
+    update(dt);
+    render();
+    requestAnimationFrame(frame);
+  }
+  requestAnimationFrame(frame);
+})();
+</script>
+</body>
+</html>
