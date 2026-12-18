@@ -1,0 +1,3672 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no, viewport-fit=cover">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<title>忖度魔王、ちょうど倒される</title>
+<style>
+  * {
+    box-sizing: border-box;
+    margin: 0;
+    padding: 0;
+    user-select: none;
+    -webkit-user-select: none;
+    -webkit-touch-callout: none;
+  }
+  html, body {
+    width: 100%;
+    height: 100%;
+    overflow: hidden;
+    background: #1a233a;
+    touch-action: none;
+    font-family: "Hiragino Maru Gothic ProN", "Rounded Mplus 1c", sans-serif;
+  }
+  canvas {
+    display: block;
+    width: 100vw;
+    height: 100vh;
+    touch-action: none;
+  }
+</style>
+</head>
+<body>
+<canvas id="gameCanvas"></canvas>
+<script>
+(() => {
+  'use strict';
+
+  const canvas = document.getElementById('gameCanvas');
+  const ctx = canvas.getContext('2d');
+
+  // iPad Pro 横画面比率に合わせた設計解像度
+  const W = 1280;
+  const H = 860;
+  let viewScale = 1;
+  let viewOffsetX = 0;
+  let viewOffsetY = 0;
+  let dpr = 1;
+
+  function resize() {
+    dpr = Math.min(window.devicePixelRatio || 1, 2);
+    const cw = window.innerWidth;
+    const ch = window.innerHeight;
+    canvas.width = Math.floor(cw * dpr);
+    canvas.height = Math.floor(ch * dpr);
+    viewScale = Math.min(cw / W, ch / H);
+    viewOffsetX = (cw - W * viewScale) / 2;
+    viewOffsetY = (ch - H * viewScale) / 2;
+  }
+  window.addEventListener('resize', resize);
+  resize();
+
+  function toWorld(clientX, clientY) {
+    return {
+      x: (clientX - viewOffsetX) / viewScale,
+      y: (clientY - viewOffsetY) / viewScale
+    };
+  }
+
+  // =========================================================================
+  // WebAudio 手続きサウンドエンジン (外部リソース不使用・優しい音色)
+  // =========================================================================
+  const SFX = (() => {
+    let actx = null;
+    let muted = false;
+
+    function init() {
+      if (!actx) {
+        const AC = window.AudioContext || window.webkitAudioContext;
+        if (AC) actx = new AC();
+      }
+      if (actx && actx.state === 'suspended') {
+        actx.resume().catch(() => {});
+      }
+    }
+
+    function tone(freq, dur, type = 'sine', vol = 0.14, delay = 0, slideTo = null) {
+      if (muted || !actx) return;
+      try {
+        const t0 = actx.currentTime + delay;
+        const osc = actx.createOscillator();
+        const gain = actx.createGain();
+        osc.type = type;
+        osc.frequency.setValueAtTime(freq, t0);
+        if (slideTo !== null) {
+          osc.frequency.exponentialRampToValueAtTime(Math.max(20, slideTo), t0 + dur);
+        }
+        gain.gain.setValueAtTime(0.0001, t0);
+        gain.gain.linearRampToValueAtTime(vol, t0 + Math.min(0.02, dur * 0.25));
+        gain.gain.exponentialRampToValueAtTime(0.0001, t0 + dur);
+        osc.connect(gain);
+        gain.connect(actx.destination);
+        osc.start(t0);
+        osc.stop(t0 + dur + 0.02);
+      } catch (e) {}
+    }
+
+    return {
+      init,
+      isMuted: () => muted,
+      toggleMute: () => {
+        init();
+        muted = !muted;
+        if (!muted) tone(523.25, 0.15, 'triangle', 0.15);
+      },
+      pickup: () => tone(440, 0.09, 'sine', 0.14, 0, 587),
+      place: (idx = 0) => {
+        const notes = [523.25, 587.33, 659.25, 698.46, 783.99, 880, 987.77, 1046.5];
+        const f = notes[idx % notes.length];
+        tone(f, 0.14, 'triangle', 0.16, 0, f * 1.04);
+      },
+      returnCard: () => tone(520, 0.1, 'sine', 0.12, 0, 360),
+      clearAll: () => {
+        tone(659, 0.08, 'triangle', 0.13, 0);
+        tone(523, 0.08, 'triangle', 0.13, 0.06);
+        tone(392, 0.14, 'triangle', 0.13, 0.12);
+      },
+      preview: () => {
+        tone(659.25, 0.1, 'sine', 0.11, 0);
+        tone(880, 0.16, 'sine', 0.11, 0.07);
+      },
+      startMarch: () => {
+        const seq = [523.25, 659.25, 783.99, 1046.5];
+        seq.forEach((f, i) => tone(f, 0.16, 'triangle', 0.15, i * 0.09));
+      },
+      step: () => tone(240, 0.055, 'sine', 0.07, 0, 180),
+      hit: () => {
+        tone(320, 0.09, 'triangle', 0.15, 0, 150);
+        tone(540, 0.06, 'sine', 0.1, 0.01, 260);
+      },
+      enemyHit: () => tone(210, 0.11, 'triangle', 0.15, 0, 110),
+      shieldBlock: () => {
+        tone(880, 0.12, 'sine', 0.14, 0, 1174);
+        tone(1318, 0.15, 'triangle', 0.1, 0.03);
+      },
+      breakEquip: () => {
+        tone(987, 0.08, 'triangle', 0.13, 0, 740);
+        tone(740, 0.1, 'triangle', 0.12, 0.06, 493);
+        tone(493, 0.14, 'sine', 0.1, 0.12, 330);
+      },
+      equip: () => {
+        tone(587.33, 0.1, 'triangle', 0.14, 0);
+        tone(783.99, 0.1, 'triangle', 0.14, 0.07);
+        tone(1174.66, 0.22, 'triangle', 0.15, 0.14);
+      },
+      heal: () => {
+        tone(523.25, 0.16, 'sine', 0.13, 0);
+        tone(659.25, 0.18, 'sine', 0.13, 0.08);
+        tone(783.99, 0.25, 'sine', 0.14, 0.16);
+        tone(1046.5, 0.3, 'sine', 0.12, 0.24);
+      },
+      levelUp: () => {
+        const notes = [523.25, 659.25, 783.99, 1046.5, 1318.5];
+        notes.forEach((f, i) => tone(f, 0.18, 'triangle', 0.16, i * 0.07));
+      },
+      fail: () => {
+        tone(440, 0.18, 'sine', 0.13, 0, 392);
+        tone(392, 0.18, 'sine', 0.13, 0.16, 349);
+        tone(330, 0.32, 'sine', 0.13, 0.32, 261);
+      },
+      victory: () => {
+        const notes = [523.25, 659.25, 783.99, 1046.5, 987.77, 1046.5, 1318.5];
+        const times = [0, 0.1, 0.2, 0.32, 0.48, 0.6, 0.75];
+        notes.forEach((f, i) => tone(f, 0.26, 'triangle', 0.17, times[i]));
+      },
+      firework: () => {
+        const base = 520 + Math.random() * 480;
+        tone(base, 0.12, 'sine', 0.09, 0, base * 1.45);
+        tone(base * 1.25, 0.18, 'triangle', 0.08, 0.06, base * 0.85);
+      },
+      crownChime: () => {
+        tone(1046.5, 0.14, 'sine', 0.13, 0);
+        tone(1318.5, 0.22, 'sine', 0.13, 0.08);
+      }
+    };
+  })();
+
+  // =========================================================================
+  // カードカタログ定義 (全カード重複なし！強さを体の大きさ bodyScale と色で明確に描き分け)
+  // 手下10種 (小緑→中黄橙→大赤紫) + しかけ7種 = 全17種すべて固有の絵！
+  // =========================================================================
+  const CARD_DB = {
+    // --- 弱い手下 (小さい体 0.70〜0.80 & 爽やかな水色・黄緑フレーム) ---
+    slime: {
+      id: 'slime', kind: 'monster', tier: 1, bodyScale: 0.70,
+      frame: '#3ec182', bg: '#e8fcf0', hp: 2, atk: 1, stars: 1, powerIcons: 1
+    },
+    sprout: {
+      id: 'sprout', kind: 'monster', tier: 1, bodyScale: 0.74,
+      frame: '#68c947', bg: '#effce8', hp: 3, atk: 1, stars: 1, powerIcons: 1
+    },
+    mushroom: {
+      id: 'mushroom', kind: 'monster', tier: 1, bodyScale: 0.80,
+      frame: '#80c938', bg: '#f3fce6', hp: 4, atk: 2, stars: 1, powerIcons: 1
+    },
+    goldslime: {
+      id: 'goldslime', kind: 'monster', tier: 1, bodyScale: 0.76,
+      frame: '#f4b41a', bg: '#fffbe0', hp: 2, atk: 1, stars: 2, powerIcons: 1, bonus: true
+    },
+
+    // --- 中くらいの手下 (中サイズ 0.94〜1.10 & 黄色・オレンジフレーム) ---
+    bat: {
+      id: 'bat', kind: 'monster', tier: 2, bodyScale: 0.94,
+      frame: '#f2b705', bg: '#fff9e2', hp: 5, atk: 2, stars: 1, powerIcons: 2
+    },
+    knight: {
+      id: 'knight', kind: 'monster', tier: 3, bodyScale: 1.04,
+      frame: '#f58a1f', bg: '#fff2e2', hp: 8, atk: 3, stars: 2, powerIcons: 3
+    },
+    wolf: {
+      id: 'wolf', kind: 'monster', tier: 3, bodyScale: 1.10,
+      frame: '#f26a1b', bg: '#ffede2', hp: 10, atk: 3, stars: 2, powerIcons: 3
+    },
+
+    // --- 強い手下 (大きな体 1.24〜1.42 & 赤・濃紫フレーム) ---
+    golem: {
+      id: 'golem', kind: 'monster', tier: 4, bodyScale: 1.25,
+      frame: '#e03e36', bg: '#ffe8e6', hp: 12, atk: 4, stars: 2, powerIcons: 4
+    },
+    mage: {
+      id: 'mage', kind: 'monster', tier: 4, bodyScale: 1.30,
+      frame: '#b538d9', bg: '#fae8ff', hp: 14, atk: 5, stars: 2, powerIcons: 5
+    },
+    dragon: {
+      id: 'dragon', kind: 'monster', tier: 5, bodyScale: 1.42,
+      frame: '#c9184a', bg: '#ffe3ec', hp: 18, atk: 6, stars: 3, powerIcons: 6
+    },
+
+    // --- しかけ・宝箱・回復アイテム (全7種すべて別の絵！) ---
+    fruit: {
+      id: 'fruit', kind: 'heal', heal: 5, bodyScale: 0.95,
+      frame: '#32b5e8', bg: '#e6f8ff'
+    },
+    berry: {
+      id: 'berry', kind: 'heal', heal: 6, bodyScale: 0.96,
+      frame: '#4397f0', bg: '#eaf3ff', bonus: true
+    },
+    spring: {
+      id: 'spring', kind: 'fullheal', bodyScale: 1.0,
+      frame: '#2389da', bg: '#e3f3ff'
+    },
+    inn: {
+      id: 'inn', kind: 'inn', maxHpBonus: 2, bodyScale: 1.04,
+      frame: '#1ca39e', bg: '#e3fbf8'
+    },
+    sword: {
+      id: 'sword', kind: 'sword', atkBuff: 3, uses: 3, bodyScale: 1.0,
+      frame: '#e8a308', bg: '#fff8db'
+    },
+    rainbowSword: {
+      id: 'rainbowSword', kind: 'sword', atkBuff: 4, uses: 3, bodyScale: 1.05,
+      frame: '#ef476f', bg: '#ffeaf1', bonus: true
+    },
+    shield: {
+      id: 'shield', kind: 'shield', defBuff: 2, uses: 3, bodyScale: 1.0,
+      frame: '#d9930d', bg: '#fff6d6'
+    }
+  };
+
+  // =========================================================================
+  // 3段階の城ステージ定義 (重複カード0枚！城が進むたびに新しい強い手下が明確に登場)
+  // =========================================================================
+  const STAGES = [
+    {
+      index: 0,
+      slotsCount: 6,
+      bossHp: 14,
+      bossAtk: 4,
+      bossPowerIcons: 4,
+      // 城1: 手下6種(スライム,ふたば,キノコ,コウモリ,騎士,ゴーレム) + しかけ4種 = 10枚すべて別絵！
+      baseCards: ['slime', 'sprout', 'mushroom', 'bat', 'knight', 'golem', 'sword', 'shield', 'fruit', 'spring'],
+      newMonsters: []
+    },
+    {
+      index: 1,
+      slotsCount: 7,
+      bossHp: 21,
+      bossAtk: 5,
+      bossPowerIcons: 5,
+      // 城2: 新たに『炎オオカミ』『星魔導士』『宿屋』が新登場！(手下8種 + しかけ3種 + 冠ボーナス)
+      baseCards: ['slime', 'sprout', 'mushroom', 'bat', 'knight', 'wolf', 'golem', 'mage', 'sword', 'shield', 'inn'],
+      newMonsters: ['wolf', 'mage']
+    },
+    {
+      index: 2,
+      slotsCount: 8,
+      bossHp: 29,
+      bossAtk: 6,
+      bossPowerIcons: 6,
+      // 城3: 新たに最大最強の『赤ドラゴン』が新登場！(手下9種 + しかけ3種 + 冠ボーナス)
+      baseCards: ['slime', 'sprout', 'mushroom', 'bat', 'knight', 'wolf', 'golem', 'mage', 'dragon', 'sword', 'shield', 'inn'],
+      newMonsters: ['dragon']
+    }
+  ];
+
+  // =========================================================================
+  // ゲーム状態管理
+  // =========================================================================
+  const PHASE = {
+    PLANNING: 'planning',
+    RUNNING: 'running',
+    FAILED: 'failed',
+    VICTORY: 'victory'
+  };
+
+  let currentStageIdx = 0;
+  let unlockedStageIdx = 0;
+  let phase = PHASE.PLANNING;
+  let fastForward = false;
+
+  // 溜まるもの1: ちょうど倒された回数の冠コレクション
+  const crowns = [];
+  // 溜まるもの2: 勇者が集めた剣・盾・実・泉・宿屋の記録帯
+  const itemHistory = [];
+
+  let deckCards = [];
+  let roadSlots = [];
+
+  // 勇者ステータス (野原と道を広げた新レイアウトに合わせて中央Y=458付近を行進)
+  const hero = {
+    x: 108,
+    y: 446,
+    level: 1,
+    stars: 0,
+    hp: 6,
+    maxHp: 6,
+    atk: 2,
+    swordUses: 0,
+    swordBonus: 3,
+    swordRainbow: false,
+    shieldUses: 0,
+    shieldBonus: 2,
+    mood: 'happy',
+    hitShake: 0,
+    attackLunge: 0,
+    scalePop: 0,
+    hpPop: 0,
+    starPop: 0
+  };
+
+  // 魔王ステータス
+  const demon = {
+    x: 1114,
+    y: 422,
+    hp: 14,
+    maxHp: 14,
+    atk: 4,
+    mood: 'wait',
+    hitShake: 0,
+    attackLunge: 0,
+    koFall: 0
+  };
+
+  // 時間帯進行 (0.0: 明るい朝 → 0.5: 茜色の夕方 → 1.0: 満月と松明の夜)
+  let skyProgress = 0;
+  let targetSkyProgress = 0;
+  let worldTime = 0;
+  let idleTimer = 0;
+
+  // 演出エフェクト配列
+  const particles = [];
+  const flyingIcons = [];
+  const popBadges = []; // ハート減少・回復・星獲得がはっきり見えるポップアップ絵バッジ
+  let fireworkTimer = 0;
+  let victoryBannerPop = 0;
+  let lastVictoryPerfect = false;
+  let unlockedPreviewIds = [];
+  let newUnlockStage = false;
+  let stageIntroGlow = 0; // 次の城に進んだ直後、新しく増えた手下カードを光らせて強調
+
+  // 環境オブジェクト (雲・鳥・夜星・道沿いの木・花・旗・松明 38個以上)
+  const clouds = [];
+  const nightStars = [];
+  const birds = [];
+  const decorations = [];
+
+  function initEnvironment() {
+    clouds.length = 0;
+    for (let i = 0; i < 7; i++) {
+      clouds.push({
+        x: i * 205 + Math.random() * 70,
+        y: 84 + (i % 3) * 46 + Math.random() * 14,
+        speed: 11 + (i % 3) * 5,
+        size: 0.78 + (i % 3) * 0.22
+      });
+    }
+    nightStars.length = 0;
+    for (let i = 0; i < 42; i++) {
+      nightStars.push({
+        x: 24 + (i * 97) % 1230,
+        y: 66 + (i * 59) % 210,
+        r: 1.7 + (i % 3) * 1.0,
+        phase: i * 0.7
+      });
+    }
+    birds.length = 0;
+    for (let i = 0; i < 4; i++) {
+      birds.push({
+        x: 160 + i * 300,
+        y: 118 + i * 26,
+        speed: 28 + i * 6,
+        wingPhase: i * 1.8
+      });
+    }
+
+    // 道と広い野原を彩る飾りオブジェクト 40個 (木12本、花16株、旗6本、松明6基)
+    decorations.length = 0;
+    const treeXs = [44, 158, 252, 348, 444, 540, 636, 734, 830, 926, 1012, 1076];
+    treeXs.forEach((tx, idx) => {
+      decorations.push({
+        layer: 'back',
+        kind: idx % 2 === 0 ? 'roundTree' : 'pineTree',
+        x: tx,
+        y: 354 + Math.sin(idx * 1.5) * 18,
+        scale: 0.88 + (idx % 3) * 0.14,
+        phase: idx * 0.8
+      });
+    });
+
+    const flagXs = [225, 385, 545, 705, 865, 1005];
+    flagXs.forEach((fx, idx) => {
+      decorations.push({
+        layer: 'back',
+        kind: 'flag',
+        x: fx,
+        y: 382 + (idx % 2) * 10,
+        color: idx % 2 === 0 ? '#9b5de5' : '#f15bb5',
+        phase: idx * 0.9
+      });
+    });
+
+    const torchXs = [295, 460, 625, 785, 945, 1050];
+    torchXs.forEach((lx, idx) => {
+      decorations.push({
+        layer: 'back',
+        kind: 'torch',
+        x: lx,
+        y: 392,
+        phase: idx * 1.3
+      });
+    });
+
+    const flowerColors = ['#ff6b8b', '#ffd166', '#56cfe1', '#f79ad3', '#fff38a'];
+    for (let i = 0; i < 16; i++) {
+      const isBack = i % 2 === 0;
+      decorations.push({
+        layer: isBack ? 'back' : 'front',
+        kind: 'flower',
+        x: 75 + i * 74 + (i % 3) * 11,
+        y: isBack ? 398 + (i % 3) * 7 : 566 + (i % 4) * 24,
+        color: flowerColors[i % flowerColors.length],
+        phase: i * 0.6
+      });
+    }
+  }
+
+  // =========================================================================
+  // ステージ＆デッキ構築 (重複なし保証・冠コレクションが増えるほど新カード解禁！)
+  // =========================================================================
+  function getAvailableCardIds(stageIdx) {
+    const list = [...STAGES[stageIdx].baseCards];
+    const addUnique = (id) => {
+      if (!list.includes(id)) list.push(id);
+    };
+    if (crowns.length >= 1) {
+      addUnique(stageIdx === 0 ? 'berry' : 'fruit');
+    }
+    if (crowns.length >= 2) {
+      addUnique('goldslime');
+    }
+    if (crowns.length >= 3) {
+      addUnique('rainbowSword');
+    }
+    return list;
+  }
+
+  function setupStage(stageIdx, keepPlacements = false, highlightNew = false) {
+    currentStageIdx = stageIdx;
+    const st = STAGES[stageIdx];
+    phase = PHASE.PLANNING;
+    targetSkyProgress = 0;
+    stageIntroGlow = highlightNew ? 5.0 : 0;
+
+    const prevSlots = roadSlots.map(s => {
+      const c = deckCards.find(d => d.uid === s.cardUid);
+      return c ? c.typeId : null;
+    });
+
+    roadSlots = [];
+    const startX = 228;
+    const endX = 964;
+    const count = st.slotsCount;
+    const stepX = (endX - startX) / (count - 1);
+    for (let i = 0; i < count; i++) {
+      const archY = 472 + Math.sin((i / (count - 1)) * Math.PI) * 18;
+      roadSlots.push({
+        idx: i,
+        x: startX + stepX * i,
+        y: archY,
+        cardUid: null,
+        enemyHp: 0,
+        enemyMaxHp: 0,
+        hitShake: 0,
+        cleared: false
+      });
+    }
+
+    const newSet = new Set(st.newMonsters || []);
+    const cardIds = getAvailableCardIds(stageIdx);
+    deckCards = cardIds.map((typeId, idx) => ({
+      uid: idx + 1,
+      typeId,
+      isNewInStage: newSet.has(typeId) || CARD_DB[typeId].bonus,
+      slotIdx: -1,
+      homeX: 0,
+      homeY: 0,
+      x: 640,
+      y: 785
+    }));
+    layoutTrayHomes();
+
+    if (keepPlacements && prevSlots.length === count) {
+      prevSlots.forEach((tId, sIdx) => {
+        if (!tId) return;
+        const found = deckCards.find(c => c.typeId === tId && c.slotIdx === -1);
+        if (found) {
+          found.slotIdx = sIdx;
+          roadSlots[sIdx].cardUid = found.uid;
+        }
+      });
+    }
+
+    resetCharactersForPlanning();
+  }
+
+  // 下部カード置き場を低く細いコンパクト1列トレイ(画面高さの約16%)に配置！左右の余白を解消
+  function layoutTrayHomes() {
+    const total = deckCards.length;
+    const trayLeft = 148;
+    const trayRight = 1106;
+    const usableW = trayRight - trayLeft;
+    const stepX = total > 1 ? Math.min(82, usableW / (total - 1)) : 0;
+    const rowW = (total - 1) * stepX;
+    const centerX = (trayLeft + trayRight) / 2;
+
+    deckCards.forEach((c, i) => {
+      c.homeX = centerX - rowW / 2 + i * stepX;
+      c.homeY = 786;
+    });
+  }
+
+  function resetCharactersForPlanning() {
+    const st = STAGES[currentStageIdx];
+    hero.x = 108;
+    hero.y = 456;
+    hero.level = 1;
+    hero.stars = 0;
+    hero.maxHp = 6;
+    hero.hp = 6;
+    hero.atk = 2;
+    hero.swordUses = 0;
+    hero.swordRainbow = false;
+    hero.shieldUses = 0;
+    hero.mood = 'happy';
+    hero.hitShake = 0;
+    hero.attackLunge = 0;
+    hero.scalePop = 0;
+    hero.hpPop = 0;
+    hero.starPop = 0;
+
+    demon.x = 1110;
+    demon.y = 434;
+    demon.maxHp = st.bossHp;
+    demon.hp = st.bossHp;
+    demon.atk = st.bossAtk;
+    demon.mood = 'wait';
+    demon.hitShake = 0;
+    demon.attackLunge = 0;
+    demon.koFall = 0;
+
+    popBadges.length = 0;
+
+    roadSlots.forEach(s => {
+      s.cleared = false;
+      s.hitShake = 0;
+      if (s.cardUid) {
+        const card = deckCards.find(c => c.uid === s.cardUid);
+        const def = CARD_DB[card.typeId];
+        s.enemyMaxHp = def.hp || 0;
+        s.enemyHp = def.hp || 0;
+      } else {
+        s.enemyMaxHp = 0;
+        s.enemyHp = 0;
+      }
+    });
+  }
+
+  // =========================================================================
+  // バトル＆行進シーケンサ (HPハートの増減・星レベルアップ・夕方→夜の変化を明快に演出)
+  // =========================================================================
+  let simAction = null;
+
+  function startAdventure() {
+    if (phase !== PHASE.PLANNING) return;
+    SFX.init();
+    SFX.startMarch();
+    resetCharactersForPlanning();
+    phase = PHASE.RUNNING;
+    demon.mood = 'excited';
+    simAction = {
+      type: 'walkToSlot',
+      slotIdx: 0,
+      timer: 0
+    };
+  }
+
+  function returnToPlanning() {
+    SFX.returnCard();
+    phase = PHASE.PLANNING;
+    targetSkyProgress = 0;
+    simAction = null;
+    resetCharactersForPlanning();
+  }
+
+  function speedMult() {
+    return fastForward ? 2.0 : 1.0;
+  }
+
+  function spawnParticles(x, y, color, count = 12, spread = 130, shape = 'circle') {
+    for (let i = 0; i < count; i++) {
+      const ang = (Math.PI * 2 * i) / count + (Math.random() - 0.5) * 0.5;
+      const spd = (0.4 + Math.random() * 0.75) * spread;
+      particles.push({
+        x, y,
+        vx: Math.cos(ang) * spd,
+        vy: Math.sin(ang) * spd - 35,
+        color,
+        size: 5 + Math.random() * 6,
+        life: 0.55 + Math.random() * 0.35,
+        maxLife: 0.9,
+        shape
+      });
+    }
+  }
+
+  // 戦うたびにハートが減る・回復で増える・星が増える様子を頭上に大きくポップ表示
+  function spawnStatusPop(x, y, kind, count) {
+    const shown = Math.min(Math.max(1, count), 6);
+    for (let i = 0; i < shown; i++) {
+      popBadges.push({
+        kind, // 'lostHeart' | 'gainHeart' | 'levelStar'
+        x: x + (i - (shown - 1) / 2) * 20,
+        y: y - i * 4,
+        vy: kind === 'lostHeart' ? -75 : -92,
+        vx: (i - (shown - 1) / 2) * 26,
+        life: 0.95,
+        maxLife: 0.95
+      });
+    }
+  }
+
+  function spawnEquipShatter(x, y, isSword) {
+    SFX.breakEquip();
+    const col = isSword ? '#ffe066' : '#72ddf7';
+    for (let i = 0; i < 14; i++) {
+      const ang = Math.random() * Math.PI * 2;
+      const spd = 70 + Math.random() * 120;
+      particles.push({
+        x, y,
+        vx: Math.cos(ang) * spd,
+        vy: Math.sin(ang) * spd - 60,
+        color: i % 2 === 0 ? col : '#ffffff',
+        size: 7 + Math.random() * 5,
+        life: 0.7,
+        maxLife: 0.7,
+        shape: 'shard'
+      });
+    }
+  }
+
+  function addItemToHistory(typeId, fromX, fromY) {
+    const targetX = 820 + Math.min(itemHistory.length, 10) * 32;
+    const targetY = 34;
+    flyingIcons.push({
+      kind: 'historyItem',
+      typeId,
+      x: fromX,
+      y: fromY,
+      tx: targetX,
+      ty: targetY,
+      t: 0,
+      dur: 0.65,
+      onArrive: () => {
+        itemHistory.push({ typeId, pop: 1.0 });
+      }
+    });
+  }
+
+  function consumeHeroEquipAfterBattle() {
+    if (hero.swordUses > 0) {
+      hero.swordUses--;
+      if (hero.swordUses === 0) {
+        spawnEquipShatter(hero.x + 28, hero.y - 24, true);
+        hero.swordRainbow = false;
+      }
+    }
+    if (hero.shieldUses > 0) {
+      hero.shieldUses--;
+      if (hero.shieldUses === 0) {
+        spawnEquipShatter(hero.x - 24, hero.y - 20, false);
+      }
+    }
+  }
+
+  function grantStarsAndCheckLevel(starCount, fromX, fromY) {
+    for (let i = 0; i < starCount; i++) {
+      flyingIcons.push({
+        kind: 'expStar',
+        x: fromX + (i - (starCount - 1) / 2) * 22,
+        y: fromY - 24,
+        tx: hero.x,
+        ty: hero.y - 88,
+        t: -i * 0.12,
+        dur: 0.48,
+        onArrive: () => {
+          hero.stars++;
+          hero.starPop = 1.0;
+          if (hero.stars >= 2) {
+            hero.stars -= 2;
+            hero.level++;
+            hero.maxHp += 2;
+            hero.hp = Math.min(hero.maxHp, hero.hp + 2);
+            hero.atk += 1;
+            hero.scalePop = 1.0;
+            hero.hpPop = 1.0;
+            hero.starPop = 1.3;
+            SFX.levelUp();
+            spawnParticles(hero.x, hero.y - 36, '#ffd166', 20, 180, 'star');
+            spawnStatusPop(hero.x, hero.y - 105, 'levelStar', 1);
+            spawnStatusPop(hero.x, hero.y - 78, 'gainHeart', 2);
+          }
+        }
+      });
+    }
+  }
+
+  function updateHeroMood() {
+    if (hero.hp <= 0) {
+      hero.mood = 'ko';
+    } else if (hero.hp <= Math.max(2, Math.floor(hero.maxHp * 0.38))) {
+      hero.mood = 'pinch';
+    } else {
+      hero.mood = 'happy';
+    }
+  }
+
+  // 勇者のX位置と進行マスに応じて、朝(0.0) → 鮮やかな夕焼け(0.52) → 満月の夜(1.0) へ明確に段階変化！
+  function updateTargetSkyByHeroX() {
+    if (phase === PHASE.PLANNING) {
+      targetSkyProgress = 0;
+      return;
+    }
+    const norm = Math.max(0, Math.min(1, (hero.x - 130) / (985 - 130)));
+    // 道の前半〜中盤でくっきり茜色の夕方に、後半〜城前で深い夜空になるカーブ
+    targetSkyProgress = Math.pow(norm, 0.88);
+  }
+
+  function updateSimulation(dt) {
+    if (phase !== PHASE.RUNNING || !simAction) return;
+    const sdt = dt * speedMult();
+    const totalSlots = roadSlots.length;
+
+    updateTargetSkyByHeroX();
+
+    if (simAction.type === 'walkToSlot') {
+      const idx = simAction.slotIdx;
+      if (idx >= totalSlots) {
+        simAction = { type: 'walkToBoss', timer: 0 };
+        return;
+      }
+
+      const slot = roadSlots[idx];
+      const stopX = slot.cardUid ? slot.x - 58 : slot.x;
+      const stopY = slot.y - 12;
+      const dx = stopX - hero.x;
+      const dy = stopY - hero.y;
+      const dist = Math.hypot(dx, dy);
+      const walkSpeed = 225;
+
+      simAction.timer += sdt;
+      if (simAction.timer > 0.22) {
+        simAction.timer = 0;
+        SFX.step();
+      }
+
+      if (dist <= walkSpeed * sdt) {
+        hero.x = stopX;
+        hero.y = stopY;
+        if (!slot.cardUid) {
+          simAction = { type: 'walkToSlot', slotIdx: idx + 1, timer: 0 };
+        } else {
+          const card = deckCards.find(c => c.uid === slot.cardUid);
+          const def = CARD_DB[card.typeId];
+          if (def.kind === 'monster') {
+            simAction = { type: 'battleSlot', slotIdx: idx, step: 'heroSwing', wait: 0.2 };
+          } else {
+            simAction = { type: 'applyItem', slotIdx: idx, wait: 0.14, applied: false };
+          }
+        }
+      } else {
+        hero.x += (dx / dist) * walkSpeed * sdt;
+        hero.y += (dy / dist) * walkSpeed * sdt;
+      }
+    } else if (simAction.type === 'applyItem') {
+      simAction.wait -= sdt;
+      if (!simAction.applied && simAction.wait <= 0) {
+        simAction.applied = true;
+        const slot = roadSlots[simAction.slotIdx];
+        const card = deckCards.find(c => c.uid === slot.cardUid);
+        const def = CARD_DB[card.typeId];
+
+        if (def.kind === 'heal') {
+          const before = hero.hp;
+          hero.hp = Math.min(hero.maxHp, hero.hp + def.heal);
+          hero.hpPop = 1.0;
+          SFX.heal();
+          spawnParticles(hero.x, hero.y - 30, '#ff758f', 14, 130, 'heart');
+          spawnStatusPop(hero.x, hero.y - 84, 'gainHeart', Math.max(1, hero.hp - before));
+        } else if (def.kind === 'fullheal') {
+          const before = hero.hp;
+          hero.hp = hero.maxHp;
+          hero.hpPop = 1.0;
+          SFX.heal();
+          spawnParticles(hero.x, hero.y - 30, '#56cfe1', 18, 150, 'heart');
+          spawnStatusPop(hero.x, hero.y - 84, 'gainHeart', Math.max(2, hero.hp - before));
+        } else if (def.kind === 'inn') {
+          hero.maxHp += def.maxHpBonus;
+          hero.hp = hero.maxHp;
+          hero.hpPop = 1.2;
+          SFX.heal();
+          spawnParticles(hero.x, hero.y - 30, '#ffd166', 20, 160, 'heart');
+          spawnStatusPop(hero.x, hero.y - 84, 'gainHeart', 4);
+        } else if (def.kind === 'sword') {
+          hero.swordUses = def.uses;
+          hero.swordBonus = def.atkBuff;
+          hero.swordRainbow = (def.id === 'rainbowSword');
+          SFX.equip();
+          spawnParticles(hero.x + 20, hero.y - 30, '#ffe066', 16, 150, 'star');
+        } else if (def.kind === 'shield') {
+          hero.shieldUses = def.uses;
+          hero.shieldBonus = def.defBuff;
+          SFX.equip();
+          spawnParticles(hero.x - 16, hero.y - 25, '#72ddf7', 16, 150, 'star');
+        }
+
+        updateHeroMood();
+        slot.cleared = true;
+        addItemToHistory(def.id, slot.x, slot.y - 20);
+        simAction.wait = 0.48;
+      } else if (simAction.applied && simAction.wait <= 0) {
+        simAction = { type: 'walkToSlot', slotIdx: simAction.slotIdx + 1, timer: 0 };
+      }
+    } else if (simAction.type === 'battleSlot') {
+      simAction.wait -= sdt;
+      if (simAction.wait > 0) return;
+
+      const slot = roadSlots[simAction.slotIdx];
+      const card = deckCards.find(c => c.uid === slot.cardUid);
+      const def = CARD_DB[card.typeId];
+
+      if (simAction.step === 'heroSwing') {
+        hero.attackLunge = 1.0;
+        const dmg = hero.atk + (hero.swordUses > 0 ? hero.swordBonus : 0);
+        slot.enemyHp = Math.max(0, slot.enemyHp - dmg);
+        slot.hitShake = 1.0;
+        SFX.hit();
+        spawnParticles(slot.x, slot.y - 26, '#ffd166', 10, 120, 'star');
+        spawnStatusPop(slot.x, slot.y - 68, 'lostHeart', dmg);
+
+        if (slot.enemyHp <= 0) {
+          simAction.step = 'enemyDefeated';
+          simAction.wait = 0.34;
+        } else {
+          simAction.step = 'enemySwing';
+          simAction.wait = 0.40;
+        }
+      } else if (simAction.step === 'enemySwing') {
+        let rawDmg = def.atk;
+        if (hero.shieldUses > 0) {
+          rawDmg = Math.max(0, rawDmg - hero.shieldBonus);
+          SFX.shieldBlock();
+          spawnParticles(hero.x + 12, hero.y - 22, '#72ddf7', 10, 100, 'circle');
+        } else {
+          SFX.enemyHit();
+        }
+        hero.hp = Math.max(0, hero.hp - rawDmg);
+        hero.hitShake = 1.0;
+        hero.hpPop = 1.0;
+        if (rawDmg > 0) {
+          spawnParticles(hero.x, hero.y - 26, '#ff5d8f', 8, 105, 'circle');
+          spawnStatusPop(hero.x, hero.y - 82, 'lostHeart', rawDmg);
+        }
+        updateHeroMood();
+
+        if (hero.hp <= 0) {
+          triggerFail(false);
+        } else {
+          simAction.step = 'heroSwing';
+          simAction.wait = 0.40;
+        }
+      } else if (simAction.step === 'enemyDefeated') {
+        slot.cleared = true;
+        spawnParticles(slot.x, slot.y - 20, '#ffffff', 14, 130, 'circle');
+        grantStarsAndCheckLevel(def.stars, slot.x, slot.y);
+        consumeHeroEquipAfterBattle();
+        simAction.step = 'postWinWait';
+        simAction.wait = 0.62;
+      } else if (simAction.step === 'postWinWait') {
+        updateHeroMood();
+        simAction = { type: 'walkToSlot', slotIdx: simAction.slotIdx + 1, timer: 0 };
+      }
+    } else if (simAction.type === 'walkToBoss') {
+      targetSkyProgress = 1.0;
+      const stopX = demon.x - 102;
+      const stopY = demon.y + 12;
+      const dx = stopX - hero.x;
+      const dy = stopY - hero.y;
+      const dist = Math.hypot(dx, dy);
+      const walkSpeed = 220;
+
+      simAction.timer += sdt;
+      if (simAction.timer > 0.22) {
+        simAction.timer = 0;
+        SFX.step();
+      }
+
+      if (dist <= walkSpeed * sdt) {
+        hero.x = stopX;
+        hero.y = stopY;
+        simAction = { type: 'battleBoss', step: 'heroSwing', wait: 0.30 };
+      } else {
+        hero.x += (dx / dist) * walkSpeed * sdt;
+        hero.y += (dy / dist) * walkSpeed * sdt;
+      }
+    } else if (simAction.type === 'battleBoss') {
+      targetSkyProgress = 1.0;
+      simAction.wait -= sdt;
+      if (simAction.wait > 0) return;
+
+      if (simAction.step === 'heroSwing') {
+        hero.attackLunge = 1.0;
+        const dmg = hero.atk + (hero.swordUses > 0 ? hero.swordBonus : 0);
+        demon.hp = Math.max(0, demon.hp - dmg);
+        demon.hitShake = 1.0;
+        SFX.hit();
+        spawnParticles(demon.x - 16, demon.y - 34, '#ffd166', 14, 150, 'star');
+        spawnStatusPop(demon.x, demon.y - 90, 'lostHeart', dmg);
+
+        if (demon.hp <= 0) {
+          consumeHeroEquipAfterBattle();
+          triggerVictory();
+        } else {
+          simAction.step = 'bossSwing';
+          simAction.wait = 0.45;
+        }
+      } else if (simAction.step === 'bossSwing') {
+        demon.attackLunge = 1.0;
+        let rawDmg = demon.atk;
+        if (hero.shieldUses > 0) {
+          rawDmg = Math.max(2, rawDmg - hero.shieldBonus);
+          SFX.shieldBlock();
+          spawnParticles(hero.x + 16, hero.y - 24, '#72ddf7', 12, 110, 'circle');
+        } else {
+          SFX.enemyHit();
+        }
+        hero.hp = Math.max(0, hero.hp - rawDmg);
+        hero.hitShake = 1.0;
+        hero.hpPop = 1.0;
+        spawnParticles(hero.x, hero.y - 28, '#ff5d8f', 10, 125, 'circle');
+        spawnStatusPop(hero.x, hero.y - 82, 'lostHeart', rawDmg);
+        updateHeroMood();
+
+        if (hero.hp <= 0) {
+          triggerFail(true);
+        } else {
+          simAction.step = 'heroSwing';
+          simAction.wait = 0.45;
+        }
+      }
+    }
+  }
+
+  function triggerFail(atBoss) {
+    phase = PHASE.FAILED;
+    hero.mood = 'ko';
+    demon.mood = 'oops';
+    SFX.fail();
+    simAction = { type: 'failRecover', wait: 2.1, atBoss };
+  }
+
+  function triggerVictory() {
+    phase = PHASE.VICTORY;
+    hero.mood = 'win';
+    demon.mood = 'joyko';
+    demon.koFall = 0.01;
+    SFX.victory();
+
+    lastVictoryPerfect = (hero.hp <= Math.ceil(hero.maxHp * 0.55));
+    victoryBannerPop = 0.01;
+    fireworkTimer = 0.1;
+
+    const prevCrownCount = crowns.length;
+    unlockedPreviewIds = [];
+
+    newUnlockStage = false;
+    if (currentStageIdx < STAGES.length - 1) {
+      if (currentStageIdx === unlockedStageIdx) {
+        unlockedStageIdx++;
+        newUnlockStage = true;
+      }
+      // 次の城で増える強い手下の絵をお祝いパネルに並べて予告！
+      STAGES[currentStageIdx + 1].newMonsters.forEach(id => unlockedPreviewIds.push(id));
+    }
+
+    if (prevCrownCount === 0) unlockedPreviewIds.push('berry');
+    else if (prevCrownCount === 1) unlockedPreviewIds.push('goldslime');
+    else if (prevCrownCount === 2) unlockedPreviewIds.push('rainbowSword');
+
+    // 左上の明るい冠帯へ王冠が飛んで溜まる
+    const slotX = 48 + Math.min(crowns.length, 9) * 38;
+    const slotY = 34;
+    flyingIcons.push({
+      kind: 'crown',
+      stageIdx: currentStageIdx,
+      perfect: lastVictoryPerfect,
+      x: demon.x,
+      y: demon.y - 78,
+      tx: slotX,
+      ty: slotY,
+      t: -0.25,
+      dur: 0.95,
+      onArrive: () => {
+        crowns.push({
+          stageIdx: currentStageIdx,
+          perfect: lastVictoryPerfect,
+          phase: Math.random() * 6
+        });
+        SFX.crownChime();
+        spawnParticles(slotX, slotY, '#ffd166', 14, 110, 'star');
+      }
+    });
+
+    spawnParticles(demon.x, demon.y - 40, '#ff758f', 22, 180, 'heart');
+    spawnParticles(demon.x, demon.y - 50, '#ffd166', 24, 210, 'star');
+  }
+
+  // =========================================================================
+  // 共通図形＆くっきり高視認アイコン描画ヘルパー
+  // =========================================================================
+  function roundRect(x, y, w, h, r) {
+    const rr = Math.min(r, w / 2, h / 2);
+    ctx.beginPath();
+    ctx.moveTo(x + rr, y);
+    ctx.arcTo(x + w, y, x + w, y + h, rr);
+    ctx.arcTo(x + w, y + h, x, y + h, rr);
+    ctx.arcTo(x, y + h, x, y, rr);
+    ctx.arcTo(x, y, x + w, y, rr);
+    ctx.closePath();
+  }
+
+  function drawHeart(x, y, size, fill, stroke = '#7a1028') {
+    ctx.save();
+    ctx.translate(x, y);
+    ctx.beginPath();
+    const s = size;
+    ctx.moveTo(0, s * 0.28);
+    ctx.bezierCurveTo(-s * 0.05, -s * 0.34, -s * 0.72, -s * 0.32, -s * 0.72, s * 0.12);
+    ctx.bezierCurveTo(-s * 0.72, s * 0.54, -s * 0.16, s * 0.82, 0, s * 1.0);
+    ctx.bezierCurveTo(s * 0.16, s * 0.82, s * 0.72, s * 0.54, s * 0.72, s * 0.12);
+    ctx.bezierCurveTo(s * 0.72, -s * 0.32, s * 0.05, -s * 0.34, 0, s * 0.28);
+    ctx.closePath();
+    ctx.fillStyle = fill;
+    ctx.fill();
+    if (stroke) {
+      ctx.lineWidth = Math.max(1.8, s * 0.15);
+      ctx.strokeStyle = stroke;
+      ctx.stroke();
+    }
+    ctx.fillStyle = 'rgba(255,255,255,0.5)';
+    ctx.beginPath();
+    ctx.arc(-s * 0.3, s * 0.06, s * 0.14, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.restore();
+  }
+
+  function drawBrokenHeart(x, y, size) {
+    ctx.save();
+    ctx.translate(x, y);
+    drawHeart(0, 0, size, '#ff4d6d', '#590d22');
+    ctx.strokeStyle = '#ffffff';
+    ctx.lineWidth = 2.4;
+    ctx.beginPath();
+    ctx.moveTo(0, -size * 0.1);
+    ctx.lineTo(-size * 0.18, size * 0.32);
+    ctx.lineTo(size * 0.15, size * 0.55);
+    ctx.lineTo(-size * 0.08, size * 0.92);
+    ctx.stroke();
+    ctx.restore();
+  }
+
+  function drawStar(x, y, r, fill = '#ffd166', stroke = '#9e5800') {
+    ctx.save();
+    ctx.translate(x, y);
+    ctx.beginPath();
+    for (let i = 0; i < 10; i++) {
+      const ang = -Math.PI / 2 + (i * Math.PI) / 5;
+      const rad = i % 2 === 0 ? r : r * 0.46;
+      const px = Math.cos(ang) * rad;
+      const py = Math.sin(ang) * rad;
+      if (i === 0) ctx.moveTo(px, py);
+      else ctx.lineTo(px, py);
+    }
+    ctx.closePath();
+    ctx.fillStyle = fill;
+    ctx.fill();
+    if (stroke) {
+      ctx.lineWidth = Math.max(1.6, r * 0.16);
+      ctx.strokeStyle = stroke;
+      ctx.stroke();
+    }
+    ctx.restore();
+  }
+
+  function drawCrownIcon(x, y, size, stageIdx = 0, perfect = true) {
+    ctx.save();
+    ctx.translate(x, y);
+    const s = size;
+    const bodyCol = perfect ? '#ffd000' : '#f5b82e';
+    const gemCols = ['#ff2a5f', '#0096c7', '#8338ec'];
+    ctx.beginPath();
+    ctx.moveTo(-s * 0.56, s * 0.36);
+    ctx.lineTo(-s * 0.68, -s * 0.30);
+    ctx.lineTo(-s * 0.26, s * 0.04);
+    ctx.lineTo(0, -s * 0.48);
+    ctx.lineTo(s * 0.26, s * 0.04);
+    ctx.lineTo(s * 0.68, -s * 0.30);
+    ctx.lineTo(s * 0.56, s * 0.36);
+    ctx.closePath();
+    ctx.fillStyle = bodyCol;
+    ctx.fill();
+    ctx.lineWidth = Math.max(2.0, s * 0.12);
+    ctx.strokeStyle = '#7a4500';
+    ctx.stroke();
+
+    ctx.fillStyle = gemCols[stageIdx % gemCols.length];
+    ctx.beginPath();
+    ctx.arc(0, s * 0.1, s * 0.16, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.strokeStyle = '#ffffff';
+    ctx.lineWidth = 1.2;
+    ctx.stroke();
+
+    if (perfect) {
+      ctx.fillStyle = '#fff9db';
+      ctx.beginPath();
+      ctx.arc(-s * 0.68, -s * 0.33, s * 0.10, 0, Math.PI * 2);
+      ctx.arc(0, -s * 0.51, s * 0.12, 0, Math.PI * 2);
+      ctx.arc(s * 0.68, -s * 0.33, s * 0.10, 0, Math.PI * 2);
+      ctx.fill();
+    }
+    ctx.restore();
+  }
+
+  function drawMiniSwordIcon(x, y, s, rainbow = false) {
+    ctx.save();
+    ctx.translate(x, y);
+    ctx.rotate(-0.6);
+    ctx.fillStyle = rainbow ? '#ff66c4' : '#eef6fc';
+    ctx.strokeStyle = rainbow ? '#9b0058' : '#2c3e50';
+    ctx.lineWidth = Math.max(1.8, s * 0.09);
+    ctx.beginPath();
+    ctx.moveTo(-s * 0.18, s * 0.24);
+    ctx.lineTo(-s * 0.18, -s * 0.50);
+    ctx.lineTo(0, -s * 0.80);
+    ctx.lineTo(s * 0.18, -s * 0.50);
+    ctx.lineTo(s * 0.18, s * 0.24);
+    ctx.closePath();
+    ctx.fill();
+    ctx.stroke();
+
+    ctx.fillStyle = '#ffb703';
+    ctx.strokeStyle = '#7a4500';
+    roundRect(-s * 0.40, s * 0.18, s * 0.80, s * 0.17, 3);
+    ctx.fill();
+    ctx.stroke();
+
+    ctx.fillStyle = '#8d5524';
+    roundRect(-s * 0.12, s * 0.35, s * 0.24, s * 0.32, 2);
+    ctx.fill();
+    ctx.stroke();
+    ctx.restore();
+  }
+
+  function drawMiniShieldIcon(x, y, s) {
+    ctx.save();
+    ctx.translate(x, y);
+    ctx.beginPath();
+    ctx.moveTo(0, -s * 0.62);
+    ctx.lineTo(s * 0.56, -s * 0.42);
+    ctx.lineTo(s * 0.48, s * 0.14);
+    ctx.quadraticCurveTo(0, s * 0.68, 0, s * 0.68);
+    ctx.quadraticCurveTo(0, s * 0.68, -s * 0.48, s * 0.14);
+    ctx.lineTo(-s * 0.56, -s * 0.42);
+    ctx.closePath();
+    ctx.fillStyle = '#0096c7';
+    ctx.fill();
+    ctx.lineWidth = Math.max(2.0, s * 0.11);
+    ctx.strokeStyle = '#ffb703';
+    ctx.stroke();
+
+    ctx.fillStyle = '#ffffff';
+    ctx.beginPath();
+    ctx.arc(0, -s * 0.05, s * 0.18, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.restore();
+  }
+
+  // =========================================================================
+  // 全17種の固有キャラクター＆アイテム描画 (重複なし・強さが体格と色で一目でわかる)
+  // =========================================================================
+  function isBlinking(seed) {
+    const cycle = (worldTime * 0.9 + seed * 1.73) % 4.2;
+    return cycle > 4.04;
+  }
+
+  function drawEyes(x, y, gap, r, blink, color = '#231942') {
+    ctx.fillStyle = color;
+    ctx.strokeStyle = color;
+    ctx.lineWidth = 2.2;
+    if (blink) {
+      ctx.beginPath();
+      ctx.moveTo(x - gap - r, y);
+      ctx.lineTo(x - gap + r, y);
+      ctx.moveTo(x + gap - r, y);
+      ctx.lineTo(x + gap + r, y);
+      ctx.stroke();
+    } else {
+      ctx.beginPath();
+      ctx.arc(x - gap, y, r, 0, Math.PI * 2);
+      ctx.arc(x + gap, y, r, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.fillStyle = '#ffffff';
+      ctx.beginPath();
+      ctx.arc(x - gap - r * 0.3, y - r * 0.3, r * 0.35, 0, Math.PI * 2);
+      ctx.arc(x + gap - r * 0.3, y - r * 0.3, r * 0.35, 0, Math.PI * 2);
+      ctx.fill();
+    }
+  }
+
+  function drawCardArt(typeId, x, y, scale = 1, seed = 0) {
+    ctx.save();
+    const breath = 1 + Math.sin(worldTime * 3.4 + seed) * 0.045;
+    const blink = isBlinking(seed);
+    ctx.translate(x, y);
+    ctx.scale(scale * (2 - breath), scale * breath);
+
+    switch (typeId) {
+      case 'slime':
+      case 'goldslime': {
+        const isGold = typeId === 'goldslime';
+        ctx.fillStyle = isGold ? '#ffd43b' : '#48cae4';
+        ctx.strokeStyle = isGold ? '#9e6300' : '#0077b6';
+        ctx.lineWidth = 2.6;
+        ctx.beginPath();
+        ctx.moveTo(-22, 13);
+        ctx.bezierCurveTo(-26, -12, -9, -22, 0, -24);
+        ctx.bezierCurveTo(9, -22, 26, -12, 22, 13);
+        ctx.quadraticCurveTo(0, 19, -22, 13);
+        ctx.closePath();
+        ctx.fill();
+        ctx.stroke();
+        ctx.fillStyle = 'rgba(255,255,255,0.58)';
+        ctx.beginPath();
+        ctx.ellipse(-8, -10, 5.5, 3.2, -0.5, 0, Math.PI * 2);
+        ctx.fill();
+        drawEyes(0, 0, 7.5, 3.1, blink);
+        ctx.strokeStyle = '#231942';
+        ctx.lineWidth = 2;
+        ctx.beginPath();
+        ctx.arc(0, 4, 4.2, 0.2, Math.PI - 0.2);
+        ctx.stroke();
+        if (isGold) {
+          drawCrownIcon(0, -28, 14, 0, true);
+        }
+        break;
+      }
+      case 'sprout': {
+        // 新固有キャラ: ぷっくり若草色の『ふたばまる』
+        const leafSway = Math.sin(worldTime * 5 + seed) * 0.15;
+        ctx.fillStyle = '#9ef01a';
+        ctx.strokeStyle = '#2b9348';
+        ctx.lineWidth = 2.5;
+        ctx.beginPath();
+        ctx.arc(0, 2, 18, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.stroke();
+        // ちょこんとした足
+        ctx.fillStyle = '#55a630';
+        ctx.beginPath();
+        ctx.ellipse(-8, 18, 5, 3.5, 0, 0, Math.PI * 2);
+        ctx.ellipse(8, 18, 5, 3.5, 0, 0, Math.PI * 2);
+        ctx.fill();
+        // 頭の大きな双葉
+        ctx.save();
+        ctx.translate(0, -16);
+        ctx.rotate(leafSway);
+        ctx.strokeStyle = '#2b9348';
+        ctx.lineWidth = 2.6;
+        ctx.beginPath();
+        ctx.moveTo(0, 0);
+        ctx.lineTo(0, -8);
+        ctx.stroke();
+        ctx.fillStyle = '#38b000';
+        ctx.beginPath();
+        ctx.ellipse(-8, -11, 8, 4.5, -0.45, 0, Math.PI * 2);
+        ctx.ellipse(8, -11, 8, 4.5, 0.45, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.stroke();
+        ctx.restore();
+        // ピンクのほっぺと笑顔
+        ctx.fillStyle = '#ff8fab';
+        ctx.beginPath();
+        ctx.arc(-10, 4, 3, 0, Math.PI * 2);
+        ctx.arc(10, 4, 3, 0, Math.PI * 2);
+        ctx.fill();
+        drawEyes(0, 0, 6.5, 2.9, blink);
+        break;
+      }
+      case 'mushroom': {
+        ctx.fillStyle = '#fff1d6';
+        ctx.strokeStyle = '#7f5539';
+        ctx.lineWidth = 2.4;
+        roundRect(-13, -4, 26, 22, 9);
+        ctx.fill();
+        ctx.stroke();
+        ctx.fillStyle = '#70e000';
+        ctx.strokeStyle = '#2b9348';
+        ctx.beginPath();
+        ctx.moveTo(-25, -2);
+        ctx.bezierCurveTo(-25, -27, 25, -27, 25, -2);
+        ctx.quadraticCurveTo(0, 4, -25, -2);
+        ctx.closePath();
+        ctx.fill();
+        ctx.stroke();
+        ctx.fillStyle = '#fff3b0';
+        ctx.beginPath();
+        ctx.arc(-10, -12, 4.5, 0, Math.PI * 2);
+        ctx.arc(9, -13, 5, 0, Math.PI * 2);
+        ctx.arc(1, -6, 3.5, 0, Math.PI * 2);
+        ctx.fill();
+        drawEyes(0, 7, 6.5, 2.8, blink);
+        break;
+      }
+      case 'bat': {
+        const flap = Math.sin(worldTime * 9 + seed) * 8;
+        ctx.fillStyle = '#f59f00';
+        ctx.strokeStyle = '#8c4a00';
+        ctx.lineWidth = 2.3;
+        ctx.beginPath();
+        ctx.moveTo(-12, -4);
+        ctx.quadraticCurveTo(-31, -18 + flap, -33, 4 + flap);
+        ctx.quadraticCurveTo(-20, 4, -12, 8);
+        ctx.moveTo(12, -4);
+        ctx.quadraticCurveTo(31, -18 + flap, 33, 4 + flap);
+        ctx.quadraticCurveTo(20, 4, 12, 8);
+        ctx.fill();
+        ctx.stroke();
+        ctx.fillStyle = '#fcc419';
+        ctx.beginPath();
+        ctx.arc(0, 0, 16, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.stroke();
+        ctx.beginPath();
+        ctx.moveTo(-12, -12); ctx.lineTo(-16, -25); ctx.lineTo(-4, -15);
+        ctx.moveTo(12, -12); ctx.lineTo(16, -25); ctx.lineTo(4, -15);
+        ctx.fill();
+        ctx.stroke();
+        drawEyes(0, -2, 6.5, 3.2, blink, '#3c096c');
+        ctx.fillStyle = '#ffffff';
+        ctx.beginPath();
+        ctx.moveTo(-5, 6); ctx.lineTo(-3, 10); ctx.lineTo(-1, 6);
+        ctx.moveTo(1, 6); ctx.lineTo(3, 10); ctx.lineTo(5, 6);
+        ctx.fill();
+        break;
+      }
+      case 'knight': {
+        ctx.fillStyle = '#ff6b35';
+        ctx.beginPath();
+        ctx.ellipse(0, -27, 10, 6, 0, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.fillStyle = '#f4a261';
+        ctx.strokeStyle = '#8c3b00';
+        ctx.lineWidth = 2.6;
+        roundRect(-19, -22, 38, 39, 12);
+        ctx.fill();
+        ctx.stroke();
+        ctx.fillStyle = '#2b2d42';
+        roundRect(-14, -10, 28, 11, 5);
+        ctx.fill();
+        drawEyes(0, -4.5, 6.5, 2.8, blink, '#ffe066');
+        drawMiniSwordIcon(23, 0, 19);
+        drawMiniShieldIcon(-21, 4, 16);
+        break;
+      }
+      case 'wolf': {
+        const wag = Math.sin(worldTime * 7 + seed) * 5;
+        ctx.fillStyle = '#ffbe0b';
+        ctx.beginPath();
+        ctx.arc(22, 4 + wag, 11, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.fillStyle = '#fb5607';
+        ctx.strokeStyle = '#7f1d1d';
+        ctx.lineWidth = 2.5;
+        ctx.beginPath();
+        ctx.arc(0, 2, 21, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.stroke();
+        ctx.beginPath();
+        ctx.moveTo(-16, -12); ctx.lineTo(-22, -29); ctx.lineTo(-5, -18);
+        ctx.moveTo(16, -12); ctx.lineTo(22, -29); ctx.lineTo(5, -18);
+        ctx.fill();
+        ctx.stroke();
+        ctx.fillStyle = '#fff3b0';
+        ctx.beginPath();
+        ctx.ellipse(0, 8, 13, 8.5, 0, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.fillStyle = '#3d1e00';
+        ctx.beginPath();
+        ctx.arc(0, 4, 3.6, 0, Math.PI * 2);
+        ctx.fill();
+        drawEyes(0, -4, 8, 3.3, blink);
+        break;
+      }
+      case 'golem': {
+        // 強い手下: ずっしり巨大な赤岩ゴーレム
+        ctx.fillStyle = '#d9534f';
+        ctx.strokeStyle = '#641220';
+        ctx.lineWidth = 3.0;
+        roundRect(-26, -23, 52, 44, 14);
+        ctx.fill();
+        ctx.stroke();
+        roundRect(-36, -6, 13, 26, 6);
+        ctx.fill();
+        ctx.stroke();
+        roundRect(23, -6, 13, 26, 6);
+        ctx.fill();
+        ctx.stroke();
+        // 額の金クリスタル
+        ctx.fillStyle = '#ffd166';
+        ctx.beginPath();
+        ctx.moveTo(0, -30);
+        ctx.lineTo(7, -21);
+        ctx.lineTo(0, -14);
+        ctx.lineTo(-7, -21);
+        ctx.closePath();
+        ctx.fill();
+        ctx.stroke();
+        drawEyes(0, -3, 10, 3.8, blink, '#fff38a');
+        ctx.strokeStyle = '#641220';
+        ctx.lineWidth = 2.4;
+        ctx.beginPath();
+        ctx.moveTo(-11, 11);
+        ctx.lineTo(11, 11);
+        ctx.stroke();
+        break;
+      }
+      case 'mage': {
+        // 強い手下: 大きな濃紫ローブの大魔導士
+        ctx.fillStyle = '#5a189a';
+        ctx.strokeStyle = '#240046';
+        ctx.lineWidth = 2.7;
+        ctx.beginPath();
+        ctx.arc(0, 5, 19, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.stroke();
+        drawEyes(0, 4, 7, 3.5, blink, '#4cc9f0');
+        ctx.fillStyle = '#9d4edd';
+        ctx.beginPath();
+        ctx.moveTo(-27, -5);
+        ctx.lineTo(0, -36);
+        ctx.lineTo(27, -5);
+        ctx.closePath();
+        ctx.fill();
+        ctx.stroke();
+        ctx.fillStyle = '#f72585';
+        roundRect(-29, -8, 58, 7.5, 3.5);
+        ctx.fill();
+        drawStar(0, -19, 6.5, '#ffd166', null);
+        const orbY = Math.sin(worldTime * 6 + seed) * 4;
+        ctx.fillStyle = '#fee440';
+        ctx.beginPath();
+        ctx.arc(26, 2 + orbY, 7, 0, Math.PI * 2);
+        ctx.fill();
+        break;
+      }
+      case 'dragon': {
+        // 最強の手下: 堂々とした真紅の大型ドラゴン
+        const wingY = Math.sin(worldTime * 6 + seed) * 5;
+        ctx.fillStyle = '#ff9f1c';
+        ctx.strokeStyle = '#800f2f';
+        ctx.lineWidth = 2.7;
+        ctx.beginPath();
+        ctx.moveTo(-17, -6); ctx.lineTo(-39, -23 + wingY); ctx.lineTo(-31, 8); ctx.closePath();
+        ctx.moveTo(17, -6); ctx.lineTo(39, -23 + wingY); ctx.lineTo(31, 8); ctx.closePath();
+        ctx.fill();
+        ctx.stroke();
+        ctx.fillStyle = '#d90429';
+        ctx.beginPath();
+        ctx.arc(0, 2, 24, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.stroke();
+        ctx.fillStyle = '#ffe5ba';
+        ctx.beginPath();
+        ctx.ellipse(0, 10, 15, 11.5, 0, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.fillStyle = '#ffd166';
+        ctx.beginPath();
+        ctx.moveTo(-14, -17); ctx.lineTo(-20, -33); ctx.lineTo(-5, -21);
+        ctx.moveTo(14, -17); ctx.lineTo(20, -33); ctx.lineTo(5, -21);
+        ctx.fill();
+        ctx.stroke();
+        drawEyes(0, -6, 9, 3.8, blink, '#fff3b0');
+        break;
+      }
+      case 'fruit': {
+        // 回復りんご
+        ctx.fillStyle = '#ff3355';
+        ctx.strokeStyle = '#800f2f';
+        ctx.lineWidth = 2.6;
+        ctx.beginPath();
+        ctx.arc(-7, 3, 15.5, 0, Math.PI * 2);
+        ctx.arc(7, 3, 15.5, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.stroke();
+        ctx.fillStyle = '#ff3355';
+        ctx.beginPath();
+        ctx.arc(0, 4, 14.5, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.strokeStyle = '#6f4518';
+        ctx.lineWidth = 3.2;
+        ctx.beginPath();
+        ctx.moveTo(0, -10);
+        ctx.quadraticCurveTo(3, -22, 7, -23);
+        ctx.stroke();
+        ctx.fillStyle = '#38b000';
+        ctx.beginPath();
+        ctx.ellipse(9, -18, 8.5, 4.8, 0.4, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.fillStyle = 'rgba(255,255,255,0.65)';
+        ctx.beginPath();
+        ctx.arc(-9, -2, 4.8, 0, Math.PI * 2);
+        ctx.fill();
+        break;
+      }
+      case 'berry': {
+        // ボーナス固有回復アイテム: ツヤツヤ青い『ふさふさ実』
+        ctx.fillStyle = '#38b000';
+        ctx.strokeStyle = '#1b4332';
+        ctx.lineWidth = 2.4;
+        ctx.beginPath();
+        ctx.ellipse(-7, -18, 8, 4.5, -0.4, 0, Math.PI * 2);
+        ctx.ellipse(7, -18, 8, 4.5, 0.4, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.stroke();
+        const pts = [[-9, -3], [9, -3], [0, -7], [-5, 9], [5, 9], [0, 14]];
+        pts.forEach(([bx, by]) => {
+          ctx.fillStyle = '#4361ee';
+          ctx.strokeStyle = '#1d3557';
+          ctx.lineWidth = 2.2;
+          ctx.beginPath();
+          ctx.arc(bx, by, 8.5, 0, Math.PI * 2);
+          ctx.fill();
+          ctx.stroke();
+          ctx.fillStyle = 'rgba(255,255,255,0.55)';
+          ctx.beginPath();
+          ctx.arc(bx - 2.5, by - 2.5, 2.4, 0, Math.PI * 2);
+          ctx.fill();
+        });
+        break;
+      }
+      case 'spring': {
+        ctx.fillStyle = '#adb5bd';
+        ctx.strokeStyle = '#495057';
+        ctx.lineWidth = 2.5;
+        ctx.beginPath();
+        ctx.ellipse(0, 10, 27, 13, 0, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.stroke();
+        ctx.fillStyle = '#00b4d8';
+        ctx.beginPath();
+        ctx.ellipse(0, 9, 21, 9, 0, 0, Math.PI * 2);
+        ctx.fill();
+        const sp = Math.sin(worldTime * 5 + seed) * 3;
+        ctx.fillStyle = '#90e0ef';
+        ctx.beginPath();
+        ctx.arc(0, -6 + sp, 9.5, 0, Math.PI * 2);
+        ctx.arc(-10, 1 - sp * 0.5, 6.5, 0, Math.PI * 2);
+        ctx.arc(10, 1 - sp * 0.5, 6.5, 0, Math.PI * 2);
+        ctx.fill();
+        drawStar(-13, -15, 5.5, '#ffffff', null);
+        drawStar(13, -12, 5, '#ffd166', null);
+        break;
+      }
+      case 'inn': {
+        ctx.fillStyle = '#fff1d0';
+        ctx.strokeStyle = '#7f5539';
+        ctx.lineWidth = 2.5;
+        roundRect(-20, -4, 40, 25, 4);
+        ctx.fill();
+        ctx.stroke();
+        ctx.fillStyle = '#e76f51';
+        ctx.strokeStyle = '#9c2c13';
+        ctx.beginPath();
+        ctx.moveTo(-26, -2);
+        ctx.lineTo(0, -26);
+        ctx.lineTo(26, -2);
+        ctx.closePath();
+        ctx.fill();
+        ctx.stroke();
+        ctx.fillStyle = '#ffd166';
+        roundRect(-14, 3, 10, 10, 2);
+        ctx.fill();
+        ctx.fillStyle = '#b07d62';
+        roundRect(3, 4, 11, 17, 3);
+        ctx.fill();
+        const floatY = (worldTime * 14 + seed * 5) % 14;
+        drawHeart(15, -26 - floatY * 0.5, 8.5, '#ff4d6d', null);
+        break;
+      }
+      case 'sword':
+      case 'rainbowSword':
+      case 'shield': {
+        ctx.fillStyle = '#c97a2b';
+        ctx.strokeStyle = '#6f3d0e';
+        ctx.lineWidth = 2.5;
+        roundRect(-21, 3, 42, 19, 5);
+        ctx.fill();
+        ctx.stroke();
+        ctx.fillStyle = '#ffd166';
+        roundRect(-21, 7, 42, 5, 2);
+        ctx.fill();
+        const bob = Math.sin(worldTime * 4.5 + seed) * 3;
+        if (typeId === 'shield') {
+          drawMiniShieldIcon(0, -9 + bob, 27);
+        } else {
+          drawMiniSwordIcon(0, -8 + bob, 29, typeId === 'rainbowSword');
+        }
+        break;
+      }
+    }
+    ctx.restore();
+  }
+
+  // =========================================================================
+  // 勇者 & くっきり大型ステータスプレート(HPハート・レベル星) & 魔王・城の描画
+  // =========================================================================
+  function drawHero() {
+    ctx.save();
+    const lvScale = 1 + Math.min(hero.level - 1, 7) * 0.09 + hero.scalePop * 0.28;
+    const shakeX = hero.hitShake > 0 ? Math.sin(worldTime * 55) * 7 * hero.hitShake : 0;
+    const lungeX = hero.attackLunge * 26;
+    const walkBob = phase === PHASE.RUNNING ? Math.abs(Math.sin(worldTime * 14)) * 5 : Math.sin(worldTime * 3.5) * 2.5;
+
+    ctx.translate(hero.x + shakeX + lungeX, hero.y - walkBob);
+    ctx.scale(lvScale, lvScale);
+
+    // 影
+    ctx.fillStyle = 'rgba(0,0,0,0.20)';
+    ctx.beginPath();
+    ctx.ellipse(0, 26, 21, 7.5, 0, 0, Math.PI * 2);
+    ctx.fill();
+
+    if (hero.mood === 'ko') {
+      ctx.rotate(-0.45);
+    }
+
+    if (hero.level >= 3) {
+      const capeWave = Math.sin(worldTime * 6) * 4;
+      ctx.fillStyle = '#e63946';
+      ctx.strokeStyle = '#800f2f';
+      ctx.lineWidth = 2.2;
+      ctx.beginPath();
+      ctx.moveTo(-8, -6);
+      ctx.quadraticCurveTo(-28, 10 + capeWave, -24, 24);
+      ctx.lineTo(-4, 20);
+      ctx.closePath();
+      ctx.fill();
+      ctx.stroke();
+    }
+
+    ctx.fillStyle = '#2563eb';
+    ctx.strokeStyle = '#1e3a8a';
+    ctx.lineWidth = 2.5;
+    roundRect(-14, -4, 28, 25, 8);
+    ctx.fill();
+    ctx.stroke();
+
+    ctx.fillStyle = '#ffb703';
+    roundRect(-14, 9, 28, 5, 2);
+    ctx.fill();
+
+    ctx.fillStyle = '#ffe5d9';
+    ctx.strokeStyle = '#6d4c3d';
+    ctx.lineWidth = 2.3;
+    ctx.beginPath();
+    ctx.arc(0, -16, 15, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.stroke();
+
+    ctx.fillStyle = '#d4a373';
+    ctx.beginPath();
+    ctx.arc(0, -21, 15, Math.PI * 0.95, Math.PI * 2.05);
+    ctx.fill();
+
+    if (hero.level >= 5) {
+      ctx.fillStyle = '#ffd166';
+      ctx.strokeStyle = '#9e6300';
+      ctx.lineWidth = 1.8;
+      roundRect(-14, -27, 28, 6, 3);
+      ctx.fill();
+      ctx.stroke();
+      ctx.fillStyle = '#ffffff';
+      ctx.beginPath();
+      ctx.ellipse(-15, -31, 4, 9, -0.35, 0, Math.PI * 2);
+      ctx.fill();
+    }
+
+    const blink = isBlinking(3.1);
+    if (hero.mood === 'ko') {
+      ctx.strokeStyle = '#231942';
+      ctx.lineWidth = 2;
+      [-5.5, 5.5].forEach(ex => {
+        ctx.beginPath();
+        ctx.arc(ex, -15, 3.8, 0, Math.PI * 1.7);
+        ctx.stroke();
+      });
+    } else if (hero.mood === 'pinch') {
+      ctx.strokeStyle = '#231942';
+      ctx.lineWidth = 2.2;
+      ctx.beginPath();
+      ctx.moveTo(-9, -17); ctx.lineTo(-3, -14); ctx.lineTo(-9, -12);
+      ctx.moveTo(9, -17); ctx.lineTo(3, -14); ctx.lineTo(9, -12);
+      ctx.stroke();
+      ctx.fillStyle = '#48cae4';
+      ctx.beginPath();
+      ctx.arc(-13, -19, 3.4, 0, Math.PI * 2);
+      ctx.fill();
+    } else if (hero.mood === 'win') {
+      ctx.strokeStyle = '#231942';
+      ctx.lineWidth = 2.4;
+      [-5.5, 5.5].forEach(ex => {
+        ctx.beginPath();
+        ctx.arc(ex, -14, 3.8, Math.PI, Math.PI * 2);
+        ctx.stroke();
+      });
+      ctx.fillStyle = '#ff8fab';
+      ctx.beginPath();
+      ctx.arc(-9, -11, 3, 0, Math.PI * 2);
+      ctx.arc(9, -11, 3, 0, Math.PI * 2);
+      ctx.fill();
+    } else {
+      drawEyes(1, -15, 5.5, 2.8, blink);
+      ctx.strokeStyle = '#6d4c3d';
+      ctx.lineWidth = 2;
+      ctx.beginPath();
+      ctx.arc(1, -10, 3.8, 0.15, Math.PI - 0.15);
+      ctx.stroke();
+    }
+
+    // 装備中の剣・盾と残り3戦オーブ
+    if (hero.swordUses > 0) {
+      drawMiniSwordIcon(22, -4, 31, hero.swordRainbow);
+      for (let i = 0; i < 3; i++) {
+        ctx.fillStyle = i < hero.swordUses ? (hero.swordRainbow ? '#ff66c4' : '#ffd166') : 'rgba(255,255,255,0.28)';
+        ctx.strokeStyle = '#7f4f00';
+        ctx.lineWidth = 1.5;
+        ctx.beginPath();
+        ctx.arc(29, -22 + i * 9.5, 4.0, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.stroke();
+      }
+    } else {
+      drawMiniSwordIcon(18, 1, 20, false);
+    }
+
+    if (hero.shieldUses > 0) {
+      drawMiniShieldIcon(-18, 2, 24);
+      for (let i = 0; i < 3; i++) {
+        ctx.fillStyle = i < hero.shieldUses ? '#48cae4' : 'rgba(255,255,255,0.28)';
+        ctx.strokeStyle = '#1d3557';
+        ctx.lineWidth = 1.5;
+        ctx.beginPath();
+        ctx.arc(-29, -14 + i * 9.5, 4.0, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.stroke();
+      }
+    }
+
+    ctx.restore();
+
+    // 勇者の頭上に明るい白縁プレート付きでHPハート＆レベル星を特大はっきり表示！
+    drawHeroOverheadHUD(hero.x, hero.y - 46 * lvScale - 18);
+  }
+
+  function drawHeroOverheadHUD(cx, bottomY) {
+    const perRow = 7;
+    const rows = Math.ceil(hero.maxHp / perRow);
+    const colsMax = Math.min(perRow, hero.maxHp);
+    const heartGap = 19;
+    const starGap = 21;
+
+    const starTotalW = Math.max(84, (hero.level - 1) * starGap + 56);
+    const heartTotalW = Math.max(96, (colsMax - 1) * heartGap + 30);
+    const boxW = Math.max(starTotalW, heartTotalW) + 18;
+    const boxH = 32 + rows * 20;
+    const boxX = Math.max(12, Math.min(W - boxW - 12, cx - boxW / 2));
+    const boxY = bottomY - boxH;
+
+    // どんな空の色(朝・夕・夜)でもくっきり見える明るいクリーム白カプセル背景
+    ctx.save();
+    ctx.fillStyle = 'rgba(255, 252, 240, 0.93)';
+    ctx.strokeStyle = hero.hpPop > 0.1 ? '#ff4d6d' : '#3a86ff';
+    ctx.lineWidth = hero.hpPop > 0.1 ? 3.8 : 2.8;
+    roundRect(boxX, boxY, boxW, boxH, 16);
+    ctx.fill();
+    ctx.stroke();
+
+    const midX = boxX + boxW / 2;
+
+    // 上段: レベルの大きな金星 ＋ 次のレベルまでの小星スロット2個
+    const starScale = 1 + hero.starPop * 0.28;
+    const lvWidth = (hero.level - 1) * starGap;
+    const groupStartX = midX - (lvWidth + 36) / 2;
+    for (let i = 0; i < hero.level; i++) {
+      ctx.save();
+      ctx.translate(groupStartX + i * starGap, boxY + 15);
+      ctx.scale(starScale, starScale);
+      drawStar(0, 0, 10.5, '#ffc300', '#8c4a00');
+      ctx.restore();
+    }
+    // 経験値ゲージ(2個貯まると大きな星に進化！)
+    for (let s = 0; s < 2; s++) {
+      const filled = s < hero.stars;
+      drawStar(groupStartX + lvWidth + 19 + s * 14, boxY + 15, 6.2, filled ? '#ffe066' : '#e2e8f0', '#94a3b8');
+    }
+
+    // 下段: HPの大きな真っ赤なハート (減った分も白い空ハート枠ではっきり判別！)
+    const hpScale = 1 + hero.hpPop * 0.22;
+    for (let i = 0; i < hero.maxHp; i++) {
+      const row = Math.floor(i / perRow);
+      const col = i % perRow;
+      const inRow = Math.min(perRow, hero.maxHp - row * perRow);
+      const hx = midX - ((inRow - 1) * heartGap) / 2 + col * heartGap;
+      const hy = boxY + 31 + row * 19;
+      const filled = i < hero.hp;
+      ctx.save();
+      ctx.translate(hx, hy);
+      if (filled) ctx.scale(hpScale, hpScale);
+      drawHeart(0, 0, 12.5, filled ? '#ff2a55' : '#e9ecef', filled ? '#7a001e' : '#adb5bd');
+      ctx.restore();
+    }
+    ctx.restore();
+  }
+
+  function drawCastle(stageIdx) {
+    const cx = 1170;
+    const baseY = 454;
+    ctx.save();
+
+    if (crowns.length >= 5) {
+      const grad = ctx.createRadialGradient(cx, baseY - 130, 20, cx, baseY - 130, 175);
+      grad.addColorStop(0, 'rgba(255, 224, 102, 0.42)');
+      grad.addColorStop(1, 'rgba(255, 224, 102, 0)');
+      ctx.fillStyle = grad;
+      ctx.beginPath();
+      ctx.arc(cx, baseY - 130, 175, 0, Math.PI * 2);
+      ctx.fill();
+    }
+
+    const wallCol = stageIdx === 0 ? '#8d99ae' : (stageIdx === 1 ? '#7b6fa6' : '#5a4e7c');
+    const roofCol = stageIdx === 0 ? '#9b5de5' : (stageIdx === 1 ? '#7209b7' : '#d90429');
+
+    if (stageIdx >= 1) {
+      [-76, 76].forEach(ox => {
+        ctx.fillStyle = wallCol;
+        ctx.strokeStyle = '#2b2d42';
+        ctx.lineWidth = 3;
+        roundRect(cx + ox - 26, baseY - 175, 52, 175, 6);
+        ctx.fill();
+        ctx.stroke();
+        ctx.fillStyle = roofCol;
+        ctx.beginPath();
+        ctx.moveTo(cx + ox - 33, baseY - 173);
+        ctx.lineTo(cx + ox, baseY - 228);
+        ctx.lineTo(cx + ox + 33, baseY - 173);
+        ctx.closePath();
+        ctx.fill();
+        ctx.stroke();
+      });
+    }
+
+    if (stageIdx >= 2) {
+      ctx.fillStyle = '#ffd166';
+      ctx.strokeStyle = '#9e6300';
+      ctx.lineWidth = 2.5;
+      ctx.beginPath();
+      ctx.moveTo(cx - 52, baseY - 210);
+      ctx.quadraticCurveTo(cx - 98, baseY - 268, cx - 66, baseY - 284);
+      ctx.quadraticCurveTo(cx - 55, baseY - 246, cx - 32, baseY - 222);
+      ctx.moveTo(cx + 52, baseY - 210);
+      ctx.quadraticCurveTo(cx + 98, baseY - 268, cx + 66, baseY - 284);
+      ctx.quadraticCurveTo(cx + 55, baseY - 246, cx + 32, baseY - 222);
+      ctx.fill();
+      ctx.stroke();
+
+      const orbBob = Math.sin(worldTime * 3.5) * 6;
+      ctx.fillStyle = '#4cc9f0';
+      ctx.beginPath();
+      ctx.arc(cx, baseY - 292 + orbBob, 14, 0, Math.PI * 2);
+      ctx.fill();
+    }
+
+    const mainH = 172 + stageIdx * 30;
+    ctx.fillStyle = wallCol;
+    ctx.strokeStyle = '#2b2d42';
+    ctx.lineWidth = 3.2;
+    roundRect(cx - 62, baseY - mainH, 124, mainH, 8);
+    ctx.fill();
+    ctx.stroke();
+
+    ctx.fillStyle = roofCol;
+    ctx.beginPath();
+    ctx.moveTo(cx - 74, baseY - mainH + 2);
+    ctx.lineTo(cx, baseY - mainH - 68);
+    ctx.lineTo(cx + 74, baseY - mainH + 2);
+    ctx.closePath();
+    ctx.fill();
+    ctx.stroke();
+
+    const flagWave = Math.sin(worldTime * 6) * 5;
+    ctx.strokeStyle = '#ffd166';
+    ctx.lineWidth = 3;
+    ctx.beginPath();
+    ctx.moveTo(cx, baseY - mainH - 68);
+    ctx.lineTo(cx, baseY - mainH - 102);
+    ctx.stroke();
+    ctx.fillStyle = crowns.length >= 5 ? '#ffd166' : '#f15bb5';
+    ctx.beginPath();
+    ctx.moveTo(cx, baseY - mainH - 102);
+    ctx.quadraticCurveTo(cx + 16, baseY - mainH - 98 + flagWave, cx + 32, baseY - mainH - 91 - flagWave * 0.5);
+    ctx.lineTo(cx, baseY - mainH - 80);
+    ctx.closePath();
+    ctx.fill();
+
+    // 夕方〜夜になると窓から暖かいオレンジの灯りが輝く
+    const winGlow = Math.min(1, skyProgress * 1.3);
+    ctx.fillStyle = lerpColor([110, 120, 145], [255, 208, 70], winGlow);
+    roundRect(cx - 34, baseY - 135, 22, 30, 11);
+    ctx.fill();
+    roundRect(cx + 12, baseY - 135, 22, 30, 11);
+    ctx.fill();
+
+    ctx.fillStyle = '#4a2c2a';
+    ctx.strokeStyle = '#2b1817';
+    ctx.lineWidth = 3;
+    ctx.beginPath();
+    ctx.moveTo(cx - 27, baseY);
+    ctx.lineTo(cx - 27, baseY - 48);
+    ctx.arc(cx, baseY - 48, 27, Math.PI, Math.PI * 2);
+    ctx.lineTo(cx + 27, baseY);
+    ctx.closePath();
+    ctx.fill();
+    ctx.stroke();
+
+    ctx.restore();
+  }
+
+  function drawDemonLord() {
+    ctx.save();
+    const shakeX = demon.hitShake > 0 ? Math.sin(worldTime * 55) * 8 * demon.hitShake : 0;
+    const lungeX = -demon.attackLunge * 26;
+    const breath = 1 + Math.sin(worldTime * 3.1) * 0.035;
+
+    ctx.translate(demon.x + shakeX + lungeX, demon.y);
+
+    if (demon.mood === 'joyko') {
+      demon.koFall = Math.min(1, demon.koFall + 0.04);
+      ctx.translate(18 * demon.koFall, -8 * Math.sin(demon.koFall * Math.PI));
+      ctx.rotate(demon.koFall * 1.15);
+    } else {
+      ctx.scale(2 - breath, breath);
+    }
+
+    ctx.fillStyle = 'rgba(0,0,0,0.22)';
+    ctx.beginPath();
+    ctx.ellipse(0, 32, 29, 9.5, 0, 0, Math.PI * 2);
+    ctx.fill();
+
+    ctx.fillStyle = currentStageIdx === 2 ? '#9d0208' : '#5a189a';
+    ctx.strokeStyle = '#240046';
+    ctx.lineWidth = 2.8;
+    ctx.beginPath();
+    ctx.moveTo(-18, -14);
+    ctx.quadraticCurveTo(-40, 14, -34, 30);
+    ctx.lineTo(34, 30);
+    ctx.quadraticCurveTo(40, 14, 18, -14);
+    ctx.closePath();
+    ctx.fill();
+    ctx.stroke();
+
+    ctx.fillStyle = '#3c096c';
+    roundRect(-20, -10, 40, 38, 12);
+    ctx.fill();
+    ctx.stroke();
+    ctx.fillStyle = '#ffd166';
+    ctx.beginPath();
+    ctx.arc(0, -4, 6, 0, Math.PI * 2);
+    ctx.fill();
+
+    ctx.fillStyle = '#e0c3fc';
+    ctx.strokeStyle = '#3c096c';
+    ctx.lineWidth = 2.6;
+    ctx.beginPath();
+    ctx.arc(0, -24, 19, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.stroke();
+
+    const hornH = 16 + currentStageIdx * 5;
+    ctx.fillStyle = '#ffd166';
+    ctx.strokeStyle = '#9e6300';
+    ctx.beginPath();
+    ctx.moveTo(-13, -36);
+    ctx.quadraticCurveTo(-24, -38 - hornH, -15, -42 - hornH);
+    ctx.quadraticCurveTo(-8, -42, -5, -40);
+    ctx.moveTo(13, -36);
+    ctx.quadraticCurveTo(24, -38 - hornH, 15, -42 - hornH);
+    ctx.quadraticCurveTo(8, -42, 5, -40);
+    ctx.fill();
+    ctx.stroke();
+
+    if (demon.mood !== 'joyko') {
+      drawCrownIcon(0, -47, 17, currentStageIdx, true);
+    }
+
+    const blink = isBlinking(7.4);
+    if (demon.mood === 'joyko') {
+      ctx.strokeStyle = '#3c096c';
+      ctx.lineWidth = 2.8;
+      [-7, 7].forEach(ex => {
+        ctx.beginPath();
+        ctx.arc(ex, -23, 4.8, Math.PI, Math.PI * 2);
+        ctx.stroke();
+      });
+      ctx.fillStyle = '#ff758f';
+      ctx.beginPath();
+      ctx.arc(-12, -18, 4, 0, Math.PI * 2);
+      ctx.arc(12, -18, 4, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.fillStyle = '#ff4d6d';
+      ctx.beginPath();
+      ctx.arc(0, -16, 5.5, 0, Math.PI);
+      ctx.fill();
+
+      ctx.fillStyle = '#e0c3fc';
+      ctx.strokeStyle = '#3c096c';
+      ctx.lineWidth = 2.2;
+      ctx.beginPath();
+      ctx.arc(-26, -12, 6, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.stroke();
+      ctx.beginPath();
+      ctx.moveTo(-28, -17); ctx.lineTo(-32, -28);
+      ctx.moveTo(-24, -17); ctx.lineTo(-21, -28);
+      ctx.stroke();
+    } else if (demon.mood === 'oops') {
+      ctx.strokeStyle = '#3c096c';
+      ctx.lineWidth = 2.5;
+      ctx.beginPath();
+      ctx.moveTo(-12, -28); ctx.lineTo(-4, -25);
+      ctx.moveTo(12, -28); ctx.lineTo(4, -25);
+      ctx.stroke();
+      drawEyes(0, -22, 7, 3, false);
+      ctx.beginPath();
+      ctx.arc(0, -13, 4.5, Math.PI + 0.3, Math.PI * 2 - 0.3);
+      ctx.stroke();
+      const dropY = (worldTime * 22) % 10;
+      ctx.fillStyle = '#48cae4';
+      ctx.beginPath();
+      ctx.arc(22, -30 + dropY, 4.5, 0, Math.PI * 2);
+      ctx.fill();
+    } else {
+      drawEyes(-1, -24, 7, 3.4, blink);
+      ctx.strokeStyle = '#3c096c';
+      ctx.lineWidth = 2.3;
+      ctx.beginPath();
+      ctx.arc(-1, -18, 5.5, 0.15, Math.PI - 0.15);
+      ctx.stroke();
+      if (demon.mood === 'excited') {
+        const hBob = Math.sin(worldTime * 7) * 4;
+        drawHeart(-28, -42 + hBob, 10, '#ff758f', null);
+      }
+    }
+
+    ctx.restore();
+
+    // 魔王頭上の明るい白縁ステータスプレート
+    if (demon.mood !== 'joyko') {
+      const st = STAGES[currentStageIdx];
+      const perRow = 8;
+      const rows = Math.ceil(demon.maxHp / perRow);
+      const cols = Math.min(perRow, demon.maxHp);
+      const boxW = cols * 15 + 22;
+      const boxH = 26 + rows * 16;
+      const bx = Math.min(W - boxW - 10, demon.x - boxW / 2);
+      const by = demon.y - 72 - boxH;
+
+      ctx.save();
+      ctx.fillStyle = 'rgba(255, 248, 255, 0.92)';
+      ctx.strokeStyle = '#9d4edd';
+      ctx.lineWidth = 2.6;
+      roundRect(bx, by, boxW, boxH, 14);
+      ctx.fill();
+      ctx.stroke();
+
+      const midX = bx + boxW / 2;
+      for (let i = 0; i < st.bossPowerIcons; i++) {
+        drawMiniSwordIcon(midX - ((st.bossPowerIcons - 1) * 14) / 2 + i * 14, by + 13, 13, false);
+      }
+      for (let i = 0; i < demon.maxHp; i++) {
+        const row = Math.floor(i / perRow);
+        const col = i % perRow;
+        const inRow = Math.min(perRow, demon.maxHp - row * perRow);
+        const hx = midX - ((inRow - 1) * 15) / 2 + col * 15;
+        const hy = by + 26 + row * 15;
+        const filled = i < demon.hp;
+        drawHeart(hx, hy, 9.8, filled ? '#9d4edd' : '#e9ecef', filled ? '#3c096c' : '#adb5bd');
+      }
+      ctx.restore();
+    }
+  }
+
+  // =========================================================================
+  // 画面全体に広がる野原と道・朝→夕方→夜のドラマチックな空変化描画
+  // =========================================================================
+  function lerpColor(c1, c2, t) {
+    const r = Math.round(c1[0] + (c2[0] - c1[0]) * t);
+    const g = Math.round(c1[1] + (c2[1] - c1[1]) * t);
+    const b = Math.round(c1[2] + (c2[2] - c1[2]) * t);
+    return `rgb(${r},${g},${b})`;
+  }
+
+  function getSkyPalette(p) {
+    // 0.0: 爽やかな青空の朝 → 0.5: 燃えるような茜色・黄金の夕焼け → 1.0: 星空と満月の群青の夜
+    const morningTop = [68, 184, 248], morningMid = [148, 224, 255], morningBot = [220, 248, 255];
+    const sunsetTop  = [88, 38, 128],  sunsetMid  = [238, 96, 85],   sunsetBot  = [255, 190, 76];
+    const nightTop   = [14, 18, 48],   nightMid   = [36, 32, 86],    nightBot   = [68, 52, 118];
+
+    if (p <= 0.5) {
+      const t = p * 2;
+      return {
+        top: lerpColor(morningTop, sunsetTop, t),
+        mid: lerpColor(morningMid, sunsetMid, t),
+        bot: lerpColor(morningBot, sunsetBot, t)
+      };
+    } else {
+      const t = (p - 0.5) * 2;
+      return {
+        top: lerpColor(sunsetTop, nightTop, t),
+        mid: lerpColor(sunsetMid, nightMid, t),
+        bot: lerpColor(sunsetBot, nightBot, t)
+      };
+    }
+  }
+
+  function drawWorldBackground() {
+    const leftEdge = -viewOffsetX / viewScale - 40;
+    const rightEdge = W + viewOffsetX / viewScale + 40;
+    const topEdge = -viewOffsetY / viewScale - 40;
+    const bottomEdge = H + viewOffsetY / viewScale + 40;
+    const fullW = rightEdge - leftEdge;
+
+    // 3色グラデーションで朝→夕焼け→夜空をはっきり美しく表現
+    const pal = getSkyPalette(skyProgress);
+    const skyGrad = ctx.createLinearGradient(0, Math.max(0, topEdge), 0, 420);
+    skyGrad.addColorStop(0, pal.top);
+    skyGrad.addColorStop(0.58, pal.mid);
+    skyGrad.addColorStop(1, pal.bot);
+    ctx.fillStyle = skyGrad;
+    ctx.fillRect(leftEdge, topEdge, fullW, 445 - topEdge);
+
+    // 太陽が西へ傾き真っ赤な夕日となって沈む演出
+    if (skyProgress < 0.76) {
+      const sunT = Math.min(1, skyProgress / 0.76);
+      const sunX = 210 + sunT * 520;
+      const sunY = 128 + Math.pow(sunT, 1.3) * 255;
+      ctx.save();
+      ctx.globalAlpha = 1 - Math.max(0, (skyProgress - 0.55) / 0.21);
+      const sunGlow = ctx.createRadialGradient(sunX, sunY, 10, sunX, sunY, 82);
+      sunGlow.addColorStop(0, skyProgress < 0.28 ? 'rgba(255,245,160,0.9)' : 'rgba(255,120,60,0.85)');
+      sunGlow.addColorStop(1, 'rgba(255,120,60,0)');
+      ctx.fillStyle = sunGlow;
+      ctx.beginPath();
+      ctx.arc(sunX, sunY, 82, 0, Math.PI * 2);
+      ctx.fill();
+
+      ctx.fillStyle = skyProgress < 0.28 ? '#ffe66d' : '#ff5e3a';
+      ctx.beginPath();
+      ctx.arc(sunX, sunY, 40, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.restore();
+    }
+
+    // 夕方後半〜夜に輝く星空と大きな三日月/満月
+    if (skyProgress > 0.38) {
+      const moonAlpha = Math.min(1, (skyProgress - 0.38) / 0.42);
+      ctx.save();
+      ctx.globalAlpha = moonAlpha;
+      nightStars.forEach(st => {
+        const tw = 0.4 + 0.6 * Math.sin(worldTime * 3.4 + st.phase);
+        ctx.fillStyle = `rgba(255, 248, 196, ${tw * moonAlpha})`;
+        ctx.beginPath();
+        ctx.arc(st.x, st.y, st.r, 0, Math.PI * 2);
+        ctx.fill();
+      });
+
+      const moonY = 185 - moonAlpha * 58;
+      const mGlow = ctx.createRadialGradient(1015, moonY, 8, 1015, moonY, 72);
+      mGlow.addColorStop(0, 'rgba(255, 243, 176, 0.65)');
+      mGlow.addColorStop(1, 'rgba(255, 243, 176, 0)');
+      ctx.fillStyle = mGlow;
+      ctx.beginPath();
+      ctx.arc(1015, moonY, 72, 0, Math.PI * 2);
+      ctx.fill();
+
+      ctx.fillStyle = '#fff3b0';
+      ctx.beginPath();
+      ctx.arc(1015, moonY, 34, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.restore();
+    }
+
+    // 流れる雲 (朝は白、夕方は茜ピンク、夜は群青シルバーに染まる)
+    clouds.forEach(cl => {
+      ctx.save();
+      ctx.translate(cl.x, cl.y);
+      ctx.scale(cl.size, cl.size);
+      if (skyProgress < 0.32) {
+        ctx.fillStyle = 'rgba(255, 255, 255, 0.90)';
+      } else if (skyProgress < 0.68) {
+        ctx.fillStyle = 'rgba(255, 188, 148, 0.82)';
+      } else {
+        ctx.fillStyle = 'rgba(175, 175, 225, 0.36)';
+      }
+      ctx.beginPath();
+      ctx.arc(0, 0, 26, 0, Math.PI * 2);
+      ctx.arc(24, -6, 30, 0, Math.PI * 2);
+      ctx.arc(52, 0, 24, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.restore();
+    });
+
+    if (skyProgress < 0.72) {
+      ctx.strokeStyle = 'rgba(50, 40, 75, 0.55)';
+      ctx.lineWidth = 2.2;
+      birds.forEach(b => {
+        const wy = Math.sin(worldTime * 9 + b.wingPhase) * 5;
+        ctx.beginPath();
+        ctx.moveTo(b.x - 9, b.y + wy);
+        ctx.quadraticCurveTo(b.x - 4, b.y - 5, b.x, b.y);
+        ctx.quadraticCurveTo(b.x + 4, b.y - 5, b.x + 9, b.y + wy);
+        ctx.stroke();
+      });
+    }
+
+    // 遠景の丘陵と画面下端まで広がる広大な野原 (朝緑 → 夕暮れ琥珀緑 → 夜群青緑)
+    const hillMorning = [132, 218, 118], hillSunset = [156, 142, 84], hillNight = [44, 62, 102];
+    const meadowMorning = [98, 198, 96], meadowSunset = [122, 124, 72], meadowNight = [32, 48, 82];
+
+    const hillCol = skyProgress <= 0.5
+      ? lerpColor(hillMorning, hillSunset, skyProgress * 2)
+      : lerpColor(hillSunset, hillNight, (skyProgress - 0.5) * 2);
+    const meadowCol = skyProgress <= 0.5
+      ? lerpColor(meadowMorning, meadowSunset, skyProgress * 2)
+      : lerpColor(meadowSunset, meadowNight, (skyProgress - 0.5) * 2);
+
+    ctx.fillStyle = hillCol;
+    ctx.beginPath();
+    ctx.moveTo(leftEdge, 410);
+    ctx.quadraticCurveTo(250, 275, 560, 382);
+    ctx.quadraticCurveTo(890, 268, rightEdge, 392);
+    ctx.lineTo(rightEdge, 500);
+    ctx.lineTo(leftEdge, 500);
+    ctx.closePath();
+    ctx.fill();
+
+    // 画面下部まで全面に広がる豊かな野原
+    ctx.fillStyle = meadowCol;
+    ctx.fillRect(leftEdge, 380, fullW, bottomEdge - 380);
+
+    // 野原の柔らかな日向グラデーション帯
+    ctx.fillStyle = 'rgba(255, 255, 255, 0.08)';
+    ctx.beginPath();
+    ctx.ellipse(640, 560, 580, 120, 0, 0, Math.PI * 2);
+    ctx.fill();
+
+    // 村から魔王城へ続く立体感のある広い街道
+    ctx.save();
+    ctx.strokeStyle = lerpColor([184, 148, 102], [88, 76, 88], skyProgress * 0.8);
+    ctx.lineWidth = 104;
+    ctx.lineCap = 'round';
+    ctx.beginPath();
+    ctx.moveTo(92, 466);
+    ctx.quadraticCurveTo(600, 504, 1140, 458);
+    ctx.stroke();
+
+    ctx.strokeStyle = lerpColor([244, 220, 172], [146, 132, 136], skyProgress * 0.78);
+    ctx.lineWidth = 90;
+    ctx.beginPath();
+    ctx.moveTo(92, 464);
+    ctx.quadraticCurveTo(600, 502, 1140, 456);
+    ctx.stroke();
+
+    // 進行方向が自然にわかる流れる光の道しるべ破線
+    ctx.strokeStyle = 'rgba(255,255,255,0.42)';
+    ctx.lineWidth = 5;
+    ctx.setLineDash([14, 18]);
+    ctx.lineDashOffset = -worldTime * 30;
+    ctx.beginPath();
+    ctx.moveTo(148, 466);
+    ctx.quadraticCurveTo(600, 502, 1065, 458);
+    ctx.stroke();
+    ctx.restore();
+
+    decorations.filter(d => d.layer === 'back').forEach(drawDecoration);
+
+    drawVillage();
+    drawCastle(currentStageIdx);
+  }
+
+  function drawVillage() {
+    ctx.save();
+    const baseY = 436;
+    ctx.fillStyle = '#fff3d6';
+    ctx.strokeStyle = '#7f5539';
+    ctx.lineWidth = 2.6;
+    roundRect(32, baseY - 52, 60, 52, 6);
+    ctx.fill();
+    ctx.stroke();
+    ctx.fillStyle = '#ff6b6b';
+    ctx.beginPath();
+    ctx.moveTo(24, baseY - 48);
+    ctx.lineTo(62, baseY - 86);
+    ctx.lineTo(100, baseY - 48);
+    ctx.closePath();
+    ctx.fill();
+    ctx.stroke();
+    ctx.fillStyle = '#b07d62';
+    roundRect(54, baseY - 26, 16, 26, 4);
+    ctx.fill();
+
+    // 風車小屋
+    ctx.fillStyle = '#f8edeb';
+    roundRect(100, baseY - 70, 38, 58, 6);
+    ctx.fill();
+    ctx.stroke();
+    ctx.save();
+    ctx.translate(119, baseY - 62);
+    ctx.rotate(worldTime * 1.2);
+    ctx.fillStyle = '#ffd166';
+    for (let i = 0; i < 4; i++) {
+      ctx.rotate(Math.PI / 2);
+      roundRect(-4, -33, 8, 29, 3);
+      ctx.fill();
+      ctx.stroke();
+    }
+    ctx.restore();
+    ctx.restore();
+  }
+
+  function drawDecoration(d) {
+    ctx.save();
+    const sway = Math.sin(worldTime * 2.4 + d.phase) * 3.5;
+    ctx.translate(d.x, d.y);
+
+    if (d.kind === 'roundTree') {
+      ctx.scale(d.scale, d.scale);
+      ctx.fillStyle = '#8d5524';
+      roundRect(-6, -24, 12, 28, 3);
+      ctx.fill();
+      ctx.fillStyle = lerpColor([72, 182, 78], [40, 86, 84], skyProgress * 0.85);
+      ctx.beginPath();
+      ctx.arc(sway * 0.4, -36, 23, 0, Math.PI * 2);
+      ctx.arc(-13 + sway * 0.4, -26, 17, 0, Math.PI * 2);
+      ctx.arc(13 + sway * 0.4, -26, 17, 0, Math.PI * 2);
+      ctx.fill();
+    } else if (d.kind === 'pineTree') {
+      ctx.scale(d.scale, d.scale);
+      ctx.fillStyle = '#7f4f24';
+      roundRect(-5, -20, 10, 24, 2);
+      ctx.fill();
+      ctx.fillStyle = lerpColor([52, 158, 90], [34, 74, 80], skyProgress * 0.85);
+      ctx.beginPath();
+      ctx.moveTo(-23, -16); ctx.lineTo(sway * 0.4, -54); ctx.lineTo(23, -16); ctx.closePath();
+      ctx.moveTo(-19, -32); ctx.lineTo(sway * 0.6, -68); ctx.lineTo(19, -32); ctx.closePath();
+      ctx.fill();
+    } else if (d.kind === 'flag') {
+      const fWave = Math.sin(worldTime * 6 + d.phase) * 5;
+      ctx.strokeStyle = '#6c584c';
+      ctx.lineWidth = 3;
+      ctx.beginPath();
+      ctx.moveTo(0, 4);
+      ctx.lineTo(0, -46);
+      ctx.stroke();
+      ctx.fillStyle = d.color;
+      ctx.beginPath();
+      ctx.moveTo(0, -46);
+      ctx.quadraticCurveTo(14, -42 + fWave, 29, -36 - fWave * 0.4);
+      ctx.lineTo(0, -26);
+      ctx.closePath();
+      ctx.fill();
+    } else if (d.kind === 'torch') {
+      ctx.fillStyle = '#6c757d';
+      roundRect(-4, -26, 8, 30, 3);
+      ctx.fill();
+      ctx.fillStyle = '#495057';
+      roundRect(-8, -30, 16, 6, 2);
+      ctx.fill();
+      // 夕方〜夜になると松明が明るく灯る！
+      if (skyProgress > 0.22) {
+        const flk = 1 + Math.sin(worldTime * 15 + d.phase) * 0.16;
+        const glow = ctx.createRadialGradient(0, -36, 2, 0, -36, 40);
+        glow.addColorStop(0, `rgba(255, 196, 65, ${0.72 * skyProgress})`);
+        glow.addColorStop(1, 'rgba(255, 140, 0, 0)');
+        ctx.fillStyle = glow;
+        ctx.beginPath();
+        ctx.arc(0, -36, 40, 0, Math.PI * 2);
+        ctx.fill();
+
+        ctx.fillStyle = '#ff9f1c';
+        ctx.beginPath();
+        ctx.arc(0, -35, 7 * flk, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.fillStyle = '#fff3b0';
+        ctx.beginPath();
+        ctx.arc(0, -34, 3.8 * flk, 0, Math.PI * 2);
+        ctx.fill();
+      }
+    } else if (d.kind === 'flower') {
+      ctx.strokeStyle = '#40916c';
+      ctx.lineWidth = 2.4;
+      ctx.beginPath();
+      ctx.moveTo(0, 5);
+      ctx.quadraticCurveTo(sway * 0.4, -4, sway * 0.5, -10);
+      ctx.stroke();
+      ctx.translate(sway * 0.5, -11);
+      ctx.fillStyle = d.color;
+      for (let p = 0; p < 5; p++) {
+        const a = (p * Math.PI * 2) / 5;
+        ctx.beginPath();
+        ctx.arc(Math.cos(a) * 4.5, Math.sin(a) * 4.5, 3.4, 0, Math.PI * 2);
+        ctx.fill();
+      }
+      ctx.fillStyle = '#ffd166';
+      ctx.beginPath();
+      ctx.arc(0, 0, 2.7, 0, Math.PI * 2);
+      ctx.fill();
+    }
+    ctx.restore();
+  }
+
+  // =========================================================================
+  // 道のカードソケット石碑マス & フィールド上の手下(強さに応じた体格差！)描画
+  // =========================================================================
+  function drawRoadSlotsAndFieldEntities() {
+    // マス同士を繋ぐステップ矢印シェブロン (左→右へ順番に進む連鎖が一目瞭然)
+    for (let i = 0; i < roadSlots.length - 1; i++) {
+      const a = roadSlots[i];
+      const b = roadSlots[i + 1];
+      const mx = (a.x + b.x) / 2;
+      const my = (a.y + b.y) / 2 + 4;
+      const pulse = 0.45 + 0.35 * Math.sin(worldTime * 4 - i * 0.7);
+      ctx.save();
+      ctx.strokeStyle = `rgba(255, 250, 225, ${pulse})`;
+      ctx.lineWidth = 4.5;
+      ctx.lineCap = 'round';
+      ctx.lineJoin = 'round';
+      ctx.beginPath();
+      ctx.moveTo(mx - 6, my - 8);
+      ctx.lineTo(mx + 5, my);
+      ctx.lineTo(mx - 6, my + 8);
+      ctx.stroke();
+      ctx.restore();
+    }
+
+    roadSlots.forEach((s, idx) => {
+      const isHover = dragState.active && dragState.hoverSlotIdx === idx;
+      ctx.save();
+      ctx.translate(s.x, s.y);
+
+      // 点だけの楕円を廃止し、カードをカチッとはめ込める立体ソケット台座に刷新！
+      const w = isHover ? 86 : 76;
+      const h = isHover ? 60 : 52;
+
+      // 台座の立体側面
+      ctx.fillStyle = isHover ? '#e09f3e' : '#9c7a54';
+      roundRect(-w / 2, -h / 2 + 8, w, h, 16);
+      ctx.fill();
+
+      // 台座の上面
+      ctx.fillStyle = isHover ? '#fff3b0' : '#fdf6e4';
+      ctx.strokeStyle = isHover ? '#ff7b00' : '#b08968';
+      ctx.lineWidth = isHover ? 4.5 : 3.2;
+      roundRect(-w / 2, -h / 2 + 2, w, h, 16);
+      ctx.fill();
+      ctx.stroke();
+
+      // 空きマスの内側にはカード枠シルエットと右向きステップ紋章
+      if (!s.cardUid) {
+        ctx.strokeStyle = 'rgba(176, 137, 104, 0.45)';
+        ctx.lineWidth = 2;
+        ctx.setLineDash([5, 5]);
+        roundRect(-w / 2 + 9, -h / 2 + 9, w - 18, h - 14, 10);
+        ctx.stroke();
+        ctx.setLineDash([]);
+
+        // 城に近づくマスほど暖色になる小さなステップ宝石 (朝→夕→夜とも連動)
+        const ratio = idx / Math.max(1, roadSlots.length - 1);
+        ctx.fillStyle = ratio < 0.4 ? '#4cc9f0' : (ratio < 0.75 ? '#ff9f1c' : '#9b5de5');
+        ctx.beginPath();
+        ctx.moveTo(-6, -5);
+        ctx.lineTo(8, 2);
+        ctx.lineTo(-6, 9);
+        ctx.closePath();
+        ctx.fill();
+      }
+      ctx.restore();
+
+      // 配置された手下・しかけを道の上に描画 (bodyScaleで弱い手下は小さく、強い手下は大きく聳える！)
+      if (s.cardUid && !s.cleared) {
+        const card = deckCards.find(c => c.uid === s.cardUid);
+        if (card && (!dragState.active || dragState.cardUid !== card.uid)) {
+          const shakeX = s.hitShake > 0 ? Math.sin(worldTime * 55) * 7 * s.hitShake : 0;
+          const def = CARD_DB[card.typeId];
+          const bScale = def.bodyScale || 1.0;
+
+          // 強さ色の足元リング
+          ctx.save();
+          ctx.fillStyle = def.bg;
+          ctx.strokeStyle = def.frame;
+          ctx.lineWidth = 4;
+          roundRect(s.x - 36, s.y - 22, 72, 48, 14);
+          ctx.fill();
+          ctx.stroke();
+          ctx.restore();
+
+          const artOffsetY = -14 - (bScale - 0.8) * 18;
+          drawCardArt(card.typeId, s.x + shakeX, s.y + artOffsetY, 0.96 * bScale, card.uid);
+
+          // 手下の頭上に白縁プレート付きでHPハート＆攻撃剣を表示！
+          if (def.kind === 'monster') {
+            const maxH = s.enemyMaxHp || def.hp;
+            const curH = phase === PHASE.PLANNING ? def.hp : s.enemyHp;
+            const perRow = 6;
+            const rows = Math.ceil(maxH / perRow);
+            const cols = Math.min(perRow, maxH);
+            const plateW = Math.max(cols * 13 + 12, def.powerIcons * 11 + 14);
+            const plateH = 16 + rows * 13;
+            const py = s.y + artOffsetY - 30 * bScale - plateH;
+
+            ctx.save();
+            ctx.fillStyle = 'rgba(255, 252, 245, 0.90)';
+            ctx.strokeStyle = def.frame;
+            ctx.lineWidth = 2.2;
+            roundRect(s.x - plateW / 2, py, plateW, plateH, 9);
+            ctx.fill();
+            ctx.stroke();
+
+            // 強さの剣マーク
+            for (let k = 0; k < def.powerIcons; k++) {
+              drawMiniSwordIcon(s.x - ((def.powerIcons - 1) * 10) / 2 + k * 10, py + 8, 9.5, false);
+            }
+            // 残りハート
+            for (let h = 0; h < maxH; h++) {
+              const row = Math.floor(h / perRow);
+              const col = h % perRow;
+              const inRow = Math.min(perRow, maxH - row * perRow);
+              const hx = s.x - ((inRow - 1) * 12.5) / 2 + col * 12.5;
+              const hy = py + 16 + row * 12.5;
+              drawHeart(hx, hy, 8.2, h < curH ? '#ff3355' : '#e9ecef', h < curH ? '#6a040f' : '#adb5bd');
+            }
+            ctx.restore();
+          }
+        }
+      }
+    });
+  }
+
+  // =========================================================================
+  // 低く細く引き締めた下部カード置き場パネル (高さ136px・約15.8%！左右の空きなし)
+  // =========================================================================
+  const CARD_W = 76;
+  const CARD_H = 104;
+
+  function drawSingleCard(card, cx, cy, scale = 1, ghost = false) {
+    const def = CARD_DB[card.typeId];
+    ctx.save();
+    ctx.translate(cx, cy);
+    ctx.scale(scale, scale);
+    if (ghost) ctx.globalAlpha = 0.25;
+
+    // 次の城で新しく増えた手下カードへのキラキラ金枠ハイライト
+    if (!ghost && stageIntroGlow > 0 && card.isNewInStage) {
+      const pulse = 0.5 + 0.5 * Math.sin(worldTime * 9);
+      ctx.fillStyle = `rgba(255, 214, 70, ${0.45 + pulse * 0.35})`;
+      roundRect(-CARD_W / 2 - 7, -CARD_H / 2 - 7, CARD_W + 14, CARD_H + 14, 18);
+      ctx.fill();
+    }
+
+    if (!ghost) {
+      ctx.fillStyle = 'rgba(15, 20, 38, 0.25)';
+      roundRect(-CARD_W / 2 + 2, -CARD_H / 2 + 4, CARD_W, CARD_H, 14);
+      ctx.fill();
+    }
+
+    // 強さ段階に応じた鮮やかなカード背景＆太枠 (緑→黄橙→赤紫)
+    ctx.fillStyle = def.bg;
+    ctx.strokeStyle = def.frame;
+    ctx.lineWidth = def.tier >= 4 ? 5.2 : 4.2;
+    roundRect(-CARD_W / 2, -CARD_H / 2, CARD_W, CARD_H, 14);
+    ctx.fill();
+    ctx.stroke();
+
+    // 上部アイコン帯
+    if (def.kind === 'monster') {
+      const cnt = def.powerIcons;
+      const gap = Math.min(10.5, 58 / Math.max(1, cnt));
+      for (let i = 0; i < cnt; i++) {
+        drawMiniSwordIcon(-((cnt - 1) * gap) / 2 + i * gap, -CARD_H / 2 + 14, 10.5, false);
+      }
+    } else if (def.kind === 'heal' || def.kind === 'fullheal' || def.kind === 'inn') {
+      const hCnt = def.kind === 'heal' ? 2 : 3;
+      for (let i = 0; i < hCnt; i++) {
+        drawHeart(-((hCnt - 1) * 13) / 2 + i * 13, -CARD_H / 2 + 9, 8.2, '#ff3355', '#800f2f');
+      }
+    } else if (def.kind === 'sword' || def.kind === 'shield') {
+      for (let i = 0; i < 3; i++) {
+        ctx.fillStyle = def.kind === 'sword' ? '#ffd166' : '#48cae4';
+        ctx.strokeStyle = '#6f4518';
+        ctx.lineWidth = 1.5;
+        ctx.beginPath();
+        ctx.arc(-13 + i * 13, -CARD_H / 2 + 13, 4.4, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.stroke();
+      }
+    }
+
+    // 中央イラスト: カードの中でも弱い手下は小さく、強い手下は枠いっぱいに大きく描く！
+    const cardArtScale = def.kind === 'monster'
+      ? (0.52 + (def.bodyScale - 0.7) * 0.56)
+      : 0.74;
+    drawCardArt(card.typeId, 0, 5, cardArtScale, card.uid * 1.3);
+
+    // 下部報酬星マーク
+    if (def.kind === 'monster') {
+      for (let i = 0; i < def.stars; i++) {
+        drawStar(-((def.stars - 1) * 14) / 2 + i * 14, CARD_H / 2 - 13, 6.8, '#ffc300', '#8c4a00');
+      }
+    }
+
+    // 新登場カードには左上に輝くきらめき星印
+    if (!ghost && card.isNewInStage) {
+      drawStar(-CARD_W / 2 + 6, -CARD_H / 2 + 6, 8.5, '#ffd000', '#9e5800');
+    }
+
+    ctx.restore();
+  }
+
+  function drawBottomTrayAndButtons() {
+    // カード枚数にぴったり合わせた細く低い木製ドック (Y=716〜848, 高さ132px・左右の無駄な空きなし！)
+    const firstX = deckCards.length > 0 ? deckCards[0].homeX : 200;
+    const lastX = deckCards.length > 0 ? deckCards[deckCards.length - 1].homeX : 1060;
+    const dockX = firstX - 54;
+    const dockW = (lastX - firstX) + 108;
+    const dockY = 720;
+    const dockH = 130;
+
+    ctx.save();
+    ctx.fillStyle = 'rgba(20, 30, 20, 0.22)';
+    roundRect(dockX + 3, dockY + 5, dockW, dockH, 24);
+    ctx.fill();
+
+    const trayGrad = ctx.createLinearGradient(0, dockY, 0, dockY + dockH);
+    trayGrad.addColorStop(0, 'rgba(255, 248, 226, 0.94)');
+    trayGrad.addColorStop(1, 'rgba(234, 210, 168, 0.95)');
+    ctx.fillStyle = trayGrad;
+    ctx.strokeStyle = '#9c7248';
+    ctx.lineWidth = 3.8;
+    roundRect(dockX, dockY, dockW, dockH, 24);
+    ctx.fill();
+    ctx.stroke();
+    ctx.restore();
+
+    deckCards.forEach(c => {
+      if (c.slotIdx >= 0 || (dragState.active && dragState.cardUid === c.uid)) {
+        drawSingleCard(c, c.homeX, c.homeY, 0.94, true);
+      } else {
+        drawSingleCard(c, c.homeX, c.homeY, 1.0, false);
+      }
+    });
+
+    // 左端: お片付け全戻しボタン (長押し)
+    const resetBtn = UI_BUTTONS.clearAll;
+    const hasPlaced = deckCards.some(c => c.slotIdx >= 0);
+    ctx.save();
+    ctx.globalAlpha = (phase === PHASE.PLANNING && hasPlaced) ? 1.0 : 0.45;
+    ctx.fillStyle = '#fff9ec';
+    ctx.strokeStyle = '#b07d62';
+    ctx.lineWidth = 3.8;
+    ctx.beginPath();
+    ctx.arc(resetBtn.x, resetBtn.y, resetBtn.r, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.stroke();
+
+    ctx.fillStyle = '#e07a5f';
+    roundRect(resetBtn.x - 14, resetBtn.y - 19, 21, 26, 4);
+    ctx.fill();
+    ctx.strokeStyle = '#3d405b';
+    ctx.lineWidth = 3.8;
+    ctx.beginPath();
+    ctx.moveTo(resetBtn.x + 8, resetBtn.y - 10);
+    ctx.lineTo(resetBtn.x + 8, resetBtn.y + 14);
+    ctx.moveTo(resetBtn.x - 1, resetBtn.y + 5);
+    ctx.lineTo(resetBtn.x + 8, resetBtn.y + 15);
+    ctx.lineTo(resetBtn.x + 17, resetBtn.y + 5);
+    ctx.stroke();
+
+    if (clearHoldProgress > 0) {
+      ctx.strokeStyle = '#ff9f1c';
+      ctx.lineWidth = 6.5;
+      ctx.beginPath();
+      ctx.arc(resetBtn.x, resetBtn.y, resetBtn.r + 5, -Math.PI / 2, -Math.PI / 2 + Math.PI * 2 * clearHoldProgress);
+      ctx.stroke();
+    }
+    ctx.restore();
+
+    // 右端: 出発ボタン / やり直し＆早送りボタン
+    if (phase === PHASE.PLANNING) {
+      const goBtn = UI_BUTTONS.go;
+      const pulse = 1 + Math.sin(worldTime * 5) * 0.04;
+      ctx.save();
+      ctx.translate(goBtn.x, goBtn.y);
+      ctx.scale(pulse, pulse);
+
+      ctx.fillStyle = 'rgba(0,0,0,0.22)';
+      ctx.beginPath();
+      ctx.arc(3, 5, goBtn.r, 0, Math.PI * 2);
+      ctx.fill();
+
+      const gGrad = ctx.createRadialGradient(-12, -16, 8, 0, 0, goBtn.r);
+      gGrad.addColorStop(0, '#80ed99');
+      gGrad.addColorStop(1, '#2dc653');
+      ctx.fillStyle = gGrad;
+      ctx.strokeStyle = '#ffffff';
+      ctx.lineWidth = 5;
+      ctx.beginPath();
+      ctx.arc(0, 0, goBtn.r, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.stroke();
+
+      ctx.fillStyle = '#ffffff';
+      ctx.beginPath();
+      ctx.moveTo(-15, -24);
+      ctx.lineTo(26, 0);
+      ctx.lineTo(-15, 24);
+      ctx.closePath();
+      ctx.fill();
+      ctx.restore();
+    } else {
+      const retryBtn = UI_BUTTONS.retry;
+      ctx.save();
+      ctx.fillStyle = '#ff9f1c';
+      ctx.strokeStyle = '#ffffff';
+      ctx.lineWidth = 4.5;
+      ctx.beginPath();
+      ctx.arc(retryBtn.x, retryBtn.y, retryBtn.r, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.stroke();
+
+      ctx.strokeStyle = '#ffffff';
+      ctx.lineWidth = 5.5;
+      ctx.lineCap = 'round';
+      ctx.beginPath();
+      ctx.arc(retryBtn.x, retryBtn.y, 18, 0.4, Math.PI * 1.8);
+      ctx.stroke();
+      ctx.fillStyle = '#ffffff';
+      ctx.beginPath();
+      ctx.moveTo(retryBtn.x + 10, retryBtn.y - 22);
+      ctx.lineTo(retryBtn.x + 24, retryBtn.y - 11);
+      ctx.lineTo(retryBtn.x + 8, retryBtn.y - 6);
+      ctx.closePath();
+      ctx.fill();
+      ctx.restore();
+
+      const ffBtn = UI_BUTTONS.fastForward;
+      ctx.save();
+      ctx.fillStyle = fastForward ? '#00b4d8' : '#94a3b8';
+      ctx.strokeStyle = '#ffffff';
+      ctx.lineWidth = 3.5;
+      ctx.beginPath();
+      ctx.arc(ffBtn.x, ffBtn.y, ffBtn.r, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.stroke();
+      ctx.fillStyle = '#ffffff';
+      [-10, 3].forEach(ox => {
+        ctx.beginPath();
+        ctx.moveTo(ffBtn.x + ox, ffBtn.y - 9);
+        ctx.lineTo(ffBtn.x + ox + 12, ffBtn.y);
+        ctx.lineTo(ffBtn.x + ox, ffBtn.y + 9);
+        ctx.closePath();
+        ctx.fill();
+      });
+      ctx.restore();
+    }
+  }
+
+  // =========================================================================
+  // 上部の細く明るいコレクション帯 (王冠も剣・盾・実も大きくくっきり高コントラスト描画！)
+  // =========================================================================
+  function drawTopCollectionsBar() {
+    // 1. 左上: 細く明るいアイボリー金の王冠コレクション帯 (無駄な濃い空き帯を廃止し中身に合わせて伸縮)
+    const shownCrowns = Math.min(crowns.length, 10);
+    const crownSlots = Math.max(3, shownCrowns + (crowns.length < 10 ? 1 : 0));
+    const crownBarW = 28 + crownSlots * 38;
+
+    ctx.save();
+    ctx.fillStyle = 'rgba(255, 251, 232, 0.94)';
+    ctx.strokeStyle = '#f59f00';
+    ctx.lineWidth = 3.2;
+    roundRect(16, 10, crownBarW, 46, 23);
+    ctx.fill();
+    ctx.stroke();
+
+    for (let i = 0; i < crownSlots; i++) {
+      const cx = 46 + i * 38;
+      const cy = 34;
+      if (i < shownCrowns) {
+        const cr = crowns[crowns.length - shownCrowns + i];
+        const bob = Math.sin(worldTime * 3.5 + cr.phase) * 2;
+        drawCrownIcon(cx, cy + bob, 25, cr.stageIdx, cr.perfect);
+      } else {
+        // 次に貯まる1枠だけを明るい金破線シルエットで示す
+        ctx.globalAlpha = 0.28;
+        drawCrownIcon(cx, cy, 22, currentStageIdx, false);
+        ctx.globalAlpha = 1;
+      }
+    }
+    ctx.restore();
+
+    // 2. 中央上: 城ステージ切り替えボタン (城1・城2・城3 + 新モンスター解放時はキラキラバッジ付き)
+    for (let s = 0; s < 3; s++) {
+      const bx = 540 + s * 84;
+      const by = 33;
+      const unlocked = s <= unlockedStageIdx;
+      const selected = s === currentStageIdx;
+
+      ctx.save();
+      ctx.fillStyle = selected ? '#ffe066' : (unlocked ? 'rgba(255,253,245,0.94)' : 'rgba(226,232,240,0.75)');
+      ctx.strokeStyle = selected ? '#f77f00' : (unlocked ? '#8d99ae' : '#94a3b8');
+      ctx.lineWidth = selected ? 4 : 2.5;
+      roundRect(bx - 34, by - 23, 68, 46, 15);
+      ctx.fill();
+      ctx.stroke();
+
+      if (unlocked) {
+        const towers = s + 1;
+        for (let t = 0; t < towers; t++) {
+          const tx = bx - ((towers - 1) * 16) / 2 + t * 16;
+          ctx.fillStyle = s === 0 ? '#7b6fa6' : (s === 1 ? '#7209b7' : '#d90429');
+          roundRect(tx - 6, by - 4, 12, 20, 2);
+          ctx.fill();
+          ctx.beginPath();
+          ctx.moveTo(tx - 8, by - 4);
+          ctx.lineTo(tx, by - 15);
+          ctx.lineTo(tx + 8, by - 4);
+          ctx.closePath();
+          ctx.fill();
+        }
+      } else {
+        ctx.strokeStyle = '#64748b';
+        ctx.lineWidth = 2.8;
+        ctx.beginPath();
+        ctx.arc(bx, by - 5, 7, Math.PI, Math.PI * 2);
+        ctx.stroke();
+        ctx.fillStyle = '#64748b';
+        roundRect(bx - 10, by - 5, 20, 15, 4);
+        ctx.fill();
+      }
+      ctx.restore();
+    }
+
+    // 3. 右上: 細く明るいクリーム白の『剣・盾・実の記録帯』 (絵を大きく濃く、一目で判別可能に！)
+    const maxVisItems = 10;
+    const slice = itemHistory.slice(Math.max(0, itemHistory.length - maxVisItems));
+    const itemSlots = Math.max(3, slice.length);
+    const histW = 30 + itemSlots * 34;
+    const histRight = 1192;
+    const histX = histRight - histW;
+
+    ctx.save();
+    ctx.fillStyle = 'rgba(255, 252, 242, 0.95)';
+    ctx.strokeStyle = '#38a3a5';
+    ctx.lineWidth = 3.2;
+    roundRect(histX, 10, histW, 46, 23);
+    ctx.fill();
+    ctx.stroke();
+
+    if (slice.length === 0) {
+      // 集める前の見本も薄すぎず形がはっきりわかる明瞭なガイドアイコンに
+      ctx.globalAlpha = 0.42;
+      drawMiniSwordIcon(histX + 32, 34, 24, false);
+      drawMiniShieldIcon(histX + 66, 34, 22);
+      drawCardArt('fruit', histX + 100, 33, 0.66, 0);
+      ctx.globalAlpha = 1;
+    } else {
+      slice.forEach((it, idx) => {
+        const ix = histX + 32 + idx * 34;
+        const iy = 33;
+        it.pop = Math.max(0, it.pop - 0.05);
+        const sc = 1 + it.pop * 0.4;
+        ctx.save();
+        ctx.translate(ix, iy);
+        ctx.scale(sc, sc);
+        if (it.typeId === 'sword' || it.typeId === 'rainbowSword') {
+          drawMiniSwordIcon(0, 1, 26, it.typeId === 'rainbowSword');
+        } else if (it.typeId === 'shield') {
+          drawMiniShieldIcon(0, 1, 24);
+        } else {
+          drawCardArt(it.typeId, 0, 0, 0.70, idx);
+        }
+        ctx.restore();
+      });
+    }
+    ctx.restore();
+
+    // 4. 最右端: 音ON/OFFボタン
+    const mBtn = UI_BUTTONS.mute;
+    ctx.save();
+    ctx.fillStyle = SFX.isMuted() ? 'rgba(100,116,139,0.92)' : 'rgba(255,253,245,0.95)';
+    ctx.strokeStyle = '#475569';
+    ctx.lineWidth = 3;
+    ctx.beginPath();
+    ctx.arc(mBtn.x, mBtn.y, mBtn.r, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.stroke();
+
+    ctx.fillStyle = SFX.isMuted() ? '#f8fafc' : '#1e293b';
+    ctx.beginPath();
+    ctx.moveTo(mBtn.x - 11, mBtn.y - 5);
+    ctx.lineTo(mBtn.x - 4, mBtn.y - 5);
+    ctx.lineTo(mBtn.x + 4, mBtn.y - 12);
+    ctx.lineTo(mBtn.x + 4, mBtn.y + 12);
+    ctx.lineTo(mBtn.x - 4, mBtn.y + 5);
+    ctx.lineTo(mBtn.x - 11, mBtn.y + 5);
+    ctx.closePath();
+    ctx.fill();
+    if (!SFX.isMuted()) {
+      ctx.strokeStyle = '#1e293b';
+      ctx.lineWidth = 2.4;
+      ctx.beginPath();
+      ctx.arc(mBtn.x + 5, mBtn.y, 7, -0.7, 0.7);
+      ctx.stroke();
+      ctx.beginPath();
+      ctx.arc(mBtn.x + 5, mBtn.y, 12, -0.7, 0.7);
+      ctx.stroke();
+    } else {
+      ctx.strokeStyle = '#ff4d6d';
+      ctx.lineWidth = 3.5;
+      ctx.beginPath();
+      ctx.moveTo(mBtn.x - 11, mBtn.y - 11);
+      ctx.lineTo(mBtn.x + 11, mBtn.y + 11);
+      ctx.stroke();
+    }
+    ctx.restore();
+  }
+
+  // =========================================================================
+  // 長押し虫眼鏡プレビュー & 指ガイド & 勝利お祝いパネル(次の城の新手下お披露目付き！)
+  // =========================================================================
+  function drawLongPressPreview() {
+    if (!previewCard) return;
+    const def = CARD_DB[previewCard.typeId];
+    const px = Math.max(195, Math.min(W - 195, previewCard.x));
+    const py = Math.max(190, previewCard.y - 150);
+
+    ctx.save();
+    ctx.fillStyle = 'rgba(255, 253, 245, 0.98)';
+    ctx.strokeStyle = def.frame;
+    ctx.lineWidth = 6;
+    roundRect(px - 150, py - 105, 300, 185, 26);
+    ctx.fill();
+    ctx.stroke();
+
+    drawCardArt(previewCard.typeId, px - 74, py - 8, 1.42, 99);
+
+    if (def.kind === 'monster') {
+      const hShow = Math.min(def.hp, 12);
+      for (let i = 0; i < hShow; i++) {
+        const r = Math.floor(i / 6);
+        const c = i % 6;
+        drawHeart(px + 2 + c * 20, py - 66 + r * 21, 11.5, '#ff3355', '#800f2f');
+      }
+      for (let i = 0; i < def.atk; i++) {
+        drawMiniSwordIcon(px + 6 + i * 21, py - 8, 19, false);
+      }
+      for (let i = 0; i < def.stars; i++) {
+        drawStar(px + 12 + i * 32, py + 42, 14, '#ffc300', '#8c4a00');
+      }
+    } else if (def.kind === 'heal' || def.kind === 'fullheal' || def.kind === 'inn') {
+      const cnt = def.kind === 'heal' ? def.heal : 8;
+      for (let i = 0; i < cnt; i++) {
+        const r = Math.floor(i / 4);
+        const c = i % 4;
+        drawHeart(px + 10 + c * 27, py - 42 + r * 30, 15, '#ff3355', '#800f2f');
+      }
+      if (def.kind === 'inn') {
+        drawStar(px + 50, py + 46, 14, '#ffc300', '#8c4a00');
+      }
+    } else if (def.kind === 'sword' || def.kind === 'shield') {
+      for (let i = 0; i < 3; i++) {
+        const bx = px + 14 + i * 38;
+        ctx.fillStyle = def.kind === 'sword' ? '#ffd166' : '#48cae4';
+        ctx.strokeStyle = '#5c4033';
+        ctx.lineWidth = 2.5;
+        ctx.beginPath();
+        ctx.arc(bx, py - 32, 13, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.stroke();
+        if (def.kind === 'sword') {
+          drawMiniSwordIcon(bx, py + 24, 25, def.id === 'rainbowSword');
+        } else {
+          drawMiniShieldIcon(bx, py + 24, 23);
+        }
+      }
+    }
+    ctx.restore();
+  }
+
+  function drawIdleFingerGuide() {
+    const placedCount = roadSlots.filter(s => s.cardUid !== null).length;
+    if (phase !== PHASE.PLANNING || dragState.active || previewCard) return;
+    if (placedCount > 0 && idleTimer < 10) return;
+    if (placedCount === 0 && idleTimer < 1.2) return;
+
+    const sampleCard = deckCards.find(c => c.slotIdx === -1);
+    const emptySlot = roadSlots.find(s => !s.cardUid);
+    if (!sampleCard || !emptySlot) return;
+
+    const t = (worldTime * 0.65) % 1;
+    const ease = t < 0.75 ? (t / 0.75) : 1;
+    const sm = ease * ease * (3 - 2 * ease);
+    const gx = sampleCard.homeX + (emptySlot.x - sampleCard.homeX) * sm;
+    const gy = sampleCard.homeY + (emptySlot.y - sampleCard.homeY) * sm;
+
+    ctx.save();
+    ctx.globalAlpha = t > 0.85 ? (1 - t) / 0.15 : Math.min(1, t * 5) * 0.88;
+    ctx.translate(gx + 12, gy + 16);
+    ctx.fillStyle = '#ffffff';
+    ctx.strokeStyle = '#3d405b';
+    ctx.lineWidth = 3;
+    roundRect(-10, -6, 24, 28, 10);
+    ctx.fill();
+    ctx.stroke();
+    roundRect(-10, -24, 11, 24, 5);
+    ctx.fill();
+    ctx.stroke();
+    ctx.restore();
+  }
+
+  function drawVictoryOverlay() {
+    if (phase !== PHASE.VICTORY) return;
+    victoryBannerPop = Math.min(1, victoryBannerPop + 0.045);
+    const sc = 0.5 + 0.5 * Math.sin(victoryBannerPop * Math.PI * 0.5);
+
+    ctx.save();
+    ctx.translate(640, 278);
+    ctx.scale(sc, sc);
+
+    ctx.fillStyle = 'rgba(255, 252, 238, 0.96)';
+    ctx.strokeStyle = '#ffb703';
+    ctx.lineWidth = 6;
+    roundRect(-270, -125, 540, 250, 34);
+    ctx.fill();
+    ctx.stroke();
+
+    // 獲得した大きな王冠
+    drawCrownIcon(0, -64, 50, currentStageIdx, lastVictoryPerfect);
+    if (lastVictoryPerfect) {
+      drawStar(-78, -60, 18, '#ffc300', '#8c4a00');
+      drawStar(78, -60, 18, '#ffc300', '#8c4a00');
+    }
+
+    // 次の城で新しく仲間になる強い手下＆ボーナスカードを大きくお披露目！
+    if (unlockedPreviewIds.length > 0) {
+      const gap = 82;
+      const startX = -((unlockedPreviewIds.length - 1) * gap) / 2;
+      unlockedPreviewIds.forEach((id, idx) => {
+        const ux = startX + idx * gap;
+        const uy = 8;
+        const def = CARD_DB[id];
+        ctx.save();
+        ctx.fillStyle = def.bg;
+        ctx.strokeStyle = def.frame;
+        ctx.lineWidth = 3.5;
+        roundRect(ux - 32, uy - 34, 64, 68, 12);
+        ctx.fill();
+        ctx.stroke();
+        drawCardArt(id, ux, uy + 2, 0.78, idx + 10);
+        drawStar(ux + 24, uy - 26, 9.5, '#ffd000', '#8c4a00');
+        ctx.restore();
+      });
+    }
+
+    const hasNext = currentStageIdx < unlockedStageIdx;
+    // ボタン1: もういちどこの城で遊ぶ (青丸🔄)
+    const replayX = hasNext ? -82 : 0;
+    ctx.fillStyle = '#3a86ff';
+    ctx.strokeStyle = '#ffffff';
+    ctx.lineWidth = 4;
+    ctx.beginPath();
+    ctx.arc(replayX, 82, 34, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.stroke();
+    ctx.strokeStyle = '#ffffff';
+    ctx.lineWidth = 5;
+    ctx.beginPath();
+    ctx.arc(replayX, 82, 14, 0.4, Math.PI * 1.8);
+    ctx.stroke();
+
+    // ボタン2: 次の城へ進む (大きく脈動する緑ボタン＋次の城イラスト＋▶)
+    if (hasNext) {
+      const nextX = 64;
+      const nPulse = 1 + Math.sin(worldTime * 6) * 0.06;
+      ctx.save();
+      ctx.translate(nextX, 82);
+      ctx.scale(nPulse, nPulse);
+      ctx.fillStyle = '#2dc653';
+      ctx.strokeStyle = '#ffffff';
+      ctx.lineWidth = 4.5;
+      roundRect(-68, -36, 136, 72, 36);
+      ctx.fill();
+      ctx.stroke();
+
+      // 次の城のミニ塔アイコン(塔が増えて強くなるのが一目瞭然)
+      const nextTowers = currentStageIdx + 2;
+      for (let t = 0; t < nextTowers; t++) {
+        const tx = -36 + t * 14;
+        ctx.fillStyle = '#ffffff';
+        roundRect(tx - 5, -6, 10, 22, 2);
+        ctx.fill();
+        ctx.beginPath();
+        ctx.moveTo(tx - 7, -6);
+        ctx.lineTo(tx, -17);
+        ctx.lineTo(tx + 7, -6);
+        ctx.closePath();
+        ctx.fill();
+      }
+      // 進む▶マーク
+      ctx.fillStyle = '#fff3b0';
+      ctx.beginPath();
+      ctx.moveTo(22, -18);
+      ctx.lineTo(48, 0);
+      ctx.lineTo(22, 18);
+      ctx.closePath();
+      ctx.fill();
+      ctx.restore();
+    }
+
+    ctx.restore();
+  }
+
+  // =========================================================================
+  // パーティクル・ダメージ/回復ハートポップ・飛翔アイコン・花火の更新と描画
+  // =========================================================================
+  function updateAndDrawEffects(dt) {
+    if (phase === PHASE.VICTORY) {
+      fireworkTimer -= dt;
+      if (fireworkTimer <= 0) {
+        fireworkTimer = 0.52 + Math.random() * 0.42;
+        const fx = 180 + Math.random() * 920;
+        const fy = 95 + Math.random() * 175;
+        const cols = ['#ff4d6d', '#ffd166', '#4cc9f0', '#80ed99', '#f72585'];
+        const col = cols[Math.floor(Math.random() * cols.length)];
+        SFX.firework();
+        spawnParticles(fx, fy, col, 24, 185, 'star');
+      }
+    }
+
+    for (let i = particles.length - 1; i >= 0; i--) {
+      const p = particles[i];
+      p.life -= dt;
+      if (p.life <= 0) {
+        particles.splice(i, 1);
+        continue;
+      }
+      p.x += p.vx * dt;
+      p.y += p.vy * dt;
+      p.vy += 180 * dt;
+
+      const alpha = Math.max(0, p.life / p.maxLife);
+      ctx.save();
+      ctx.globalAlpha = alpha;
+      if (p.shape === 'star') {
+        drawStar(p.x, p.y, p.size, p.color, null);
+      } else if (p.shape === 'heart') {
+        drawHeart(p.x, p.y, p.size * 1.2, p.color, null);
+      } else if (p.shape === 'shard') {
+        ctx.translate(p.x, p.y);
+        ctx.rotate(p.life * 8);
+        ctx.fillStyle = p.color;
+        ctx.beginPath();
+        ctx.moveTo(0, -p.size);
+        ctx.lineTo(p.size * 0.7, p.size * 0.6);
+        ctx.lineTo(-p.size * 0.7, p.size * 0.6);
+        ctx.closePath();
+        ctx.fill();
+      } else {
+        ctx.fillStyle = p.color;
+        ctx.beginPath();
+        ctx.arc(p.x, p.y, p.size * 0.7, 0, Math.PI * 2);
+        ctx.fill();
+      }
+      ctx.restore();
+    }
+
+    // ハート減少・ハート回復・星レベルアップの浮き上がり絵バッジ
+    for (let i = popBadges.length - 1; i >= 0; i--) {
+      const b = popBadges[i];
+      b.life -= dt;
+      if (b.life <= 0) {
+        popBadges.splice(i, 1);
+        continue;
+      }
+      b.x += b.vx * dt;
+      b.y += b.vy * dt;
+      b.vy += 95 * dt;
+
+      const alpha = Math.min(1, (b.life / b.maxLife) * 1.4);
+      ctx.save();
+      ctx.globalAlpha = alpha;
+      if (b.kind === 'lostHeart') {
+        drawBrokenHeart(b.x, b.y, 13);
+      } else if (b.kind === 'gainHeart') {
+        drawHeart(b.x, b.y, 14, '#2ec4b6', '#0f5132');
+      } else if (b.kind === 'levelStar') {
+        drawStar(b.x, b.y, 18, '#ffd000', '#8c4a00');
+      }
+      ctx.restore();
+    }
+
+    for (let i = flyingIcons.length - 1; i >= 0; i--) {
+      const f = flyingIcons[i];
+      f.t += dt;
+      if (f.t < 0) continue;
+      const prog = Math.min(1, f.t / f.dur);
+      const ease = 1 - Math.pow(1 - prog, 3);
+      const arc = Math.sin(prog * Math.PI) * -55;
+      const cx = f.x + (f.tx - f.x) * ease;
+      const cy = f.y + (f.ty - f.y) * ease + arc;
+
+      if (f.kind === 'expStar') {
+        drawStar(cx, cy, 12.5, '#ffd000', '#8c4a00');
+      } else if (f.kind === 'crown') {
+        drawCrownIcon(cx, cy, 29, f.stageIdx, f.perfect);
+      } else if (f.kind === 'historyItem') {
+        drawCardArt(f.typeId, cx, cy, 0.72, 3);
+      }
+
+      if (prog >= 1) {
+        if (f.onArrive) f.onArrive();
+        flyingIcons.splice(i, 1);
+      }
+    }
+  }
+
+  // =========================================================================
+  // タッチ / ポインタ入力 (タップ・ドラッグ・長押し フル対応)
+  // =========================================================================
+  const UI_BUTTONS = {
+    go: { x: 1204, y: 785, r: 54 },
+    retry: { x: 1204, y: 794, r: 48 },
+    fastForward: { x: 1204, y: 702, r: 30 },
+    clearAll: { x: 66, y: 785, r: 42 },
+    mute: { x: 1236, y: 33, r: 23 }
+  };
+
+  const dragState = {
+    active: false,
+    pointerId: null,
+    cardUid: null,
+    fromSlotIdx: -1,
+    startX: 0,
+    startY: 0,
+    x: 0,
+    y: 0,
+    moved: false,
+    downTime: 0,
+    hoverSlotIdx: -1
+  };
+
+  let previewCard = null;
+  let clearHoldActive = false;
+  let clearHoldProgress = 0;
+
+  function hitCircle(px, py, btn, pad = 10) {
+    return Math.hypot(px - btn.x, py - btn.y) <= btn.r + pad;
+  }
+
+  function findCardAt(px, py) {
+    for (let i = 0; i < roadSlots.length; i++) {
+      const s = roadSlots[i];
+      if (s.cardUid && Math.hypot(px - s.x, py - (s.y - 12)) <= 54) {
+        return { card: deckCards.find(c => c.uid === s.cardUid), fromSlotIdx: i };
+      }
+    }
+    for (let i = deckCards.length - 1; i >= 0; i--) {
+      const c = deckCards[i];
+      if (c.slotIdx === -1) {
+        if (Math.abs(px - c.homeX) <= CARD_W * 0.52 && Math.abs(py - c.homeY) <= CARD_H * 0.54) {
+          return { card: c, fromSlotIdx: -1 };
+        }
+      }
+    }
+    return null;
+  }
+
+  function findNearestSlot(px, py) {
+    let bestIdx = -1;
+    let bestDist = 80;
+    roadSlots.forEach((s, idx) => {
+      const d = Math.hypot(px - s.x, py - s.y);
+      if (d < bestDist) {
+        bestDist = d;
+        bestIdx = idx;
+      }
+    });
+    return bestIdx;
+  }
+
+  function placeCardIntoSlot(card, targetSlotIdx, prevSlotIdx) {
+    const targetSlot = roadSlots[targetSlotIdx];
+    const existingUid = targetSlot.cardUid;
+
+    if (existingUid && existingUid !== card.uid) {
+      const otherCard = deckCards.find(c => c.uid === existingUid);
+      if (prevSlotIdx >= 0) {
+        roadSlots[prevSlotIdx].cardUid = otherCard.uid;
+        otherCard.slotIdx = prevSlotIdx;
+      } else {
+        otherCard.slotIdx = -1;
+      }
+    } else if (prevSlotIdx >= 0 && prevSlotIdx !== targetSlotIdx) {
+      roadSlots[prevSlotIdx].cardUid = null;
+    }
+
+    targetSlot.cardUid = card.uid;
+    card.slotIdx = targetSlotIdx;
+    resetCharactersForPlanning();
+    SFX.place(targetSlotIdx);
+  }
+
+  function removeCardFromSlot(card) {
+    if (card.slotIdx >= 0) {
+      roadSlots[card.slotIdx].cardUid = null;
+      card.slotIdx = -1;
+      resetCharactersForPlanning();
+      SFX.returnCard();
+    }
+  }
+
+  canvas.addEventListener('pointerdown', (e) => {
+    e.preventDefault();
+    SFX.init();
+    idleTimer = 0;
+
+    if (dragState.pointerId !== null && dragState.pointerId !== e.pointerId) return;
+    const p = toWorld(e.clientX, e.clientY);
+
+    if (hitCircle(p.x, p.y, UI_BUTTONS.mute, 8)) {
+      SFX.toggleMute();
+      return;
+    }
+
+    // 左上の王冠帯タップで祝福チャイム
+    if (p.x >= 16 && p.x <= 420 && p.y >= 10 && p.y <= 60 && crowns.length > 0) {
+      SFX.crownChime();
+      spawnParticles(p.x, p.y, '#ffd166', 10, 90, 'star');
+      return;
+    }
+
+    // 勝利お祝いパネル上のボタン判定
+    if (phase === PHASE.VICTORY && victoryBannerPop > 0.5) {
+      const hasNext = currentStageIdx < unlockedStageIdx;
+      const replayX = 640 + (hasNext ? -82 : 0);
+      const btnY = 278 + 82;
+      if (Math.hypot(p.x - replayX, p.y - btnY) <= 42) {
+        setupStage(currentStageIdx, true, false);
+        SFX.place(2);
+        return;
+      }
+      if (hasNext && Math.abs(p.x - (640 + 64)) <= 76 && Math.abs(p.y - btnY) <= 44) {
+        setupStage(currentStageIdx + 1, false, true);
+        SFX.startMarch();
+        return;
+      }
+    }
+
+    // 上部の城ステージ切り替えボタン
+    for (let s = 0; s < 3; s++) {
+      const bx = 540 + s * 84;
+      const by = 33;
+      if (Math.abs(p.x - bx) <= 36 && Math.abs(p.y - by) <= 25) {
+        if (s <= unlockedStageIdx && s !== currentStageIdx) {
+          setupStage(s, false, true);
+          SFX.place(s * 2);
+        }
+        return;
+      }
+    }
+
+    if (phase !== PHASE.PLANNING) {
+      if (hitCircle(p.x, p.y, UI_BUTTONS.retry, 10)) {
+        returnToPlanning();
+        return;
+      }
+      if (hitCircle(p.x, p.y, UI_BUTTONS.fastForward, 10)) {
+        fastForward = !fastForward;
+        SFX.pickup();
+        return;
+      }
+      if (phase === PHASE.FAILED) {
+        returnToPlanning();
+      }
+      return;
+    }
+
+    if (hitCircle(p.x, p.y, UI_BUTTONS.go, 10)) {
+      startAdventure();
+      return;
+    }
+
+    if (hitCircle(p.x, p.y, UI_BUTTONS.clearAll, 10) && deckCards.some(c => c.slotIdx >= 0)) {
+      clearHoldActive = true;
+      clearHoldProgress = 0.05;
+      dragState.pointerId = e.pointerId;
+      return;
+    }
+
+    const found = findCardAt(p.x, p.y);
+    if (found) {
+      dragState.active = true;
+      dragState.pointerId = e.pointerId;
+      dragState.cardUid = found.card.uid;
+      dragState.fromSlotIdx = found.fromSlotIdx;
+      dragState.startX = p.x;
+      dragState.startY = p.y;
+      dragState.x = p.x;
+      dragState.y = p.y;
+      dragState.moved = false;
+      dragState.downTime = performance.now();
+      dragState.hoverSlotIdx = found.fromSlotIdx;
+      SFX.pickup();
+    }
+  }, { passive: false });
+
+  canvas.addEventListener('pointermove', (e) => {
+    if (dragState.pointerId !== e.pointerId) return;
+    e.preventDefault();
+    idleTimer = 0;
+    const p = toWorld(e.clientX, e.clientY);
+
+    if (clearHoldActive) {
+      if (!hitCircle(p.x, p.y, UI_BUTTONS.clearAll, 24)) {
+        clearHoldActive = false;
+        clearHoldProgress = 0;
+      }
+      return;
+    }
+
+    if (!dragState.active) return;
+    dragState.x = p.x;
+    dragState.y = p.y;
+
+    if (!dragState.moved && Math.hypot(p.x - dragState.startX, p.y - dragState.startY) > 13) {
+      dragState.moved = true;
+      previewCard = null;
+    }
+    if (dragState.moved) {
+      dragState.hoverSlotIdx = findNearestSlot(p.x, p.y);
+    }
+  }, { passive: false });
+
+  function finishPointer(e) {
+    if (dragState.pointerId !== e.pointerId) return;
+    e.preventDefault();
+
+    if (clearHoldActive) {
+      clearHoldActive = false;
+      clearHoldProgress = 0;
+      dragState.pointerId = null;
+      return;
+    }
+
+    if (dragState.active) {
+      const card = deckCards.find(c => c.uid === dragState.cardUid);
+      const heldMs = performance.now() - dragState.downTime;
+
+      if (card) {
+        if (dragState.moved) {
+          const targetSlot = findNearestSlot(dragState.x, dragState.y);
+          if (targetSlot >= 0) {
+            placeCardIntoSlot(card, targetSlot, dragState.fromSlotIdx);
+          } else if (dragState.fromSlotIdx >= 0) {
+            removeCardFromSlot(card);
+          }
+        } else if (heldMs < 380 && !previewCard) {
+          if (dragState.fromSlotIdx >= 0) {
+            removeCardFromSlot(card);
+          } else {
+            const firstEmpty = roadSlots.findIndex(s => s.cardUid === null);
+            if (firstEmpty >= 0) {
+              placeCardIntoSlot(card, firstEmpty, -1);
+            }
+          }
+        }
+      }
+    }
+
+    previewCard = null;
+    dragState.active = false;
+    dragState.pointerId = null;
+    dragState.cardUid = null;
+    dragState.hoverSlotIdx = -1;
+  }
+
+  canvas.addEventListener('pointerup', finishPointer, { passive: false });
+  canvas.addEventListener('pointercancel', finishPointer, { passive: false });
+
+  // =========================================================================
+  // メインアニメーションループ (放置でも30秒以上ずっと世界が生き生き動く)
+  // =========================================================================
+  let lastTime = performance.now();
+
+  function tick(now) {
+    const dt = Math.min(0.05, (now - lastTime) / 1000);
+    lastTime = now;
+    worldTime += dt;
+    idleTimer += dt;
+    if (stageIntroGlow > 0) stageIntroGlow = Math.max(0, stageIntroGlow - dt);
+
+    // 朝 → 夕方 → 夜 の空色を滑らかかつ鮮明に変化
+    skyProgress += (targetSkyProgress - skyProgress) * Math.min(1, dt * 4.2);
+
+    clouds.forEach(cl => {
+      cl.x += cl.speed * dt;
+      if (cl.x > W + 180) cl.x = -180;
+    });
+    birds.forEach(b => {
+      b.x += b.speed * dt;
+      if (b.x > W + 120) b.x = -120;
+    });
+
+    hero.hitShake = Math.max(0, hero.hitShake - dt * 4);
+    hero.attackLunge = Math.max(0, hero.attackLunge - dt * 6);
+    hero.scalePop = Math.max(0, hero.scalePop - dt * 2.5);
+    hero.hpPop = Math.max(0, hero.hpPop - dt * 2.8);
+    hero.starPop = Math.max(0, hero.starPop - dt * 2.8);
+    demon.hitShake = Math.max(0, demon.hitShake - dt * 4);
+    demon.attackLunge = Math.max(0, demon.attackLunge - dt * 6);
+    roadSlots.forEach(s => {
+      s.hitShake = Math.max(0, s.hitShake - dt * 4);
+    });
+
+    if (dragState.active && !dragState.moved && !previewCard) {
+      if (performance.now() - dragState.downTime >= 380) {
+        const card = deckCards.find(c => c.uid === dragState.cardUid);
+        if (card) {
+          previewCard = { typeId: card.typeId, x: dragState.x, y: dragState.y };
+          SFX.preview();
+        }
+      }
+    }
+
+    if (clearHoldActive) {
+      clearHoldProgress += dt * 1.45;
+      if (clearHoldProgress >= 1) {
+        clearHoldActive = false;
+        clearHoldProgress = 0;
+        dragState.pointerId = null;
+        deckCards.forEach(c => { c.slotIdx = -1; });
+        roadSlots.forEach(s => { s.cardUid = null; });
+        resetCharactersForPlanning();
+        SFX.clearAll();
+      }
+    }
+
+    if (phase === PHASE.FAILED && simAction && simAction.type === 'failRecover') {
+      simAction.wait -= dt;
+      if (simAction.wait <= 0) {
+        returnToPlanning();
+      }
+    }
+
+    updateSimulation(dt);
+
+    ctx.save();
+    ctx.scale(dpr, dpr);
+    ctx.translate(viewOffsetX, viewOffsetY);
+    ctx.scale(viewScale, viewScale);
+
+    drawWorldBackground();
+    drawRoadSlotsAndFieldEntities();
+    drawDemonLord();
+    drawHero();
+
+    decorations.filter(d => d.layer === 'front').forEach(drawDecoration);
+
+    drawBottomTrayAndButtons();
+    drawTopCollectionsBar();
+
+    if (dragState.active && dragState.cardUid) {
+      const c = deckCards.find(d => d.uid === dragState.cardUid);
+      if (c) {
+        drawSingleCard(c, dragState.x, dragState.y - 16, 1.18, false);
+      }
+    }
+
+    drawIdleFingerGuide();
+    updateAndDrawEffects(dt);
+    drawVictoryOverlay();
+    drawLongPressPreview();
+
+    ctx.restore();
+    requestAnimationFrame(tick);
+  }
+
+  initEnvironment();
+  setupStage(0, false, false);
+  requestAnimationFrame(tick);
+})();
+</script>
+</body>
+</html>
